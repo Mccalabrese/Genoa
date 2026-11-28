@@ -53,11 +53,12 @@ PAM review, is:
 
 ```text
 auth      include system-local-login
-account   include system-local-login
 ```
 
-The locker's code does not open a PAM session: it only authenticates the owner
-of the already-running desktop session.
+The locker's code does not open a PAM session or run account management: it
+only authenticates the owner of the already-running desktop session. Account
+policy belongs at login time; on Arch, `pam_unix` account management cannot be
+performed by an unprivileged screen-locker helper.
 
 Build/runtime dependencies are `libpam` and `libxkbcommon`; the latter is
 loaded dynamically. There is no `libclang` or bindgen dependency in the build.

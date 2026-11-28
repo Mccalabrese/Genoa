@@ -19,11 +19,10 @@ pub fn authenticate_current_user(password: Zeroizing<String>) -> Result<bool, St
         Err(error) if is_denial(error.code()) => return Ok(false),
         Err(_) => return Err("the PAM authentication service is unavailable".to_string()),
     }
-    match client.acct_mgmt(Flag::NONE) {
-        Ok(()) => {}
-        Err(error) if is_denial(error.code()) => return Ok(false),
-        Err(_) => return Err("the PAM account service is unavailable".to_string()),
-    }
+    // A locker verifies the password of the already-running desktop owner; it
+    // does not establish a new login session.  On Arch, `pam_unix` account
+    // management requires a credential transition that an unprivileged locker
+    // helper cannot perform, which would reject correct passwords.
     Ok(true)
 }
 
