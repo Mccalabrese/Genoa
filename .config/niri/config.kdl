@@ -229,7 +229,6 @@ binds {
 
     // Overview
     Mod+O repeat=false { toggle-overview; }
-    Mod+W { spawn-sh "$HOME/.cargo/bin/wp-select"; }
     // Close Window
     Mod+Q repeat=false { close-window; }
     //suspend

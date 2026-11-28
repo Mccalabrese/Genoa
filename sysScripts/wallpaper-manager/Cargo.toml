@@ -22,9 +22,5 @@ name = "wp-daemon"
 path = "src/bin/daemon.rs"
 
 [[bin]]
-name = "wp-select"
-path = "src/bin/select.rs"
-
-[[bin]]
 name = "wp-apply"
 path = "src/bin/apply.rs"

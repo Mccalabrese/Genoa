@@ -89,12 +89,6 @@
 	"tooltip-format": "VNC Viewer",
 },
 
-"custom/cycle_wall": {
-	"format": " ",
-	"on-click": "$HOME/.cargo/bin/wp-select",
-	"tooltip": "Choose Wallpaper",
-},
-
 "custom/hint": {
 	"format": "",
 	"on-click": "$HOME/.cargo/bin/kb-launcher",

@@ -1,9 +1,13 @@
 use std::{
     env, fs,
+    io::Write,
+    os::unix::fs::PermissionsExt,
+    path::Path,
     process::{Command, ExitCode},
 };
 
-use genoa_settings::idle::{IdleProfile, IdleSettings, runtime_path, write_runtime_value};
+use genoa_settings::idle::{IdleProfile, IdleSettings, read_runtime_value, write_runtime_value};
+use tempfile::Builder as TempFileBuilder;
 
 const SWAYIDLE: &str = "/usr/bin/swayidle";
 const GENOA_LOCK: &str = "/usr/local/bin/genoa-lock";
@@ -13,6 +17,7 @@ const SYSTEMD_INHIBIT: &str = "/usr/bin/systemd-inhibit";
 const BRIGHTNESS_STATE: &str = "idle-brightness";
 const NIRI_IDLE_UNIT: &str = include_str!("../../../idle-manager/genoa-niri-idle.service");
 const SWAY_IDLE_UNIT: &str = include_str!("../../../idle-manager/genoa-sway-idle.service");
+const MANAGED_IDLE_UNIT_MARKER: &str = "# Managed by Genoa Settings.";
 
 #[derive(Clone, Copy)]
 enum Compositor {
@@ -121,10 +126,7 @@ fn activate_idle_service(compositor: Compositor) -> Result<(), String> {
     fs::create_dir_all(&directory)
         .map_err(|error| format!("could not create {}: {error}", directory.display()))?;
     let destination = directory.join(service);
-    if fs::read_to_string(&destination).ok().as_deref() != Some(contents) {
-        fs::write(&destination, contents)
-            .map_err(|error| format!("could not write {}: {error}", destination.display()))?;
-    }
+    write_managed_idle_service(&destination, contents)?;
     run_status(
         Command::new("/usr/bin/systemctl").args(["--user", "daemon-reload"]),
         "could not reload user services",
@@ -133,6 +135,45 @@ fn activate_idle_service(compositor: Compositor) -> Result<(), String> {
         Command::new("/usr/bin/systemctl").args(["--user", "restart", service]),
         "could not restart idle management",
     )
+}
+
+fn write_managed_idle_service(destination: &Path, contents: &str) -> Result<(), String> {
+    match fs::read_to_string(destination) {
+        Ok(existing) if existing == contents => return Ok(()),
+        Ok(existing) if !existing.contains(MANAGED_IDLE_UNIT_MARKER) => {
+            return Err(format!(
+                "{} was changed outside Genoa and was left untouched; move it aside or update it manually before enabling Genoa idle management",
+                destination.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("could not read {}: {error}", destination.display())),
+    }
+
+    let parent = destination
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", destination.display()))?;
+    let mut temporary = TempFileBuilder::new()
+        .prefix(".genoa-idle-")
+        .permissions(fs::Permissions::from_mode(0o644))
+        .tempfile_in(parent)
+        .map_err(|error| format!("could not create a temporary service file: {error}"))?;
+    temporary
+        .write_all(contents.as_bytes())
+        .map_err(|error| format!("could not write {}: {error}", destination.display()))?;
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|error| format!("could not save {}: {error}", destination.display()))?;
+    temporary.persist(destination).map_err(|error| {
+        format!(
+            "could not install {}: {}",
+            destination.display(),
+            error.error
+        )
+    })?;
+    Ok(())
 }
 
 fn inhibit_suspend(activity: &str, command: &[String]) -> Result<(), String> {
@@ -262,9 +303,7 @@ fn dim_display() -> Result<(), String> {
 }
 
 fn restore_display_brightness() -> Result<(), String> {
-    let path = runtime_path(BRIGHTNESS_STATE)?;
-    let brightness = fs::read_to_string(&path)
-        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    let brightness = read_runtime_value(BRIGHTNESS_STATE)?;
     let brightness = brightness.trim();
     brightness
         .parse::<u64>()
@@ -273,7 +312,8 @@ fn restore_display_brightness() -> Result<(), String> {
         Command::new(BRIGHTNESSCTL).args(["set", brightness]),
         "could not restore display brightness",
     )?;
-    fs::remove_file(path).map_err(|error| format!("could not remove the saved brightness: {error}"))
+    let path = genoa_settings::idle::runtime_path(BRIGHTNESS_STATE)?;
+    fs::remove_file(&path).map_err(|error| format!("could not remove {}: {error}", path.display()))
 }
 
 fn spawn_lock(arguments: &[&str]) -> Result<(), String> {
@@ -318,9 +358,15 @@ fn run_status(command: &mut Command, context: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use genoa_settings::idle::IdleSettings;
+    use std::fs;
 
-    use super::{Compositor, shell_quote, swayidle_arguments};
+    use genoa_settings::idle::IdleSettings;
+    use tempfile::tempdir;
+
+    use super::{
+        Compositor, MANAGED_IDLE_UNIT_MARKER, shell_quote, swayidle_arguments,
+        write_managed_idle_service,
+    };
 
     #[test]
     fn swayidle_commands_use_the_validated_settings() {
@@ -353,5 +399,30 @@ mod tests {
             shell_quote("/home/a'b/bin/genoa-idle"),
             "'/home/a'\"'\"'b/bin/genoa-idle'"
         );
+    }
+
+    #[test]
+    fn custom_idle_unit_is_left_untouched() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempdir()?;
+        let unit = directory.path().join("genoa-niri-idle.service");
+        fs::write(&unit, "[Service]\nExecStart=/usr/bin/custom-idle\n")?;
+
+        assert!(write_managed_idle_service(&unit, "[Unit]\n").is_err());
+        assert_eq!(
+            fs::read_to_string(&unit)?,
+            "[Service]\nExecStart=/usr/bin/custom-idle\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn managed_idle_unit_is_updated_atomically() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempdir()?;
+        let unit = directory.path().join("genoa-niri-idle.service");
+        fs::write(&unit, format!("[Unit]\n{MANAGED_IDLE_UNIT_MARKER}\nold"))?;
+
+        write_managed_idle_service(&unit, "[Unit]\nnew\n")?;
+        assert_eq!(fs::read_to_string(&unit)?, "[Unit]\nnew\n");
+        Ok(())
     }
 }

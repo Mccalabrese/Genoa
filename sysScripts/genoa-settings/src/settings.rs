@@ -1,20 +1,25 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    collections::HashMap,
     env, fs,
     io::Write,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
     rc::Rc,
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
     time::Duration,
 };
 
 use genoa_settings::idle::{IdleProfile, IdleSettings};
 use genoa_settings::wallpaper::{
-    Wallpaper, configured_lock_wallpaper, load_wallpapers, save_lock_wallpaper, thumbnail_bytes,
-    validate_wallpaper,
+    DecodedThumbnail, Wallpaper, configured_lock_wallpaper, decode_thumbnail, load_wallpapers,
+    save_lock_wallpaper, validate_wallpaper,
 };
 use gtk4::prelude::*;
 use gtk4::{
@@ -26,9 +31,33 @@ use gtk4::{
 const MAX_VISIBLE_WALLPAPERS: usize = 72;
 const NIRI_IDLE_UNIT: &str = include_str!("../../idle-manager/genoa-niri-idle.service");
 const SWAY_IDLE_UNIT: &str = include_str!("../../idle-manager/genoa-sway-idle.service");
+const MANAGED_IDLE_UNIT_MARKER: &str = "# Managed by Genoa Settings.";
 const TIMEOUT_MINUTES: &[u32] = &[
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 20, 25, 30, 45, 60, 90, 120, 180, 240,
 ];
+
+struct ThumbnailTask {
+    generation: u64,
+    id: u64,
+    wallpaper: Wallpaper,
+}
+
+struct ThumbnailResult {
+    generation: u64,
+    id: u64,
+    thumbnail: Option<DecodedThumbnail>,
+}
+
+#[derive(Clone)]
+struct WallpaperGallery {
+    gallery: FlowBox,
+    selected: Rc<RefCell<Option<Wallpaper>>>,
+    selected_label: Label,
+    thumbnail_tasks: mpsc::Sender<ThumbnailTask>,
+    generation: Arc<AtomicU64>,
+    thumbnail_views: Rc<RefCell<HashMap<u64, Picture>>>,
+    next_thumbnail_id: Rc<Cell<u64>>,
+}
 
 pub fn build(application: &Application) {
     if let Some(settings) = gtk4::Settings::default() {
@@ -145,23 +174,34 @@ fn wallpaper_page() -> GtkBox {
     let search = SearchEntry::builder()
         .placeholder_text("Search indexed wallpapers")
         .build();
+    let gallery_generation = Arc::new(AtomicU64::new(0));
+    let thumbnail_views = Rc::new(RefCell::new(HashMap::<u64, Picture>::new()));
+    let next_thumbnail_id = Rc::new(Cell::new(0_u64));
+    let (thumbnail_tasks, thumbnail_results) =
+        start_thumbnail_loader(Arc::clone(&gallery_generation));
+    receive_thumbnail_results(
+        thumbnail_results,
+        Arc::clone(&gallery_generation),
+        Rc::clone(&thumbnail_views),
+    );
+    let gallery_state = WallpaperGallery {
+        gallery,
+        selected: Rc::clone(&selected),
+        selected_label: selected_label.clone(),
+        thumbnail_tasks,
+        generation: gallery_generation,
+        thumbnail_views,
+        next_thumbnail_id,
+    };
 
     match load_wallpapers() {
         Ok(wallpapers) if wallpapers.is_empty() => {
             status.set_label("No usable wallpapers were found in the index.");
         }
         Ok(wallpapers) => {
-            populate_wallpaper_gallery(&gallery, &wallpapers, "", &selected, &selected_label);
-            let selected = selected.clone();
-            let selected_label = selected_label.clone();
+            gallery_state.populate(&wallpapers, "");
             search.connect_search_changed(move |entry| {
-                populate_wallpaper_gallery(
-                    &gallery,
-                    &wallpapers,
-                    entry.text().as_str(),
-                    &selected,
-                    &selected_label,
-                );
+                gallery_state.populate(&wallpapers, entry.text().as_str());
             });
         }
         Err(error) => status.set_label(&format!(
@@ -270,34 +310,47 @@ fn selected_output_name(selector: &DropDown) -> Option<String> {
         .map(|output| output.string().to_string())
 }
 
-fn populate_wallpaper_gallery(
-    gallery: &FlowBox,
-    wallpapers: &[Wallpaper],
-    query: &str,
-    selected: &Rc<RefCell<Option<Wallpaper>>>,
-    selected_label: &Label,
-) {
-    while let Some(child) = gallery.first_child() {
-        gallery.remove(&child);
-    }
-    let query = query.trim().to_lowercase();
-    let mut displayed = 0_usize;
-    for wallpaper in wallpapers {
-        if !query.is_empty() && !wallpaper.name.to_lowercase().contains(&query) {
-            continue;
+impl WallpaperGallery {
+    fn populate(&self, wallpapers: &[Wallpaper], query: &str) {
+        let active_generation = self
+            .generation
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        while let Some(child) = self.gallery.first_child() {
+            self.gallery.remove(&child);
         }
-        if displayed == MAX_VISIBLE_WALLPAPERS {
-            break;
+        self.thumbnail_views.borrow_mut().clear();
+        let query = query.trim().to_lowercase();
+        let mut displayed = 0_usize;
+        for wallpaper in wallpapers {
+            if !query.is_empty() && !wallpaper.name.to_lowercase().contains(&query) {
+                continue;
+            }
+            if displayed == MAX_VISIBLE_WALLPAPERS {
+                break;
+            }
+            let thumbnail_id = self.next_thumbnail_id.get();
+            self.next_thumbnail_id.set(thumbnail_id.saturating_add(1));
+            let (button, preview) = wallpaper_button(
+                wallpaper,
+                Rc::clone(&self.selected),
+                self.selected_label.clone(),
+            );
+            self.thumbnail_views
+                .borrow_mut()
+                .insert(thumbnail_id, preview);
+            self.gallery.append(&button);
+            let _ = self.thumbnail_tasks.send(ThumbnailTask {
+                generation: active_generation,
+                id: thumbnail_id,
+                wallpaper: wallpaper.clone(),
+            });
+            displayed = displayed.saturating_add(1);
         }
-        gallery.append(&wallpaper_button(
-            wallpaper,
-            Rc::clone(selected),
-            selected_label.clone(),
-        ));
-        displayed = displayed.saturating_add(1);
-    }
-    if displayed == 0 {
-        gallery.append(&Label::new(Some("No matching wallpaper.")));
+        if displayed == 0 {
+            self.gallery
+                .append(&Label::new(Some("No matching wallpaper.")));
+        }
     }
 }
 
@@ -305,7 +358,7 @@ fn wallpaper_button(
     wallpaper: &Wallpaper,
     selected: Rc<RefCell<Option<Wallpaper>>>,
     selected_label: Label,
-) -> Button {
+) -> (Button, Picture) {
     let content = GtkBox::builder()
         .orientation(Orientation::Vertical)
         .spacing(0)
@@ -313,20 +366,12 @@ fn wallpaper_button(
         .hexpand(false)
         .vexpand(false)
         .build();
-    match thumbnail_bytes(wallpaper)
-        .ok()
-        .and_then(|bytes| gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)).ok())
-    {
-        Some(texture) => {
-            let picture = Picture::for_paintable(&texture);
-            picture.set_size_request(160, 100);
-            picture.set_can_shrink(true);
-            picture.set_hexpand(false);
-            picture.set_vexpand(false);
-            content.append(&picture);
-        }
-        None => content.append(&Label::new(Some("Preview unavailable"))),
-    }
+    let picture = Picture::new();
+    picture.set_size_request(160, 100);
+    picture.set_can_shrink(true);
+    picture.set_hexpand(false);
+    picture.set_vexpand(false);
+    content.append(&picture);
     let button = Button::builder().child(&content).build();
     button.set_size_request(170, 110);
     let wallpaper = wallpaper.clone();
@@ -334,7 +379,79 @@ fn wallpaper_button(
         selected.replace(Some(wallpaper.clone()));
         selected_label.set_label("Wallpaper selected.");
     });
-    button
+    (button, picture)
+}
+
+fn start_thumbnail_loader(
+    active_generation: Arc<AtomicU64>,
+) -> (mpsc::Sender<ThumbnailTask>, mpsc::Receiver<ThumbnailResult>) {
+    let (task_sender, task_receiver) = mpsc::channel::<ThumbnailTask>();
+    let (result_sender, result_receiver) = mpsc::channel::<ThumbnailResult>();
+    let _ = thread::Builder::new()
+        .name("genoa-thumbnail-loader".to_string())
+        .spawn(move || {
+            while let Ok(task) = task_receiver.recv() {
+                if active_generation.load(Ordering::Relaxed) != task.generation {
+                    continue;
+                }
+                let thumbnail = decode_thumbnail(&task.wallpaper).ok();
+                if active_generation.load(Ordering::Relaxed) != task.generation {
+                    continue;
+                }
+                if result_sender
+                    .send(ThumbnailResult {
+                        generation: task.generation,
+                        id: task.id,
+                        thumbnail,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    (task_sender, result_receiver)
+}
+
+fn receive_thumbnail_results(
+    receiver: mpsc::Receiver<ThumbnailResult>,
+    active_generation: Arc<AtomicU64>,
+    thumbnail_views: Rc<RefCell<HashMap<u64, Picture>>>,
+) {
+    glib::timeout_add_local(Duration::from_millis(25), move || {
+        loop {
+            match receiver.try_recv() {
+                Ok(result) => {
+                    if result.generation != active_generation.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let Some(thumbnail) = result.thumbnail else {
+                        continue;
+                    };
+                    let Some(picture) = thumbnail_views.borrow().get(&result.id).cloned() else {
+                        continue;
+                    };
+                    let stride = usize::try_from(thumbnail.width)
+                        .ok()
+                        .and_then(|width| width.checked_mul(4));
+                    let Some(stride) = stride else {
+                        continue;
+                    };
+                    let bytes = glib::Bytes::from_owned(thumbnail.pixels);
+                    let texture = gdk::MemoryTexture::new(
+                        thumbnail.width,
+                        thumbnail.height,
+                        gdk::MemoryFormat::R8g8b8a8,
+                        &bytes,
+                        stride,
+                    );
+                    picture.set_paintable(Some(&texture));
+                }
+                Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                Err(mpsc::TryRecvError::Disconnected) => return glib::ControlFlow::Break,
+            }
+        }
+    });
 }
 
 fn apply_session_wallpaper(path: &Path, output: &str) -> Result<(), String> {
@@ -443,7 +560,7 @@ fn lock_and_sleep_page(settings: &IdleSettings, load_warning: Option<&str>) -> G
 
     page.append(&section(
         "Fullscreen video",
-        "Genoa honors native Wayland idle inhibition. Fullscreen video applications that request it pause the idle sequence automatically and release it when playback or fullscreen ends.",
+        "Genoa honors native Wayland idle inhibition when an application requests it. This covers most native Wayland video players; behavior can vary for browsers, Flatpaks, and XWayland applications.",
     ));
     page.append(&section(
         "Builds and updates",
@@ -639,15 +756,23 @@ fn ensure_idle_service(service: &str, contents: &str) -> Result<(), String> {
     fs::create_dir_all(&directory)
         .map_err(|error| format!("could not create {}: {error}", directory.display()))?;
     let destination = directory.join(service);
-    if fs::read_to_string(&destination).ok().as_deref() == Some(contents) {
-        return Ok(());
+    match fs::read_to_string(&destination) {
+        Ok(existing) if existing == contents => return Ok(()),
+        Ok(existing) if !existing.contains(MANAGED_IDLE_UNIT_MARKER) => {
+            return Err(format!(
+                "{} was changed outside Genoa and was left untouched; update it manually before applying this idle policy",
+                destination.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("could not read {}: {error}", destination.display())),
     }
-    let mut temporary = tempfile::NamedTempFile::new_in(&directory)
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".genoa-idle-")
+        .permissions(fs::Permissions::from_mode(0o644))
+        .tempfile_in(&directory)
         .map_err(|error| format!("could not create a temporary service file: {error}"))?;
-    temporary
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))
-        .map_err(|error| format!("could not secure the temporary service file: {error}"))?;
     temporary
         .write_all(contents.as_bytes())
         .map_err(|error| format!("could not write the idle service: {error}"))?;

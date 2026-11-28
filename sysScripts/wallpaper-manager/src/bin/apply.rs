@@ -117,7 +117,7 @@ fn apply_wallpaper(
 fn main() -> Result<()> {
     let global_config = load_config()?;
     let config = global_config.wallpaper_manager;
-    // Parse CLI arguments passed by `wp-select`
+    // Parse the fixed arguments passed by Genoa Settings.
     let args: Vec<String> = env::args().collect();
     let wallpaper_path_str = args.get(1).context("Missing wallpaper path")?;
     let compositor = args.get(2).context("Missing compositor name")?;
