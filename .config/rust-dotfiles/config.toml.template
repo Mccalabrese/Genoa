@@ -44,9 +44,6 @@ swww_params = [
 ]
 swaybg_cache_file = "swaybg_last_wallpaper"
 cache_file = "~/.cache/wallpapers.json"
-rofi_config_path = "~/.config/rofi/config-wallpaper.rasi"
-rofi_theme_override = "element-icon { size: 20%; }"
-
 # -------------------------------
 # [Updater]
 # Settings for our updater module

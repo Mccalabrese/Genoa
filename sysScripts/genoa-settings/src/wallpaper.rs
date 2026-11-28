@@ -1,7 +1,7 @@
 use std::{
     env,
     fs::OpenOptions,
-    io::{Cursor, Read, Write},
+    io::{Cursor, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -10,8 +10,12 @@ use image::{ImageReader, Limits};
 use serde::Deserialize;
 use uzers::{get_current_uid, get_user_by_uid, os::unix::UserExt};
 
+use crate::secure_storage::write_private_string;
+
 const MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_THUMBNAIL_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_THUMBNAIL_DECODE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_THUMBNAIL_DIMENSION: u32 = 2_048;
 const MAX_WALLPAPER_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_DECODE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: u32 = 8_192;
@@ -27,6 +31,13 @@ pub struct Wallpaper {
     pub path: PathBuf,
     /// Full path of the generated thumbnail.
     pub thumb_path: PathBuf,
+}
+
+/// A bounded RGBA thumbnail ready for GTK to upload on its main thread.
+pub struct DecodedThumbnail {
+    pub width: i32,
+    pub height: i32,
+    pub pixels: Vec<u8>,
 }
 
 /// Reads the thumbnail cache produced by `wp-daemon`.
@@ -49,13 +60,44 @@ pub fn load_wallpapers() -> Result<Vec<Wallpaper>, String> {
     Ok(wallpapers)
 }
 
-/// Reads a validated thumbnail for display by GTK.
+/// Decodes a validated thumbnail away from GTK's main thread.
 ///
 /// # Errors
 ///
-/// Returns an error when the thumbnail is not a small, user-owned regular file.
-pub fn thumbnail_bytes(wallpaper: &Wallpaper) -> Result<Vec<u8>, String> {
-    read_owned_regular_file(&wallpaper.thumb_path, MAX_THUMBNAIL_BYTES)
+/// Returns an error when the thumbnail is unsafe or exceeds decode limits.
+pub fn decode_thumbnail(wallpaper: &Wallpaper) -> Result<DecodedThumbnail, String> {
+    let bytes = read_owned_regular_file(&wallpaper.thumb_path, MAX_THUMBNAIL_BYTES)?;
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| {
+            format!(
+                "could not identify {}: {error}",
+                wallpaper.thumb_path.display()
+            )
+        })?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_THUMBNAIL_DIMENSION);
+    limits.max_image_height = Some(MAX_THUMBNAIL_DIMENSION);
+    limits.max_alloc = Some(MAX_THUMBNAIL_DECODE_BYTES);
+    reader.limits(limits);
+    let image = reader
+        .decode()
+        .map_err(|error| {
+            format!(
+                "could not decode {} safely: {error}",
+                wallpaper.thumb_path.display()
+            )
+        })?
+        .into_rgba8();
+    let width = i32::try_from(image.width())
+        .map_err(|_| format!("{} is too wide", wallpaper.thumb_path.display()))?;
+    let height = i32::try_from(image.height())
+        .map_err(|_| format!("{} is too tall", wallpaper.thumb_path.display()))?;
+    Ok(DecodedThumbnail {
+        width,
+        height,
+        pixels: image.into_raw(),
+    })
 }
 
 /// Persists the image that Genoa Lock should use on its next invocation.
@@ -70,36 +112,7 @@ pub fn save_lock_wallpaper(path: &Path) -> Result<(), String> {
         .to_str()
         .ok_or_else(|| "the wallpaper path is not valid UTF-8".to_string())?;
     let config = lock_wallpaper_config_path()?;
-    let directory = config
-        .parent()
-        .ok_or_else(|| "the lock-wallpaper settings path has no parent directory".to_string())?;
-    std::fs::create_dir_all(directory)
-        .map_err(|error| format!("could not create {}: {error}", directory.display()))?;
-    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
-        .map_err(|error| format!("could not secure {}: {error}", directory.display()))?;
-
-    let mut temporary = tempfile::NamedTempFile::new_in(directory)
-        .map_err(|error| format!("could not create a temporary wallpaper setting: {error}"))?;
-    temporary
-        .as_file()
-        .set_permissions(std::fs::Permissions::from_mode(0o600))
-        .map_err(|error| format!("could not secure the temporary wallpaper setting: {error}"))?;
-    temporary
-        .write_all(path_text.as_bytes())
-        .and_then(|()| temporary.write_all(b"\n"))
-        .map_err(|error| format!("could not write the lock wallpaper setting: {error}"))?;
-    temporary
-        .as_file()
-        .sync_all()
-        .map_err(|error| format!("could not save the lock wallpaper setting: {error}"))?;
-    temporary.persist(&config).map_err(|error| {
-        format!(
-            "could not replace {} with the new lock wallpaper: {}",
-            config.display(),
-            error.error
-        )
-    })?;
-    Ok(())
+    write_private_string(&config, &format!("{path_text}\n"))
 }
 
 /// Returns the configured lock wallpaper when its setting is readable.

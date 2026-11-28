@@ -245,12 +245,29 @@ fn setup_idle_services(home: &Path, sys: &impl CmdExecutor) -> Result<(), std::i
     let mut changed = false;
     for (name, contents) in IDLE_SERVICE_UNITS {
         let destination = systemd_user_dir.join(name);
-        if sys.read_file_to_string(&destination).ok().as_deref() != Some(*contents) {
-            let destination = destination
-                .to_str()
-                .ok_or_else(|| std::io::Error::other("idle service path is not valid UTF-8"))?;
-            sys.write_string_to_file(destination, contents)?;
-            changed = true;
+        match sys.read_file_to_string(&destination) {
+            Ok(existing) if existing == *contents => {}
+            Ok(existing) if !existing.contains("# Managed by Genoa Settings.") => {
+                eprintln!(
+                    "   ⚠️  {} was changed outside Genoa; leaving it untouched.",
+                    destination.display()
+                );
+            }
+            Ok(_) => {
+                let destination = destination
+                    .to_str()
+                    .ok_or_else(|| std::io::Error::other("idle service path is not valid UTF-8"))?;
+                sys.write_string_to_file(destination, contents)?;
+                changed = true;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let destination = destination
+                    .to_str()
+                    .ok_or_else(|| std::io::Error::other("idle service path is not valid UTF-8"))?;
+                sys.write_string_to_file(destination, contents)?;
+                changed = true;
+            }
+            Err(error) => return Err(error),
         }
     }
 

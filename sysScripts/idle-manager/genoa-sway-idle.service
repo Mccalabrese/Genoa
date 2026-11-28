@@ -1,4 +1,5 @@
 [Unit]
+# Managed by Genoa Settings. Local edits are preserved rather than overwritten.
 Description=Genoa idle manager for Sway
 After=graphical-session.target
 PartOf=graphical-session.target

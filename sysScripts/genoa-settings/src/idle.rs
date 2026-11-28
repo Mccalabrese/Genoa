@@ -1,12 +1,8 @@
-use std::{
-    env,
-    fs::{self, OpenOptions},
-    io::Write,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::PathBuf,
-};
+use std::{env, fs, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::secure_storage::{ensure_private_directory, read_private_string, write_private_string};
 
 pub const MIN_TIMEOUT_SECONDS: u32 = 30;
 pub const MAX_TIMEOUT_SECONDS: u32 = 86_400;
@@ -65,11 +61,12 @@ impl Default for IdleSettings {
 impl IdleSettings {
     fn load_saved() -> Result<Option<Self>, String> {
         let path = config_path()?;
-        let contents = match fs::read_to_string(&path) {
-            Ok(contents) => contents,
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(format!("could not read {}: {error}", path.display())),
-        };
+            Err(error) => return Err(format!("could not inspect {}: {error}", path.display())),
+        }
+        let contents = read_private_string(&path, 64 * 1024)?;
         let settings = toml::from_str::<Self>(&contents)
             .map_err(|error| format!("could not parse {}: {error}", path.display()))?;
         settings.validate()?;
@@ -98,37 +95,9 @@ impl IdleSettings {
     pub fn save(&self) -> Result<(), String> {
         self.validate()?;
         let path = config_path()?;
-        let directory = path
-            .parent()
-            .ok_or_else(|| "the idle settings path has no parent directory".to_string())?;
-        fs::create_dir_all(directory)
-            .map_err(|error| format!("could not create {}: {error}", directory.display()))?;
-        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
-            .map_err(|error| format!("could not secure {}: {error}", directory.display()))?;
-
         let contents = toml::to_string_pretty(self)
             .map_err(|error| format!("could not encode idle settings: {error}"))?;
-        let mut temporary = tempfile::NamedTempFile::new_in(directory)
-            .map_err(|error| format!("could not create a temporary settings file: {error}"))?;
-        temporary
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|error| format!("could not secure the temporary settings file: {error}"))?;
-        temporary
-            .write_all(contents.as_bytes())
-            .map_err(|error| format!("could not write idle settings: {error}"))?;
-        temporary
-            .as_file()
-            .sync_all()
-            .map_err(|error| format!("could not save idle settings: {error}"))?;
-        temporary.persist(&path).map_err(|error| {
-            format!(
-                "could not replace {} with the new idle settings: {}",
-                path.display(),
-                error.error
-            )
-        })?;
-        Ok(())
+        write_private_string(&path, &contents)
     }
 
     /// Verifies that every timeout is bounded and the lock sequence is ordered.
@@ -185,14 +154,14 @@ pub fn config_path() -> Result<PathBuf, String> {
 ///
 /// Returns an error when the runtime directory cannot be created or secured.
 pub fn runtime_path(name: &str) -> Result<PathBuf, String> {
+    if name.is_empty() || PathBuf::from(name).components().count() != 1 {
+        return Err("the runtime file name must be a single file name".to_string());
+    }
     let runtime = env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .ok_or_else(|| "XDG_RUNTIME_DIR is unavailable".to_string())?;
     let directory = runtime.join("genoa");
-    fs::create_dir_all(&directory)
-        .map_err(|error| format!("could not create {}: {error}", directory.display()))?;
-    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
-        .map_err(|error| format!("could not secure {}: {error}", directory.display()))?;
+    ensure_private_directory(&directory)?;
     Ok(directory.join(name))
 }
 
@@ -203,17 +172,18 @@ pub fn runtime_path(name: &str) -> Result<PathBuf, String> {
 /// Returns an error when the runtime file cannot be opened, written, or synced.
 pub fn write_runtime_value(name: &str, value: &str) -> Result<(), String> {
     let path = runtime_path(name)?;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|error| format!("could not open {}: {error}", path.display()))?;
-    file.write_all(value.as_bytes())
-        .map_err(|error| format!("could not write {}: {error}", path.display()))?;
-    file.sync_data()
-        .map_err(|error| format!("could not save {}: {error}", path.display()))
+    write_private_string(&path, value)
+}
+
+/// Reads a small private runtime value without following links.
+///
+/// # Errors
+///
+/// Returns an error when the named value is missing, unsafe, oversized, or
+/// cannot be read.
+pub fn read_runtime_value(name: &str) -> Result<String, String> {
+    let path = runtime_path(name)?;
+    read_private_string(&path, 128)
 }
 
 #[cfg(test)]

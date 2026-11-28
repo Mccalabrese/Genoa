@@ -7,7 +7,6 @@
 * $mod + B       - Default Browser (Firefox)
 * Ctrl + Alt + T - Terminal (ghostty)
 * $mod + E       - File Manager (GNOME Files)
-* $mod + W       - Wallpaper Selector (wp-select)
 * $mod + Shift + P - Keybind Launcher (kb-launcher)
 * Ctrl + Alt + P - Power Menu (power-menu)
 * $mod + Alt + C - Gnome Calculator

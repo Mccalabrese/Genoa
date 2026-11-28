@@ -38,8 +38,6 @@ struct WallpaperManagerConfig {
     swww_params: Vec<String>,
     swaybg_cache_file: String,
     cache_file: String,
-    rofi_config_path: String,
-    rofi_theme_override: String,
 }
 
 #[derive(Deserialize, Debug)]

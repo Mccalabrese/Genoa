@@ -803,6 +803,10 @@ pub fn link_dotfiles_and_copy_resources(
     home: &Path,
     repo_root: &Path,
 ) -> Result<(), std::io::Error> {
+    // Genoa Settings stores per-user policy and lock-screen choices here.
+    // Create the application directory privately before linking its shell
+    // integration so later settings writes do not need to repair permissions.
+    sys.ensure_private_dir(&home.join(".config/genoa"))?;
     let links = vec![
         (".tmux.conf", ".tmux.conf"),
         (".profile", ".profile"),

@@ -136,14 +136,9 @@ All the helper scripts in this repo have been rewritten in Rust for maximum perf
   <img src="screenshots/cf-toggle.png" width="20%" alt="Cloudflare toggle module"/>
   </p>
 
-- **`wallpaper-manager`**: A 3-part system that manages all your wallpapers.
+- **`wallpaper-manager`**: The background service that manages Genoa wallpapers.
   - **`wp-daemon`**: A silent, background daemon that watches your wallpaper folder for changes and auto-generates thumbnails.
-  - **`wp-select`**: The Rofi-based pop-up menu (`Mod+W`) that lets you see your wallpaper thumbnails and choose a new one.
-  - **`wp-apply`**: The back-end tool that actually sets the wallpaper, using the correct tool for your session (`swaybg` or `swww`).
-
-<p align="center">
-  <img src="screenshots/wallpaper-manager.png" width="70%" alt="Wallpaper rofi app"/>
-  </p>
+  - **`wp-apply`**: The small back-end tool that applies a selection from Genoa Settings using the correct tool for the current session (`swaybg` or `awww`).
 
 - **`kb-launcher`**: The keybind cheat sheet (`Mod+Shift+P`). It's a pop-up menu that reads your `.txt` files to show you the keybinds for Niri, Sway, Hyprland, or Neovim.
 
