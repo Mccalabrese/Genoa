@@ -70,7 +70,7 @@ const IDLE_SERVICE_CONFIG_MIGRATIONS: &[(&str, &[(&str, &str)])] = &[
         ".config/niri/config.kdl",
         &[(
             r#"spawn-sh-at-startup "swayidle -w timeout 200 'brightnessctl set 0%' resume 'brightnessctl set 60%' timeout 600 '/usr/local/bin/genoa-lock' timeout 630 'NIRI_SOCKET=\"$NIRI_SOCKET\" niri msg action power-off-monitors' resume 'NIRI_SOCKET=\"$NIRI_SOCKET\" niri msg action power-on-monitors' timeout 1200 'systemctl suspend' before-sleep '/usr/local/bin/genoa-lock'""#,
-            r#"spawn-sh-at-startup "/usr/bin/dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP NIRI_SOCKET; /usr/bin/systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP NIRI_SOCKET; /usr/bin/systemctl --user restart genoa-niri-idle.service""#,
+            r#"spawn-sh-at-startup "/usr/bin/dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP NIRI_SOCKET; /usr/bin/systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP NIRI_SOCKET; $HOME/.cargo/bin/genoa-idle activate niri""#,
         )],
     ),
     (
@@ -86,7 +86,11 @@ const IDLE_SERVICE_CONFIG_MIGRATIONS: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "exec_always ~/.config/sway/swayidle.sh",
+                "exec_always ~/.cargo/bin/genoa-idle activate sway",
+            ),
+            (
                 "exec_always systemctl --user restart genoa-sway-idle.service",
+                "exec_always ~/.cargo/bin/genoa-idle activate sway",
             ),
         ],
     ),
@@ -162,8 +166,8 @@ pub fn migrate_gtklock_lock_commands(
     Ok(safe_to_retire)
 }
 
-/// Moves only Genoa's known direct swayidle startup commands to the managed
-/// service. Other user idle commands remain untouched.
+/// Moves Genoa's known direct swayidle startup commands to the managed user
+/// services without changing unrelated user idle configuration.
 pub fn migrate_idle_service_commands(
     sys: &impl CmdExecutor,
     home: &Path,
@@ -815,6 +819,14 @@ pub fn link_dotfiles_and_copy_resources(
         (".config/environment.d", ".config/environment.d"),
         (".config/mako", ".config/mako"),
         (".config/xdg-desktop-portal", ".config/xdg-desktop-portal"),
+        (
+            "sysScripts/genoa-settings/data/idle-inhibit.zsh",
+            ".config/genoa/idle-inhibit.zsh",
+        ),
+        (
+            "sysScripts/genoa-settings/data/io.github.genoa.Settings.desktop",
+            ".local/share/applications/io.github.genoa.Settings.desktop",
+        ),
     ];
 
     for (src, dest) in links {
