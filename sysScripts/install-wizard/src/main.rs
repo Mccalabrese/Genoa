@@ -95,8 +95,7 @@ const GENOA_IDLE_SUSPEND_PATH: &str = "/usr/local/bin/genoa-idle-suspend";
 const GENOA_LOCK_PAM_HELPER_SOURCE: &str = "sysScripts/genoa-lock/target/release/genoa-lock-pam";
 const GENOA_LOCK_PAM_HELPER_PATH: &str = "/usr/local/lib/genoa/genoa-lock-pam";
 const GENOA_LOCK_PAM_PATH: &str = "/etc/pam.d/genoa-lock";
-const GENOA_LOCK_PAM_POLICY: &str =
-    "auth include system-local-login\naccount include system-local-login\n";
+const GENOA_LOCK_PAM_POLICY: &str = "auth include system-local-login\n";
 const RETIRED_GTKLOCK_PACKAGES: &[&str] = &["gtklock", "gtklock-runshell-module"];
 const IDLE_SERVICE_UNITS: &[(&str, &str)] = &[
     (
