@@ -149,6 +149,8 @@ All the helper scripts in this repo have been rewritten in Rust for maximum perf
 
 - **`updater`**: The `on-click` script for the `update-check` module. It simply launches your terminal (`ghostty`) to run the actual system update.
 
+- **`genoa-packages`**: The terminal helper behind Genoa Settings' Optional packages page. It installs opt-in repository applications through Pacman and requires explicit confirmation before building Yay or installing an AUR application.
+
 - **`sidebar`**: GTK4 control interface with calendar month/day views, a finance launcher, media controls, quick system actions, brightness, and volume.
 
 <p align="center">

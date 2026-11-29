@@ -143,15 +143,15 @@ sudo pacman -S --needed --noconfirm \
 
 ## 4. Optional applications
 
-The base Genoa install uses only Arch repository packages. Yay and personal
-desktop applications are optional; they are not bootstrapped or updated by the
-base installer. The Settings package page will manage this catalogue in a
-later release.
+The base Genoa install uses only Arch repository packages. Personal desktop
+applications are optional; select them from **Genoa Settings → Optional
+packages** after installation.
 
-For now, install any AUR software you personally want with your preferred AUR
-workflow. Turing-era NVIDIA is the only installer-managed exception: the
-wizard explains the pinned Yay source and asks before it builds Yay or changes
-the driver stack.
+Repository applications install through Pacman. AUR applications open a
+terminal that names the package, explains that its live PKGBUILD executes as
+your user, and asks before proceeding. If Yay is missing, Genoa shows its AUR
+source and pinned bootstrap revision and asks before it builds the helper.
+Turing-era NVIDIA is the only installer-managed AUR exception.
 
 ## 5. Build and Sync Rust Apps to ~/.cargo/bin
 

@@ -504,7 +504,7 @@ fn main() {
             match gpu {
                 GpuVendor::Nvidia(NvidiaArch::Turing) => {
                     println!("   👉 NVIDIA Turing Detected (GTX 16xx / RTX 20xx).");
-                    if let Err(e) = setup_turing_gpu(kernel_flavor, &live_sys, &home) {
+                    if let Err(e) = setup_turing_gpu(kernel_flavor, &live_sys) {
                         eprintln!("   ❌ Failed to install legacy NVIDIA drivers: {}", e);
                         std::process::exit(1);
                     }
@@ -751,7 +751,7 @@ fn main() {
         // Existing installations normally skip system configuration. NVIDIA
         // power-management repairs are safe and needed to migrate older runs
         // that completed the driver checkpoint without reaching that stage.
-        match configure_detected_nvidia(kernel_flavor, &live_sys, &home) {
+        match configure_detected_nvidia(kernel_flavor, &live_sys) {
             Ok(true) => {
                 if let Err(e) = enforce_session_order(&live_sys, true, &repo_root) {
                     eprintln!("   ❌ Failed to refresh NVIDIA session integration: {}", e);
@@ -775,11 +775,10 @@ fn main() {
         }
 
         // 3. Hardware Enforcement
-        let is_nvidia =
-            configure_detected_nvidia(kernel_flavor, &live_sys, &home).unwrap_or_else(|e| {
-                eprintln!("   ❌ Failed to configure NVIDIA hardware: {}", e);
-                std::process::exit(1);
-            });
+        let is_nvidia = configure_detected_nvidia(kernel_flavor, &live_sys).unwrap_or_else(|e| {
+            eprintln!("   ❌ Failed to configure NVIDIA hardware: {}", e);
+            std::process::exit(1);
+        });
 
         if let Err(e) = enforce_session_order(&live_sys, is_nvidia, &repo_root) {
             eprintln!("   ❌ Failed to enforce session order: {}", e);
@@ -895,14 +894,13 @@ fn main() {
 fn configure_detected_nvidia(
     kernel_flavor: KernelFlavor,
     sys: &impl CmdExecutor,
-    home: &Path,
 ) -> Result<bool, std::io::Error> {
     let GpuVendor::Nvidia(arch) = detect_gpu(sys) else {
         return Ok(false);
     };
 
     if arch == NvidiaArch::Turing {
-        setup_turing_gpu(kernel_flavor, sys, home)?;
+        setup_turing_gpu(kernel_flavor, sys)?;
     } else {
         // Update runs also repair systems where older GPU detection skipped an
         // NVIDIA 3D controller and therefore never installed its driver.

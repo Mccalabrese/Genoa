@@ -16,6 +16,7 @@ use std::{
     time::Duration,
 };
 
+use genoa_package_manager::{OptionalPackage, optional_packages, package_is_installed};
 use genoa_settings::idle::{IdleProfile, IdleSettings};
 use genoa_settings::wallpaper::{
     DecodedThumbnail, Wallpaper, configured_lock_wallpaper, decode_thumbnail, load_wallpapers,
@@ -80,11 +81,7 @@ pub fn build(application: &Application) {
         "Lock and sleep",
     );
     pages.add_titled(
-        &planned_page(
-            "Optional packages",
-            "Choose personal repository and AUR applications without making them part of every Genoa install.",
-            "The package catalogue is the next Settings feature. Base system updates already use Pacman only.",
-        ),
+        &optional_packages_page(),
         Some("packages"),
         "Optional packages",
     );
@@ -124,8 +121,8 @@ fn overview_page() -> GtkBox {
         "This standalone GTK4 application manages the lock and sleep policy used by Genoa's Niri and Sway sessions.",
     ));
     page.append(&section(
-        "Incremental rollout",
-        "Wallpaper and lock-and-sleep controls are ready. Optional packages will be added as a separate, reviewable change.",
+        "Optional apps",
+        "Personal applications are opt-in. Genoa keeps the base system lean and updates its Arch repository packages separately.",
     ));
     page
 }
@@ -138,11 +135,143 @@ fn active_idle_profile() -> IdleProfile {
     }
 }
 
-fn planned_page(title: &str, description: &str, status: &str) -> GtkBox {
+fn optional_packages_page() -> GtkBox {
     let page = page_container();
-    page.append(&heading(title, description));
-    page.append(&section("Not connected yet", status));
+    page.append(&heading(
+        "Optional packages",
+        "Install personal applications without adding them to every Genoa system.",
+    ));
+    page.append(&section(
+        "How this works",
+        "Arch repository packages install with Pacman. AUR packages open a terminal that shows the package, the reviewed Yay source and revision when needed, and asks before any build or sudo action.",
+    ));
+
+    let status = Label::builder().xalign(0.0).wrap(true).build();
+    let list = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(10)
+        .build();
+    for package in optional_packages() {
+        list.append(&optional_package_row(*package, &status));
+    }
+    let scroll = ScrolledWindow::builder()
+        .vexpand(true)
+        .min_content_height(340)
+        .child(&list)
+        .build();
+    page.append(&scroll);
+    page.append(&status);
     page
+}
+
+fn optional_package_row(package: OptionalPackage, status: &Label) -> GtkBox {
+    let row = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(16)
+        .margin_top(8)
+        .margin_bottom(8)
+        .margin_start(12)
+        .margin_end(12)
+        .build();
+    let details = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(3)
+        .hexpand(true)
+        .build();
+    details.append(
+        &Label::builder()
+            .label(format!("{} · {}", package.name, package.source.label()))
+            .xalign(0.0)
+            .css_classes(["heading"])
+            .build(),
+    );
+    details.append(
+        &Label::builder()
+            .label(format!(
+                "{}\nPackage: {}",
+                package.description, package.package_name
+            ))
+            .xalign(0.0)
+            .wrap(true)
+            .build(),
+    );
+
+    let installed = package_is_installed(&package);
+    let button = match installed {
+        Ok(true) => {
+            let button = Button::with_label("Installed");
+            button.set_sensitive(false);
+            button
+        }
+        Ok(false) => install_optional_package_button(package, status),
+        Err(error) => {
+            let button = Button::with_label("Unavailable");
+            button.set_sensitive(false);
+            status.set_label(&format!(
+                "Could not query installed packages: {error}. Open Settings after Pacman is available."
+            ));
+            button
+        }
+    };
+    button.set_valign(Align::Center);
+    row.append(&details);
+    row.append(&button);
+    row
+}
+
+fn install_optional_package_button(package: OptionalPackage, status: &Label) -> Button {
+    let button = Button::with_label("Install");
+    button.add_css_class("suggested-action");
+    let status = status.clone();
+    button.connect_clicked(move |_| match launch_package_installer(package.id) {
+        Ok(()) => status.set_label(&format!(
+            "Opened the installer for {}. Reopen this page afterward to refresh its status.",
+            package.name
+        )),
+        Err(error) => status.set_label(&error),
+    });
+    button
+}
+
+fn launch_package_installer(package_id: &str) -> Result<(), String> {
+    let terminal = configured_terminal()?;
+    let package_helper = current_user_binary("genoa-packages")?;
+    Command::new(terminal)
+        .arg("--title=Genoa Optional Packages")
+        .arg("-e")
+        .arg(package_helper)
+        .args(["install", package_id])
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("could not open the package installer: {error}"))
+}
+
+fn configured_terminal() -> Result<PathBuf, String> {
+    #[derive(serde::Deserialize)]
+    struct GlobalConfig {
+        terminal: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Config {
+        global: GlobalConfig,
+    }
+
+    let config_path = env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| "HOME is unavailable".to_string())?
+        .join(".config/rust-dotfiles/config.toml");
+    let config = fs::read_to_string(&config_path)
+        .map_err(|error| format!("could not read {}: {error}", config_path.display()))?;
+    let config = toml::from_str::<Config>(&config)
+        .map_err(|error| format!("could not parse {}: {error}", config_path.display()))?;
+    let terminal = PathBuf::from(config.global.terminal);
+    if !terminal.is_absolute() || !terminal.is_file() {
+        return Err(format!(
+            "Configure global.terminal as an absolute executable path in {}",
+            config_path.display()
+        ));
+    }
+    Ok(terminal)
 }
 
 fn wallpaper_page() -> GtkBox {

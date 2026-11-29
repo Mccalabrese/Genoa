@@ -170,7 +170,6 @@ pub fn find_igpu(sys: &impl CmdExecutor) -> Option<(String, String)> {
 pub fn setup_turing_gpu(
     kernel_flavor: KernelFlavor,
     sys: &impl CmdExecutor,
-    home: &Path,
 ) -> Result<(), std::io::Error> {
     let pacman_conf = Path::new("/etc/pacman.conf");
     let pac_conf_content = sys.read_file_to_string(pacman_conf)?;
@@ -194,7 +193,7 @@ pub fn setup_turing_gpu(
                 "Legacy NVIDIA setup was cancelled before any driver packages were changed",
             ));
         }
-        ensure_pinned_yay_for_legacy_nvidia(sys, home)?;
+        ensure_pinned_yay_for_legacy_nvidia()?;
     }
     let mut inside_multilib = false;
     let mut lines: Vec<String> = pac_conf_content.lines().map(|s| s.to_string()).collect();
@@ -250,7 +249,7 @@ pub fn setup_turing_gpu(
     }
     if needs_legacy_driver {
         println!("   👉 Installing legacy NVIDIA drivers from AUR...");
-        install_legacy_nvidia_aur_packages(sys)?;
+        install_legacy_nvidia_aur_packages()?;
     }
     if needs_legacy_driver {
         sys.run_cmd("sudo", &["mkinitcpio", "-P"])?; // Regenerate initramfs
@@ -826,14 +825,13 @@ mod tests {
 
     #[test]
     fn test_setup_turing_gpu_enables_multilib() {
-        let mut env = MockEnv::default();
-        env.available_commands.insert("yay".to_string());
+        let env = MockEnv::default();
         env.mock_files.borrow_mut().insert(
             "/etc/pacman.conf".to_string(),
             "[options]\nHoldPkg = pacman\n#[multilib]\n#Include = /etc/pacman.d/mirrorlist\n"
                 .to_string(),
         );
-        let result = setup_turing_gpu(KernelFlavor::Mainline, &env, Path::new("/home/testuser"));
+        let result = setup_turing_gpu(KernelFlavor::Mainline, &env);
         assert!(result.is_ok());
         let binding = env.mock_files.borrow();
         let updated = binding.get("/etc/pacman.conf").unwrap();
