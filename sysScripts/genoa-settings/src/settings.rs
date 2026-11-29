@@ -82,8 +82,8 @@ pub fn build(application: &Application) {
     pages.add_titled(
         &planned_page(
             "Optional packages",
-            "Optional packages from Genoa's package list will be selectable here.",
-            "Package installation and yay management are not connected yet.",
+            "Choose personal repository and AUR applications without making them part of every Genoa install.",
+            "The package catalogue is the next Settings feature. Base system updates already use Pacman only.",
         ),
         Some("packages"),
         "Optional packages",

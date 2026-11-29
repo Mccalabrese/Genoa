@@ -7,7 +7,8 @@
 //! Core Responsibilities:
 //! 1. **Hardware Detection:** Automatically identifies GPU vendors (NVIDIA/AMD/Intel)
 //!    via `lspci` and installs the appropriate drivers/VAAPI packages.
-//! 2. **Package Management:** Orchestrates `pacman` (official repo) and `yay` (AUR) installations.
+//! 2. **Package Management:** Installs Genoa's required Pacman packages.
+//!    Optional AUR software is never installed as part of the base system.
 //! 3. **Security Hardening:** Configures UFW, Polkit, and secure directory permissions.
 //! 4. **Config Deployment:** Links dotfiles and generates machine-specific secrets (API keys)
 //!    securely without storing them in git.
@@ -50,7 +51,7 @@ use crate::session::{
 };
 use crate::traits::CmdExecutor;
 use crate::update::{
-    get_ignored_packages, install_aur_packages, install_clepsydre_package, install_pacman_packages,
+    get_ignored_packages, install_clepsydre_package, install_pacman_packages,
     optimize_pacman_config,
 };
 use crate::user::{
@@ -62,17 +63,6 @@ use crate::user::{
 
 // Hardware Specific: AMD
 const AMD_PACKAGES: &[&str] = &["vulkan-radeon", "libva-mesa-driver", "xf86-video-amdgpu"];
-
-// AUR
-const AUR_PACKAGES: &[&str] = &[
-    "zoom",
-    "slack-desktop",
-    "ledger-live-bin",
-    "visual-studio-code-bin",
-    "pinta",
-    "ttf-victor-mono",
-    "pear-desktop-bin",
-];
 
 // The installer reaches sudo after running several helpers. Restrict command
 // lookup at process entry so none of those helpers—or sudo itself—can be
@@ -514,7 +504,7 @@ fn main() {
             match gpu {
                 GpuVendor::Nvidia(NvidiaArch::Turing) => {
                     println!("   👉 NVIDIA Turing Detected (GTX 16xx / RTX 20xx).");
-                    if let Err(e) = setup_turing_gpu(kernel_flavor, &live_sys) {
+                    if let Err(e) = setup_turing_gpu(kernel_flavor, &live_sys, &home) {
                         eprintln!("   ❌ Failed to install legacy NVIDIA drivers: {}", e);
                         std::process::exit(1);
                     }
@@ -611,10 +601,11 @@ fn main() {
     //  SHARED LOGIC (Runs on Install AND Refresh)
     // ==========================================
 
-    // 1. Sync Standard & AUR Packages
+    // 1. Sync required repository packages. Optional applications, including
+    // AUR software, are selected separately and never make base installation
+    // depend on Yay.
     if run_options.sync_packages {
         println!("\n{}", "📦 Syncing Standard Packages...".blue().bold());
-        let mut packages_synced = true;
         let mut common_pkgs = match load_effective_packages(&repo_root, &home) {
             Ok(pkgs) => pkgs,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -640,17 +631,7 @@ fn main() {
             };
         }
 
-        if !AUR_PACKAGES.is_empty() {
-            println!("\n{}", "📦 Syncing AUR Packages...".blue().bold());
-            if let Err(e) = install_aur_packages(&live_sys, &home, AUR_PACKAGES) {
-                eprintln!("   ❌ Failed to install AUR packages: {}", e);
-                packages_synced = false;
-            };
-        }
-
-        if packages_synced {
-            println!("   ✅ Package synchronization complete.");
-        }
+        println!("   ✅ Package synchronization complete.");
     }
 
     println!("\n{}", "🌐 Configuring DNS proxy...".blue().bold());
@@ -770,7 +751,7 @@ fn main() {
         // Existing installations normally skip system configuration. NVIDIA
         // power-management repairs are safe and needed to migrate older runs
         // that completed the driver checkpoint without reaching that stage.
-        match configure_detected_nvidia(kernel_flavor, &live_sys) {
+        match configure_detected_nvidia(kernel_flavor, &live_sys, &home) {
             Ok(true) => {
                 if let Err(e) = enforce_session_order(&live_sys, true, &repo_root) {
                     eprintln!("   ❌ Failed to refresh NVIDIA session integration: {}", e);
@@ -794,10 +775,11 @@ fn main() {
         }
 
         // 3. Hardware Enforcement
-        let is_nvidia = configure_detected_nvidia(kernel_flavor, &live_sys).unwrap_or_else(|e| {
-            eprintln!("   ❌ Failed to configure NVIDIA hardware: {}", e);
-            std::process::exit(1);
-        });
+        let is_nvidia =
+            configure_detected_nvidia(kernel_flavor, &live_sys, &home).unwrap_or_else(|e| {
+                eprintln!("   ❌ Failed to configure NVIDIA hardware: {}", e);
+                std::process::exit(1);
+            });
 
         if let Err(e) = enforce_session_order(&live_sys, is_nvidia, &repo_root) {
             eprintln!("   ❌ Failed to enforce session order: {}", e);
@@ -913,13 +895,14 @@ fn main() {
 fn configure_detected_nvidia(
     kernel_flavor: KernelFlavor,
     sys: &impl CmdExecutor,
+    home: &Path,
 ) -> Result<bool, std::io::Error> {
     let GpuVendor::Nvidia(arch) = detect_gpu(sys) else {
         return Ok(false);
     };
 
     if arch == NvidiaArch::Turing {
-        setup_turing_gpu(kernel_flavor, sys)?;
+        setup_turing_gpu(kernel_flavor, sys, home)?;
     } else {
         // Update runs also repair systems where older GPU detection skipped an
         // NVIDIA 3D controller and therefore never installed its driver.

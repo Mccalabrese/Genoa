@@ -642,7 +642,8 @@ pub fn build_ui(app: &Application) {
     });
 
     // Update Checker (Background Thread)
-    // Runs checkupdates/yay every 30 minutes to avoid spamming the CPU/Network.
+    // Runs the official repository update check every 30 minutes to avoid
+    // spamming the CPU or network.
     let (update_tx, update_rx) = unbounded::<Vec<u8>>();
     std::thread::spawn(move || {
         loop {

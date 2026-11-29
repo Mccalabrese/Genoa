@@ -14,6 +14,12 @@ const YAY_PINNED_REF: &str = "refs/genoa/pinned-yay";
 // This full commit is part of the signed Genoa release. Update it only after
 // reviewing a new Yay revision, then ship the new installer in a signed tag.
 const YAY_AUR_COMMIT: &str = "cb43f84828ab4f9700f7c6f9c6d7a923d4cfaff0";
+const LEGACY_NVIDIA_AUR_PACKAGES: &[&str] = &[
+    "nvidia-580xx-dkms",
+    "nvidia-580xx-utils",
+    "nvidia-580xx-settings",
+    "libva-nvidia-driver",
+];
 
 /// Ensures that every requested repository package is installed.
 ///
@@ -117,54 +123,58 @@ pub fn install_clepsydre_package(
     install_result
 }
 
-/// Bootstraps a reviewed, pinned Yay revision when it is not yet installed.
+/// Ensures the explicitly requested legacy NVIDIA flow has a reviewed, pinned
+/// Yay helper available before it changes any installed driver packages.
 ///
-/// The user must opt in because building an AUR package executes its PKGBUILD
-/// as the current user and may subsequently request sudo for installation.
-pub fn install_aur_packages(
+/// Ordinary Genoa installation never reaches this function. Building an AUR
+/// package executes its PKGBUILD as the current user and may subsequently
+/// request sudo for installation, so this path is deliberately opt-in.
+pub fn ensure_pinned_yay_for_legacy_nvidia(
     sys: &impl CmdExecutor,
     home: &Path,
-    aur_packages: &[&str],
 ) -> Result<(), std::io::Error> {
-    let missing_packages: Vec<&str> = aur_packages
-        .iter()
-        .copied()
-        .filter(|package| !sys.is_package_installed(package))
-        .collect();
-    if missing_packages.is_empty() {
-        return Ok(());
-    }
-    if !sys.command_exists("yay") && !bootstrap_pinned_yay(sys, home)? {
-        println!("   ⏭️  AUR package synchronization skipped.");
+    if sys.command_exists("yay") {
         return Ok(());
     }
 
-    let mut args = vec!["-S", "--needed", "--noconfirm"];
-    args.extend(missing_packages);
-    if sys.run_cmd("yay", &args).is_err() {
-        eprintln!("{}", "⚠️  AUR Warning.".yellow());
-    }
-    Ok(())
-}
-
-fn bootstrap_pinned_yay(sys: &impl CmdExecutor, home: &Path) -> Result<bool, std::io::Error> {
-    println!("   🔐 Yay is not installed and must be built from the AUR.");
+    println!("   🔐 Legacy NVIDIA needs an AUR helper that is not installed.");
     println!("      Source: {YAY_AUR_URL}");
     println!("      Pinned revision: {YAY_AUR_COMMIT}");
     println!("      Building an AUR package runs its PKGBUILD as your user.");
 
-    let approved = Confirm::new("Build this reviewed Yay revision and continue?")
+    let approved = Confirm::new("Build this reviewed Yay revision for legacy NVIDIA support?")
         .with_default(false)
         .prompt()
         .unwrap_or(false);
     if !approved {
-        return Ok(false);
+        return Err(std::io::Error::other(
+            "Legacy NVIDIA setup was cancelled before any driver packages were changed",
+        ));
     }
 
     println!("   ⬇️  Bootstrapping pinned Yay revision...");
     checkout_and_install_pinned_yay(sys, home)?;
     println!("   ✅ Installed pinned Yay revision.");
-    Ok(true)
+    Ok(())
+}
+
+/// Installs the legacy NVIDIA packages after the caller has explicitly
+/// approved and prepared the optional AUR helper.
+pub fn install_legacy_nvidia_aur_packages(sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
+    if !sys.command_exists("yay") {
+        return Err(std::io::Error::other(
+            "Yay is unavailable after legacy NVIDIA setup",
+        ));
+    }
+
+    let mut args = vec!["-S", "--needed", "--noconfirm"];
+    args.extend(LEGACY_NVIDIA_AUR_PACKAGES);
+    sys.run_cmd("yay", &args)?;
+    let _ = sys.run_cmd_ignore_err(
+        "yay",
+        &["-S", "--needed", "--noconfirm", "lib32-nvidia-580xx-utils"],
+    );
+    Ok(())
 }
 
 fn checkout_and_install_pinned_yay(
@@ -409,30 +419,28 @@ mod tests {
     }
 
     #[test]
-    fn test_install_aur_packages_runs_yay_when_present() {
+    fn legacy_nvidia_aur_install_runs_yay_when_present() {
         let mut env = MockEnv::default();
         env.available_commands.insert("yay".to_string());
-        let result = install_aur_packages(&env, Path::new("/home/testuser"), &["pkg-a"]);
+        let result = install_legacy_nvidia_aur_packages(&env);
         assert!(result.is_ok());
         let log = env.cmd_log.borrow();
         assert!(log.iter().any(|entry| {
             entry.0 == "yay"
                 && entry.1
-                    == ["-S", "--needed", "--noconfirm", "pkg-a"]
-                        .iter()
-                        .map(|s| s.to_string())
-                        .collect::<Vec<_>>()
+                    == [
+                        "-S",
+                        "--needed",
+                        "--noconfirm",
+                        "nvidia-580xx-dkms",
+                        "nvidia-580xx-utils",
+                        "nvidia-580xx-settings",
+                        "libva-nvidia-driver",
+                    ]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
         }));
-    }
-
-    #[test]
-    fn test_install_aur_packages_skips_the_yay_call_when_all_are_installed() {
-        let mut env = MockEnv::default();
-        env.available_commands.insert("yay".to_string());
-        env.installed_packages.insert("pkg-a".to_string());
-
-        install_aur_packages(&env, Path::new("/home/testuser"), &["pkg-a"]).unwrap();
-        assert!(env.cmd_log.borrow().is_empty());
     }
 
     #[test]

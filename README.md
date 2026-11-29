@@ -126,7 +126,7 @@ All the helper scripts in this repo have been rewritten in Rust for maximum perf
   </p>
 
 - **`sway-workspace`**: A simple helper that reliably gets the current workspace name for the Waybar module in Sway.
-- **`update-check`**: The update icon in Waybar. It safely checks for new `pacman` and `yay` updates and shows the count. It's network-aware and displays a "stale" count if you're offline.
+- **`update-check`**: The update icon in Waybar. It tracks official Pacman updates, so its count always matches the system update action. It's network-aware and displays a "stale" count if you're offline.
 - **`cloudflare-toggle`**:
   - **`cf-status`**: The "CF" icon in Waybar that shows whether Cloudflare DNS over HTTPS is active.
   - **`cf-toggle`**: The `on-click` script that securely toggles Cloudflare DNS over HTTPS using a fixed, root-owned `/usr/libexec/genoa/cf-toggle-helper` and a narrow Polkit action. It never rewrites `/etc/resolv.conf`.

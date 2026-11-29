@@ -518,6 +518,16 @@ fn migrate_config_document(doc: &mut toml_edit::DocumentMut) -> bool {
         .is_some();
     modified |= removed_legacy_finnhub_key;
 
+    // The updater no longer runs an arbitrary package-manager command from
+    // user configuration. Remove only Genoa's retired setting; leave the
+    // rest of the user's updater appearance preferences untouched.
+    let removed_legacy_update_command = doc
+        .get_mut("updater")
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .and_then(|table| table.remove("update_command"))
+        .is_some();
+    modified |= removed_legacy_update_command;
+
     modified
 }
 
@@ -1385,6 +1395,21 @@ api_key = "already-configured"
                 .and_then(|table| table.get("api_key"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn config_document_migration_removes_only_the_retired_update_command() {
+        let original = r#"[updater]
+update_command = ["/usr/bin/yay", "-Syu"]
+window_title = "My updater"
+"#;
+        let mut document = original.parse::<toml_edit::DocumentMut>().unwrap();
+
+        assert!(migrate_config_document(&mut document));
+
+        let updated = document.to_string();
+        assert!(!updated.contains("update_command"));
+        assert!(updated.contains("window_title = \"My updater\""));
     }
 
     #[test]
