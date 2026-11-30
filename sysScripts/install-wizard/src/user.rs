@@ -77,14 +77,6 @@ const IDLE_SERVICE_CONFIG_MIGRATIONS: &[(&str, &[(&str, &str)])] = &[
         ".config/sway/UserConfigs/Startup_Apps.conf",
         &[
             (
-                "dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP",
-                "dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP SWAYSOCK",
-            ),
-            (
-                "systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP",
-                "systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP SWAYSOCK",
-            ),
-            (
                 "exec_always ~/.config/sway/swayidle.sh",
                 "exec_always ~/.cargo/bin/genoa-idle activate sway",
             ),
@@ -95,6 +87,12 @@ const IDLE_SERVICE_CONFIG_MIGRATIONS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
 ];
+
+const SWAY_STARTUP_PATH: &str = ".config/sway/UserConfigs/Startup_Apps.conf";
+const SWAY_DBUS_ENVIRONMENT_COMMAND: &str =
+    "dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP";
+const SWAY_SYSTEMD_ENVIRONMENT_COMMAND: &str =
+    "systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP";
 
 const GEOCLUE_AGENT: &str = "/usr/lib/geoclue-2.0/demos/agent";
 const AUTOMATIC_TIMEZONE_MIGRATION_MARKER: &str = ".automatic-timezone-v1";
@@ -183,6 +181,9 @@ pub fn migrate_idle_service_commands(
         for (from, to) in *replacements {
             updated = updated.replace(from, to);
         }
+        if *relative_path == SWAY_STARTUP_PATH {
+            updated = normalize_sway_socket_environment(&updated);
+        }
         if updated != original {
             let path = path.to_str().ok_or_else(|| {
                 std::io::Error::other("idle service config path is not valid UTF-8")
@@ -191,6 +192,46 @@ pub fn migrate_idle_service_commands(
         }
     }
     Ok(())
+}
+
+/// Ensures Genoa's two Sway activation commands carry exactly one `SWAYSOCK`.
+/// Lines with any other trailing arguments are deliberately left alone.
+fn normalize_sway_socket_environment(contents: &str) -> String {
+    contents
+        .split_inclusive('\n')
+        .map(normalize_sway_socket_environment_line)
+        .collect()
+}
+
+fn normalize_sway_socket_environment_line(line: &str) -> String {
+    for command in [
+        SWAY_DBUS_ENVIRONMENT_COMMAND,
+        SWAY_SYSTEMD_ENVIRONMENT_COMMAND,
+    ] {
+        let Some(command_start) = line.find(command) else {
+            continue;
+        };
+        let before = &line[..command_start];
+        let after_command = &line[command_start + command.len()..];
+        let (arguments, suffix) = after_command
+            .split_once('#')
+            .map_or((after_command, ""), |(arguments, _comment)| {
+                (arguments, &after_command[arguments.len()..])
+            });
+        if arguments
+            .split_whitespace()
+            .all(|argument| argument == "SWAYSOCK")
+        {
+            let mut normalized = String::with_capacity(line.len());
+            normalized.push_str(before);
+            normalized.push_str(command);
+            normalized.push_str(" SWAYSOCK");
+            normalized.push_str(&arguments[arguments.trim_end().len()..]);
+            normalized.push_str(suffix);
+            return normalized;
+        }
+    }
+    line.to_string()
 }
 
 /// Adds the GeoClue authorization agent beside Genoa's GNOME Date & Time
@@ -1151,6 +1192,39 @@ mod tests {
             env.read_file_to_string(&niri_path).unwrap(),
             format!("{managed}\ncustom line\n")
         );
+    }
+
+    #[test]
+    fn idle_service_migration_adds_swaysock_once_and_stays_idempotent() {
+        let env = MockEnv::default();
+        let home = Path::new("/home/testuser");
+        let path = home.join(SWAY_STARTUP_PATH);
+        env.mock_files.borrow_mut().insert(
+            path.to_string_lossy().to_string(),
+            format!(
+                "exec {SWAY_DBUS_ENVIRONMENT_COMMAND} SWAYSOCK SWAYSOCK # activation\nexec {SWAY_SYSTEMD_ENVIRONMENT_COMMAND} SWAYSOCK SWAYSOCK\n"
+            ),
+        );
+
+        migrate_idle_service_commands(&env, home).unwrap();
+        let once = env.read_file_to_string(&path).unwrap();
+        migrate_idle_service_commands(&env, home).unwrap();
+
+        assert_eq!(env.read_file_to_string(&path).unwrap(), once);
+        assert_eq!(
+            once,
+            format!(
+                "exec {SWAY_DBUS_ENVIRONMENT_COMMAND} SWAYSOCK # activation\nexec {SWAY_SYSTEMD_ENVIRONMENT_COMMAND} SWAYSOCK\n"
+            )
+        );
+        assert!(!once.contains("SWAYSOCK SWAYSOCK"));
+    }
+
+    #[test]
+    fn sway_socket_normalization_preserves_custom_arguments() {
+        let line = format!("exec {SWAY_DBUS_ENVIRONMENT_COMMAND} SWAYSOCK --custom\n");
+
+        assert_eq!(normalize_sway_socket_environment(&line), line);
     }
 
     #[test]

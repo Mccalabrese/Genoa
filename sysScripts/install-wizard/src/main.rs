@@ -97,6 +97,22 @@ const GENOA_LOCK_PAM_HELPER_PATH: &str = "/usr/local/lib/genoa/genoa-lock-pam";
 const GENOA_LOCK_PAM_PATH: &str = "/etc/pam.d/genoa-lock";
 const GENOA_LOCK_PAM_POLICY: &str = "auth include system-local-login\n";
 const RETIRED_GTKLOCK_PACKAGES: &[&str] = &["gtklock", "gtklock-runshell-module"];
+const MANAGED_IDLE_SERVICE_MARKER: &str = "# Managed by Genoa Settings.";
+// This is the Genoa Sway idle service shipped before units carried the marker
+// above.  Its exact content is safe to adopt; anything merely similar may be
+// a person's custom service and must remain untouched.
+const LEGACY_GENOA_SWAY_IDLE_SERVICE_V1: &str = r#"[Unit]
+Description=Genoa idle manager for Sway
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/swayidle -w timeout 60 "/usr/bin/brightnessctl set 0%%" resume "/usr/bin/brightnessctl set 15%%" timeout 240 /usr/local/bin/genoa-lock timeout 270 "/usr/bin/swaymsg \"output * dpms off\"" resume "/usr/bin/swaymsg \"output * dpms on\"" timeout 600 "/usr/bin/systemctl suspend" before-sleep /usr/local/bin/genoa-lock after-resume "/usr/bin/systemctl --user restart genoa-sway-idle.service"
+Restart=on-failure
+RestartSec=2
+PassEnvironment=DBUS_SESSION_BUS_ADDRESS SWAYSOCK WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_RUNTIME_DIR
+"#;
 const IDLE_SERVICE_UNITS: &[(&str, &str)] = &[
     (
         "genoa-niri-idle.service",
@@ -246,7 +262,18 @@ fn setup_idle_services(home: &Path, sys: &impl CmdExecutor) -> Result<(), std::i
         let destination = systemd_user_dir.join(name);
         match sys.read_file_to_string(&destination) {
             Ok(existing) if existing == *contents => {}
-            Ok(existing) if !existing.contains("# Managed by Genoa Settings.") => {
+            Ok(existing) if is_recognized_legacy_idle_service(name, &existing) => {
+                println!(
+                    "   🔄 Adopting Genoa's previous {} service definition.",
+                    name
+                );
+                let destination = destination
+                    .to_str()
+                    .ok_or_else(|| std::io::Error::other("idle service path is not valid UTF-8"))?;
+                sys.write_string_to_file(destination, contents)?;
+                changed = true;
+            }
+            Ok(existing) if !existing.contains(MANAGED_IDLE_SERVICE_MARKER) => {
                 eprintln!(
                     "   ⚠️  {} was changed outside Genoa; leaving it untouched.",
                     destination.display()
@@ -274,6 +301,21 @@ fn setup_idle_services(home: &Path, sys: &impl CmdExecutor) -> Result<(), std::i
         sys.run_cmd("systemctl", &["--user", "daemon-reload"])?;
     }
     Ok(())
+}
+
+fn is_recognized_legacy_idle_service(name: &str, contents: &str) -> bool {
+    match name {
+        "genoa-sway-idle.service" => {
+            contents.trim_end_matches('\n')
+                == LEGACY_GENOA_SWAY_IDLE_SERVICE_V1.trim_end_matches('\n')
+        }
+        // A service produced by an early settings build may only lack the
+        // marker. Accept exactly that representation, never a partial match.
+        _ => IDLE_SERVICE_UNITS.iter().any(|(managed_name, current)| {
+            *managed_name == name
+                && contents == current.replacen(&format!("{MANAGED_IDLE_SERVICE_MARKER}\n"), "", 1)
+        }),
+    }
 }
 
 /// Remove the retired locker only after the new root-owned locker is present
@@ -1298,6 +1340,39 @@ mod tests {
             "systemctl".to_string(),
             vec!["--user".to_string(), "daemon-reload".to_string()]
         )));
+    }
+
+    #[test]
+    fn setup_idle_services_adopts_only_the_exact_legacy_sway_unit() {
+        let env = MockEnv::default();
+        let home = Path::new("/home/testuser");
+        let service = home.join(".config/systemd/user/genoa-sway-idle.service");
+        env.mock_files.borrow_mut().insert(
+            service.to_string_lossy().to_string(),
+            format!("{LEGACY_GENOA_SWAY_IDLE_SERVICE_V1}\n"),
+        );
+
+        setup_idle_services(home, &env).unwrap();
+
+        assert_eq!(
+            env.read_file_to_string(&service).unwrap(),
+            IDLE_SERVICE_UNITS[1].1
+        );
+    }
+
+    #[test]
+    fn setup_idle_services_preserves_an_unrecognized_sway_unit() {
+        let env = MockEnv::default();
+        let home = Path::new("/home/testuser");
+        let service = home.join(".config/systemd/user/genoa-sway-idle.service");
+        let custom = "[Service]\nExecStart=/home/testuser/bin/my-idle\n";
+        env.mock_files
+            .borrow_mut()
+            .insert(service.to_string_lossy().to_string(), custom.to_string());
+
+        setup_idle_services(home, &env).unwrap();
+
+        assert_eq!(env.read_file_to_string(&service).unwrap(), custom);
     }
 
     #[test]
