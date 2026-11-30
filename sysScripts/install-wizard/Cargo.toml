@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 colored = "3.0.0"
 dirs = "7.0.0"
+genoa-package-manager = { path = "../package-manager" }
 inquire = "0.9.1"
 regex = "1.12.2"
 run_script = "0.11.2"

@@ -252,9 +252,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "genoa-package-manager"
+version = "0.1.0"
+
+[[package]]
 name = "genoa-settings"
 version = "0.1.0"
 dependencies = [
+ "genoa-package-manager",
  "gtk4",
  "image",
  "libc",

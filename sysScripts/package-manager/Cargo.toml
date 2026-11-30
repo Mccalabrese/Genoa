@@ -1,0 +1,32 @@
+[package]
+name = "genoa-package-manager"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Optional application installer for Genoa"
+
+[[bin]]
+name = "genoa-packages"
+path = "src/main.rs"
+required-features = ["installer"]
+
+[features]
+default = ["installer"]
+installer = ["dep:inquire", "dep:tempfile"]
+
+[dependencies]
+inquire = { version = "0.9.1", optional = true }
+tempfile = { version = "3", optional = true }
+
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

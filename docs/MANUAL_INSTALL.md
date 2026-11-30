@@ -141,29 +141,19 @@ sudo pacman -S --needed --noconfirm \
 <!-- PKGLIST:END -->
 
 
-## 4. Install AUR Packages (Current List)
+## 4. Optional applications
 
-Bootstrap `yay` if missing:
+The base Genoa install uses only Arch repository packages. Personal desktop
+applications are optional; select them from **Genoa Settings → Optional
+packages** after installation.
 
-```bash
-if ! command -v yay >/dev/null 2>&1; then
-  cd "$HOME"
-  rm -rf yay-clone
-  git clone https://aur.archlinux.org/yay.git yay-clone
-  cd yay-clone
-  makepkg -si --noconfirm
-  cd "$HOME"
-  rm -rf yay-clone
-fi
-```
-
-Install current AUR set:
-
-```bash
-yay -S --needed --noconfirm \
-  zoom slack-desktop ledger-live-bin visual-studio-code-bin pinta \
-  ttf-victor-mono pear-desktop-bin
-```
+Repository applications install through Pacman. The Optional packages page can
+search repository packages and, after you explicitly enable Yay, AUR packages.
+AUR applications open a terminal that names the package, explains that its live
+PKGBUILD executes as your user, and asks before proceeding. If Yay is missing,
+Genoa shows its AUR source and pinned bootstrap revision and asks before it
+builds the helper.
+Turing-era NVIDIA is the only installer-managed AUR exception.
 
 ## 5. Build and Sync Rust Apps to ~/.cargo/bin
 
@@ -500,7 +490,7 @@ sudo reboot
 
 ## 12. Manual Equivalent of updater
 
-`updater` runs your configured package manager without a shell, offers firmware updates separately, then optionally stages a signed Genoa release. It never modifies your `~/Genoa` workspace.
+`updater` runs the fixed Pacman system update without a shell, offers firmware updates separately, then optionally stages a signed Genoa release. It never modifies your `~/Genoa` workspace.
 
 Existing installations migrate on their first legacy update: its refreshed installer rebuilds `updater` and opens the trust-initialization prompt in that same terminal. On first release update, `updater` displays the embedded Genoa release fingerprint and asks before importing its bundled public key into a private keyring at `~/.local/share/genoa/keyring`. Verify that fingerprint through an independent announcement before accepting it. It never downloads a key or modifies the user's normal GPG keyring. The updater accepts only signed `genoa-v*` tags made by that pinned key.
 
@@ -508,7 +498,7 @@ For a manual equivalent:
 
 ```bash
 # 1) Main update
-yay -Syu
+sudo pacman -Syu
 
 # 2) Firmware is an explicit decision
 if command -v fwupdmgr >/dev/null 2>&1; then

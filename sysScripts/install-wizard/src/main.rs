@@ -7,7 +7,8 @@
 //! Core Responsibilities:
 //! 1. **Hardware Detection:** Automatically identifies GPU vendors (NVIDIA/AMD/Intel)
 //!    via `lspci` and installs the appropriate drivers/VAAPI packages.
-//! 2. **Package Management:** Orchestrates `pacman` (official repo) and `yay` (AUR) installations.
+//! 2. **Package Management:** Installs Genoa's required Pacman packages.
+//!    Optional AUR software is never installed as part of the base system.
 //! 3. **Security Hardening:** Configures UFW, Polkit, and secure directory permissions.
 //! 4. **Config Deployment:** Links dotfiles and generates machine-specific secrets (API keys)
 //!    securely without storing them in git.
@@ -50,7 +51,7 @@ use crate::session::{
 };
 use crate::traits::CmdExecutor;
 use crate::update::{
-    get_ignored_packages, install_aur_packages, install_clepsydre_package, install_pacman_packages,
+    get_ignored_packages, install_clepsydre_package, install_pacman_packages,
     optimize_pacman_config,
 };
 use crate::user::{
@@ -62,17 +63,6 @@ use crate::user::{
 
 // Hardware Specific: AMD
 const AMD_PACKAGES: &[&str] = &["vulkan-radeon", "libva-mesa-driver", "xf86-video-amdgpu"];
-
-// AUR
-const AUR_PACKAGES: &[&str] = &[
-    "zoom",
-    "slack-desktop",
-    "ledger-live-bin",
-    "visual-studio-code-bin",
-    "pinta",
-    "ttf-victor-mono",
-    "pear-desktop-bin",
-];
 
 // The installer reaches sudo after running several helpers. Restrict command
 // lookup at process entry so none of those helpers—or sudo itself—can be
@@ -611,10 +601,11 @@ fn main() {
     //  SHARED LOGIC (Runs on Install AND Refresh)
     // ==========================================
 
-    // 1. Sync Standard & AUR Packages
+    // 1. Sync required repository packages. Optional applications, including
+    // AUR software, are selected separately and never make base installation
+    // depend on Yay.
     if run_options.sync_packages {
         println!("\n{}", "📦 Syncing Standard Packages...".blue().bold());
-        let mut packages_synced = true;
         let mut common_pkgs = match load_effective_packages(&repo_root, &home) {
             Ok(pkgs) => pkgs,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -640,17 +631,7 @@ fn main() {
             };
         }
 
-        if !AUR_PACKAGES.is_empty() {
-            println!("\n{}", "📦 Syncing AUR Packages...".blue().bold());
-            if let Err(e) = install_aur_packages(&live_sys, &home, AUR_PACKAGES) {
-                eprintln!("   ❌ Failed to install AUR packages: {}", e);
-                packages_synced = false;
-            };
-        }
-
-        if packages_synced {
-            println!("   ✅ Package synchronization complete.");
-        }
+        println!("   ✅ Package synchronization complete.");
     }
 
     println!("\n{}", "🌐 Configuring DNS proxy...".blue().bold());

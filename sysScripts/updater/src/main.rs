@@ -73,7 +73,6 @@ struct Global {
 
 #[derive(Deserialize, Debug)]
 struct UpdaterConfig {
-    update_command: Vec<String>,
     icon_success: String,
     icon_error: String,
     window_title: String,
@@ -161,14 +160,16 @@ fn send_notification(summary: &str, body: &str, icon: &Path, urgency: Urgency) -
     Ok(())
 }
 
-fn run_update_command(command: &[String]) -> Result<()> {
-    let (program, args) = command
-        .split_first()
-        .context("updater.update_command may not be empty")?;
-    let status = Command::new(program)
-        .args(args)
+/// Updates only packages supplied by Arch's configured repositories.
+///
+/// AUR helpers are deliberately not part of Genoa's baseline update path.
+/// People who opt into an AUR package can keep using their helper separately,
+/// without making every Genoa update depend on its availability.
+fn run_pacman_update() -> Result<()> {
+    let status = Command::new(SUDO)
+        .args([PACMAN, "-Syu"])
         .status()
-        .with_context(|| format!("Failed to run update command {program}"))?;
+        .context("Failed to start Pacman for the system update")?;
     if !status.success() {
         bail!("System package update failed with {status}");
     }
@@ -378,7 +379,7 @@ fn run_worker(config: &GlobalConfig) -> Result<()> {
     println!("{LOGO}");
     retire_broken_gtklock_module()?;
     println!("🚀 Starting system package update...");
-    run_update_command(&config.updater.update_command)?;
+    run_pacman_update()?;
     println!("   ✅ System packages are current.");
     offer_firmware_update()?;
     let workspace = resolve_workspace_path(config.repo.as_ref());
@@ -386,16 +387,11 @@ fn run_worker(config: &GlobalConfig) -> Result<()> {
 }
 
 fn run_launcher(config: &GlobalConfig) -> Result<()> {
-    let update_bin = config
-        .updater
-        .update_command
-        .first()
-        .context("updater.update_command may not be empty")?;
     if !check_dependency(&config.global.terminal) {
         bail!("Terminal not found: {}", config.global.terminal);
     }
-    if !check_dependency(update_bin) {
-        bail!("Update helper not found: {update_bin}");
+    if !check_dependency(PACMAN) || !check_dependency(SUDO) {
+        bail!("Pacman or sudo is unavailable; cannot update the system");
     }
 
     let current_exe = std::env::current_exe().context("Failed to locate sys-update")?;
