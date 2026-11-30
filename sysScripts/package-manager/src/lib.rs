@@ -4,8 +4,11 @@
 #[cfg(feature = "installer")]
 use inquire::Confirm;
 use std::{
-    io,
+    collections::HashSet,
+    io::{self, Read},
     process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 #[cfg(feature = "installer")]
@@ -15,9 +18,7 @@ const MAKEPKG: &str = "/usr/bin/makepkg";
 const PACMAN: &str = "/usr/bin/pacman";
 #[cfg(feature = "installer")]
 const SUDO: &str = "/usr/bin/sudo";
-#[cfg(feature = "installer")]
 const YAY: &str = "/usr/bin/yay";
-#[cfg(feature = "installer")]
 const TRUSTED_SYSTEM_PATH: &str = "/usr/bin:/bin";
 #[cfg(feature = "installer")]
 const YAY_AUR_URL: &str = "https://aur.archlinux.org/yay.git";
@@ -26,6 +27,10 @@ const YAY_PINNED_REF: &str = "refs/genoa/pinned-yay";
 // This full commit is reviewed alongside each signed Genoa release.
 #[cfg(feature = "installer")]
 const YAY_AUR_COMMIT: &str = "cb43f84828ab4f9700f7c6f9c6d7a923d4cfaff0";
+const MAX_SEARCH_TERMS: usize = 3;
+const MAX_SEARCH_OUTPUT_BYTES: u64 = 64 * 1024;
+const MAX_SEARCH_RESULTS_PER_SOURCE: usize = 30;
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PackageSource {
@@ -50,6 +55,20 @@ pub struct OptionalPackage {
     pub package_name: &'static str,
     pub description: &'static str,
     pub source: PackageSource,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackageSearchResult {
+    pub package_name: String,
+    pub source: PackageSource,
+}
+
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct PackageSearch {
+    pub results: Vec<PackageSearchResult>,
+    pub aur_searched: bool,
+    pub aur_error: Option<String>,
+    pub truncated: bool,
 }
 
 const OPTIONAL_PACKAGES: &[OptionalPackage] = &[
@@ -136,6 +155,48 @@ pub fn package_is_installed(package: &OptionalPackage) -> io::Result<bool> {
     Ok(status.success())
 }
 
+/// Searches configured Pacman repositories and, when present, the user's
+/// already-installed Yay helper.
+///
+/// Search terms are deliberately limited to simple package keywords rather
+/// than arbitrary Pacman regular expressions.
+///
+/// # Errors
+///
+/// Returns an error when the query is unsafe or either search command fails.
+pub fn search_packages(query: &str) -> io::Result<PackageSearch> {
+    let terms = validated_search_terms(query)?;
+    let (mut results, mut truncated) =
+        search_source(PACMAN, &["-Ssq"], &terms, PackageSource::Official)?;
+    let mut known_names: HashSet<String> = results
+        .iter()
+        .map(|result| result.package_name.clone())
+        .collect();
+    let aur_searched = std::path::Path::new(YAY).is_file();
+    let aur_error = if aur_searched {
+        match search_source(YAY, &["-Ssq", "--aur"], &terms, PackageSource::Aur) {
+            Ok((aur_results, aur_truncated)) => {
+                results.extend(
+                    aur_results
+                        .into_iter()
+                        .filter(|result| known_names.insert(result.package_name.clone())),
+                );
+                truncated |= aur_truncated;
+                None
+            }
+            Err(error) => Some(error.to_string()),
+        }
+    } else {
+        None
+    };
+    Ok(PackageSearch {
+        results,
+        aur_searched,
+        aur_error,
+        truncated,
+    })
+}
+
 /// Installs one catalogue package after a visible terminal confirmation.
 ///
 /// # Errors
@@ -147,11 +208,27 @@ pub fn install_optional_package(package: OptionalPackage) -> io::Result<()> {
     println!("Package: {}", package.package_name);
     println!("{}", package.description);
 
-    let question = match package.source {
-        PackageSource::Official => "Install this optional Arch package?",
-        PackageSource::Aur => {
-            "Install this optional AUR package? Its PKGBUILD will run as your user."
-        }
+    confirm_and_install(package.source, package.package_name)
+}
+
+/// Installs a package selected from the bounded package search.
+///
+/// # Errors
+///
+/// Returns an error when the package name is invalid or an approved package
+/// transaction fails.
+#[cfg(feature = "installer")]
+pub fn install_discovered_package(source: PackageSource, package_name: &str) -> io::Result<()> {
+    let package_name = validated_package_name(package_name)?;
+    println!("\n{} package: {package_name}", source.label());
+    confirm_and_install(source, package_name)
+}
+
+#[cfg(feature = "installer")]
+fn confirm_and_install(source: PackageSource, package_name: &str) -> io::Result<()> {
+    let question = match source {
+        PackageSource::Official => "Install this Arch repository package?",
+        PackageSource::Aur => "Install this AUR package? Its live PKGBUILD will run as your user.",
     };
     if !Confirm::new(question)
         .with_default(false)
@@ -162,11 +239,11 @@ pub fn install_optional_package(package: OptionalPackage) -> io::Result<()> {
         return Ok(());
     }
 
-    match package.source {
-        PackageSource::Official => install_pacman_package(package.package_name),
+    match source {
+        PackageSource::Official => install_pacman_package(package_name),
         PackageSource::Aur => {
             ensure_pinned_yay("this optional AUR application")?;
-            install_aur_packages(&[package.package_name])
+            install_aur_packages(&[package_name])
         }
     }
 }
@@ -176,6 +253,7 @@ pub fn install_optional_package(package: OptionalPackage) -> io::Result<()> {
 /// Returns an error when Pacman cannot complete the transaction.
 #[cfg(feature = "installer")]
 pub fn install_pacman_package(package: &str) -> io::Result<()> {
+    let package = validated_package_name(package)?;
     run_checked(
         trusted_command(SUDO).args([PACMAN, "-S", "--needed", package]),
         "Pacman installation",
@@ -284,9 +362,13 @@ pub fn install_aur_packages(packages: &[&str]) -> io::Result<()> {
     if !std::path::Path::new(YAY).is_file() {
         return Err(io::Error::other("Yay is not installed"));
     }
+    let packages = packages
+        .iter()
+        .map(|package| validated_package_name(package))
+        .collect::<io::Result<Vec<_>>>()?;
     let mut command = trusted_command(YAY);
     command.args(["-S", "--needed"]);
-    command.args(packages);
+    command.args(&packages);
     run_checked(&mut command, "AUR package installation")
 }
 
@@ -309,9 +391,192 @@ fn run_checked(command: &mut Command, operation: &str) -> io::Result<()> {
     }
 }
 
+fn search_source(
+    program: &str,
+    arguments: &[&str],
+    terms: &[&str],
+    source: PackageSource,
+) -> io::Result<(Vec<PackageSearchResult>, bool)> {
+    let mut command = Command::new(program);
+    command
+        .env("PATH", TRUSTED_SYSTEM_PATH)
+        .args(arguments)
+        .args(terms)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("package search did not provide stdout"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("package search did not provide stderr"))?;
+    let output_reader = thread::Builder::new()
+        .name("genoa-package-search-output".to_string())
+        .spawn(move || read_limited_search_output(stdout))
+        .map_err(|error| {
+            io::Error::other(format!("could not read package search output: {error}"))
+        })?;
+    let error_reader = match thread::Builder::new()
+        .name("genoa-package-search-errors".to_string())
+        .spawn(move || read_limited_search_output(stderr))
+    {
+        Ok(reader) => reader,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = output_reader.join();
+            return Err(io::Error::other(format!(
+                "could not read package search errors: {error}"
+            )));
+        }
+    };
+
+    let deadline = Instant::now() + SEARCH_TIMEOUT;
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            if let Err(error) = child.kill()
+                && error.kind() != io::ErrorKind::InvalidInput
+            {
+                let _ = child.wait();
+                let _ = output_reader.join();
+                let _ = error_reader.join();
+                return Err(error);
+            }
+            break child.wait()?;
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    let (output, truncated) = output_reader
+        .join()
+        .map_err(|_| io::Error::other("package search output reader stopped unexpectedly"))??;
+    let (errors, errors_truncated) = error_reader
+        .join()
+        .map_err(|_| io::Error::other("package search error reader stopped unexpectedly"))??;
+    if timed_out {
+        return Err(io::Error::other("package search timed out after 8 seconds"));
+    }
+    let errors = String::from_utf8_lossy(&errors);
+    if !status.success() && (status.code() != Some(1) || !errors.trim().is_empty()) {
+        return Err(io::Error::other(format!(
+            "{} package search failed with {status}: {}",
+            source.label(),
+            bounded_error_message(&errors, errors_truncated)
+        )));
+    }
+
+    let output = String::from_utf8_lossy(&output);
+    if source == PackageSource::Aur && yay_search_reported_error(&output) {
+        return Err(io::Error::other(
+            "Yay could not reach the AUR search service",
+        ));
+    }
+    let mut package_names = output
+        .lines()
+        .map(str::trim)
+        .filter(|package_name| is_valid_package_name(package_name));
+    let results = package_names
+        .by_ref()
+        .take(MAX_SEARCH_RESULTS_PER_SOURCE)
+        .map(|package_name| PackageSearchResult {
+            package_name: package_name.to_string(),
+            source,
+        })
+        .collect();
+    let result_limit_reached = package_names.next().is_some();
+    Ok((results, truncated || result_limit_reached))
+}
+
+fn read_limited_search_output(mut stdout: impl Read) -> io::Result<(Vec<u8>, bool)> {
+    let capacity = usize::try_from(MAX_SEARCH_OUTPUT_BYTES)
+        .map_err(|_| io::Error::other("package search output limit is too large"))?;
+    let mut output = Vec::with_capacity(capacity);
+    let mut buffer = [0_u8; 4096];
+    let mut truncated = false;
+    loop {
+        let read = stdout.read(&mut buffer)?;
+        if read == 0 {
+            return Ok((output, truncated));
+        }
+        let remaining = capacity.saturating_sub(output.len());
+        let copied = remaining.min(read);
+        output.extend_from_slice(&buffer[..copied]);
+        truncated |= copied < read;
+    }
+}
+
+fn validated_search_terms(query: &str) -> io::Result<Vec<&str>> {
+    let query = query.trim();
+    if query.is_empty() || query.len() > 64 {
+        return Err(io::Error::other(
+            "search for one to three package keywords, up to 64 characters",
+        ));
+    }
+    let terms: Vec<&str> = query.split_ascii_whitespace().collect();
+    if terms.is_empty()
+        || terms.len() > MAX_SEARCH_TERMS
+        || terms.iter().any(|term| {
+            term.is_empty()
+                || term.starts_with('-')
+                || !term
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+    {
+        return Err(io::Error::other(
+            "search terms may contain letters, numbers, hyphens, and underscores only",
+        ));
+    }
+    Ok(terms)
+}
+
+#[cfg(feature = "installer")]
+fn validated_package_name(package_name: &str) -> io::Result<&str> {
+    if is_valid_package_name(package_name) {
+        Ok(package_name)
+    } else {
+        Err(io::Error::other("invalid package name"))
+    }
+}
+
+fn is_valid_package_name(package_name: &str) -> bool {
+    !package_name.is_empty()
+        && package_name.len() <= 128
+        && package_name.bytes().enumerate().all(|(index, byte)| {
+            byte.is_ascii_alphanumeric()
+                || (index > 0 && matches!(byte, b'@' | b'.' | b'+' | b'-' | b'_'))
+        })
+}
+
+fn yay_search_reported_error(output: &str) -> bool {
+    output.contains("Error during AUR search")
+}
+
+fn bounded_error_message(error: &str, truncated: bool) -> String {
+    let error = error.trim();
+    if error.is_empty() {
+        return "no diagnostic output".to_string();
+    }
+    let mut message = error.chars().take(400).collect::<String>();
+    if truncated || error.chars().count() > 400 {
+        message.push('…');
+    }
+    message
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{PackageSource, optional_package, optional_packages};
+    use super::{
+        PackageSource, is_valid_package_name, optional_package, optional_packages,
+        validated_search_terms, yay_search_reported_error,
+    };
 
     #[test]
     fn optional_catalogue_has_unique_stable_ids() {
@@ -335,5 +600,28 @@ mod tests {
         assert_eq!(pinta.package_name, "pinta");
         assert!(optional_package("not-in-the-catalogue").is_none());
         Ok(())
+    }
+
+    #[test]
+    fn package_search_rejects_regexes_and_option_like_terms() {
+        assert!(validated_search_terms("obs studio").is_ok());
+        assert!(validated_search_terms("--help").is_err());
+        assert!(validated_search_terms(".").is_err());
+        assert!(validated_search_terms("one two three four").is_err());
+    }
+
+    #[test]
+    fn package_names_cannot_be_options_or_shell_syntax() {
+        assert!(is_valid_package_name("obs-studio"));
+        assert!(!is_valid_package_name("--needed"));
+        assert!(!is_valid_package_name("obs;sudo"));
+    }
+
+    #[test]
+    fn yay_network_errors_are_not_shown_as_empty_results() {
+        assert!(yay_search_reported_error(
+            " -> Error during AUR search: request failed"
+        ));
+        assert!(!yay_search_reported_error("zoom"));
     }
 }

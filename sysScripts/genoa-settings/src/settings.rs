@@ -16,7 +16,10 @@ use std::{
     time::Duration,
 };
 
-use genoa_package_manager::{OptionalPackage, optional_packages, package_is_installed};
+use genoa_package_manager::{
+    OptionalPackage, PackageSearch, PackageSearchResult, PackageSource, optional_packages,
+    package_is_installed, search_packages,
+};
 use genoa_settings::idle::{IdleProfile, IdleSettings};
 use genoa_settings::wallpaper::{
     DecodedThumbnail, Wallpaper, configured_lock_wallpaper, decode_thumbnail, load_wallpapers,
@@ -151,6 +154,35 @@ fn optional_packages_page() -> GtkBox {
         .orientation(Orientation::Vertical)
         .spacing(10)
         .build();
+    let (search_controls, search_results) = package_search_controls(&status);
+    list.append(
+        &Label::builder()
+            .label("Find a package")
+            .xalign(0.0)
+            .css_classes(["heading"])
+            .margin_top(4)
+            .build(),
+    );
+    list.append(
+        &Label::builder()
+            .label(
+                "Search Arch repositories and, when Yay is installed, the AUR. Package names only.",
+            )
+            .xalign(0.0)
+            .wrap(true)
+            .css_classes(["dim-label"])
+            .build(),
+    );
+    list.append(&search_controls);
+    list.append(&search_results);
+    list.append(
+        &Label::builder()
+            .label("Suggested applications")
+            .xalign(0.0)
+            .css_classes(["heading"])
+            .margin_top(10)
+            .build(),
+    );
     for package in optional_packages() {
         list.append(&optional_package_row(*package, &status));
     }
@@ -162,6 +194,185 @@ fn optional_packages_page() -> GtkBox {
     page.append(&scroll);
     page.append(&status);
     page
+}
+
+fn package_search_controls(status: &Label) -> (GtkBox, GtkBox) {
+    let controls = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(10)
+        .build();
+    let query = SearchEntry::builder()
+        .hexpand(true)
+        .placeholder_text("Search package names, e.g. obs-studio")
+        .tooltip_text("Use up to three words made of letters, numbers, hyphens, or underscores.")
+        .build();
+    let search = Button::with_label("Search packages");
+    search.add_css_class("suggested-action");
+    let results = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(8)
+        .build();
+    controls.append(&query);
+    controls.append(&search);
+
+    let search_on_enter = search.clone();
+    query.connect_activate(move |_| search_on_enter.emit_clicked());
+
+    let query_for_search = query;
+    let results_for_search = results.clone();
+    let status_for_search = status.clone();
+    search.connect_clicked(move |button| {
+        let query = query_for_search.text().to_string();
+        clear_children(&results_for_search);
+        results_for_search.append(&Label::new(Some("Searching packages…")));
+        button.set_sensitive(false);
+
+        let (sender, receiver) = mpsc::channel::<Result<PackageSearch, String>>();
+        if let Err(error) = thread::Builder::new()
+            .name("genoa-package-search".to_string())
+            .spawn(move || {
+                let result = search_packages(&query).map_err(|error| error.to_string());
+                let _ = sender.send(result);
+            })
+        {
+            clear_children(&results_for_search);
+            status_for_search.set_label(&format!("Could not start package search: {error}"));
+            button.set_sensitive(true);
+            return;
+        }
+
+        let results_for_response = results_for_search.clone();
+        let status_for_response = status_for_search.clone();
+        let search_button = button.clone();
+        glib::timeout_add_local(Duration::from_millis(50), move || {
+            match receiver.try_recv() {
+                Ok(Ok(search_results)) => {
+                    render_package_search_results(
+                        &results_for_response,
+                        &status_for_response,
+                        &search_results,
+                    );
+                    search_button.set_sensitive(true);
+                    glib::ControlFlow::Break
+                }
+                Ok(Err(error)) => {
+                    clear_children(&results_for_response);
+                    status_for_response.set_label(&format!("Package search failed: {error}"));
+                    search_button.set_sensitive(true);
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    clear_children(&results_for_response);
+                    status_for_response.set_label("Package search stopped unexpectedly.");
+                    search_button.set_sensitive(true);
+                    glib::ControlFlow::Break
+                }
+            }
+        });
+    });
+    (controls, results)
+}
+
+fn render_package_search_results(
+    results_container: &GtkBox,
+    status: &Label,
+    search: &PackageSearch,
+) {
+    clear_children(results_container);
+    if search.results.is_empty() {
+        results_container.append(
+            &Label::builder()
+                .label("No matching packages found.")
+                .xalign(0.0)
+                .css_classes(["dim-label"])
+                .build(),
+        );
+    } else {
+        for result in &search.results {
+            results_container.append(&package_search_result_row(result, status));
+        }
+    }
+    if !search.aur_searched {
+        results_container.append(&enable_aur_search_button(status));
+    }
+
+    let mut summary = format!("Found {} package result(s).", search.results.len());
+    if let Some(error) = &search.aur_error {
+        summary.push_str(" AUR search is unavailable: ");
+        summary.push_str(error);
+        summary.push('.');
+    } else if !search.aur_searched {
+        summary.push_str(" Yay is not installed, so AUR search is unavailable.");
+    }
+    if search.truncated {
+        summary.push_str(" Results were capped for responsiveness; use more specific terms.");
+    }
+    status.set_label(&summary);
+}
+
+fn package_search_result_row(result: &PackageSearchResult, status: &Label) -> GtkBox {
+    let row = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(12)
+        .margin_top(4)
+        .margin_bottom(4)
+        .margin_start(12)
+        .margin_end(12)
+        .build();
+    let details = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(2)
+        .hexpand(true)
+        .build();
+    details.append(
+        &Label::builder()
+            .label(&result.package_name)
+            .xalign(0.0)
+            .css_classes(["heading"])
+            .build(),
+    );
+    details.append(
+        &Label::builder()
+            .label(result.source.label())
+            .xalign(0.0)
+            .css_classes(["dim-label"])
+            .build(),
+    );
+    row.append(&details);
+    let button = Button::with_label("Install");
+    button.set_valign(Align::Center);
+    let source = result.source;
+    let package_name = result.package_name.clone();
+    let status = status.clone();
+    button.connect_clicked(move |_| match launch_discovered_package_installer(source, &package_name)
+    {
+        Ok(()) => status.set_label(&format!(
+            "Opened the installer for {package_name}. Reopen this page afterward to refresh its status."
+        )),
+        Err(error) => status.set_label(&error),
+    });
+    row.append(&button);
+    row
+}
+
+fn enable_aur_search_button(status: &Label) -> Button {
+    let button = Button::with_label("Enable AUR search");
+    button.set_halign(Align::Start);
+    let status = status.clone();
+    button.connect_clicked(move |_| match launch_package_terminal(["setup-yay"]) {
+        Ok(()) => status.set_label(
+            "Opened the Yay setup. Run this search again after the terminal reports that Yay is ready.",
+        ),
+        Err(error) => status.set_label(&error),
+    });
+    button
+}
+
+fn clear_children(container: &GtkBox) {
+    while let Some(child) = container.first_child() {
+        container.remove(&child);
+    }
 }
 
 fn optional_package_row(package: OptionalPackage, status: &Label) -> GtkBox {
@@ -234,13 +445,28 @@ fn install_optional_package_button(package: OptionalPackage, status: &Label) -> 
 }
 
 fn launch_package_installer(package_id: &str) -> Result<(), String> {
+    launch_package_terminal(["install", package_id])
+}
+
+fn launch_discovered_package_installer(
+    source: PackageSource,
+    package_name: &str,
+) -> Result<(), String> {
+    let source = match source {
+        PackageSource::Official => "official",
+        PackageSource::Aur => "aur",
+    };
+    launch_package_terminal(["install-package", source, package_name])
+}
+
+fn launch_package_terminal<const N: usize>(arguments: [&str; N]) -> Result<(), String> {
     let terminal = configured_terminal()?;
     let package_helper = current_user_binary("genoa-packages")?;
     Command::new(terminal)
         .arg("--title=Genoa Optional Packages")
         .arg("-e")
         .arg(package_helper)
-        .args(["install", package_id])
+        .args(arguments)
         .spawn()
         .map(|_| ())
         .map_err(|error| format!("could not open the package installer: {error}"))

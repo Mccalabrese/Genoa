@@ -147,10 +147,12 @@ The base Genoa install uses only Arch repository packages. Personal desktop
 applications are optional; select them from **Genoa Settings → Optional
 packages** after installation.
 
-Repository applications install through Pacman. AUR applications open a
-terminal that names the package, explains that its live PKGBUILD executes as
-your user, and asks before proceeding. If Yay is missing, Genoa shows its AUR
-source and pinned bootstrap revision and asks before it builds the helper.
+Repository applications install through Pacman. The Optional packages page can
+search repository packages and, after you explicitly enable Yay, AUR packages.
+AUR applications open a terminal that names the package, explains that its live
+PKGBUILD executes as your user, and asks before proceeding. If Yay is missing,
+Genoa shows its AUR source and pinned bootstrap revision and asks before it
+builds the helper.
 Turing-era NVIDIA is the only installer-managed AUR exception.
 
 ## 5. Build and Sync Rust Apps to ~/.cargo/bin
