@@ -1,7 +1,10 @@
 use std::path::Path;
 
-use crate::CmdExecutor;
 use crate::kernel::KernelFlavor;
+use crate::{
+    CmdExecutor,
+    update::{ensure_pinned_yay_for_legacy_nvidia, install_legacy_nvidia_aur_packages},
+};
 
 const TURING_IDS: &[&str] = &[
     "0x1e02", "0x1e04", "0x1e07", "0x1e30", // Titan RTX, 2080 Ti, Quadro...
@@ -161,12 +164,9 @@ pub fn find_igpu(sys: &impl CmdExecutor) -> Option<(String, String)> {
     amd_card.map(|card| (card, "amd".to_string()))
 }
 
-/// 1. Check if user is on old drivers and ignoring updates in their pacman conf.
-/// 2. If they are installing from scratch, install the AUR nvidia-580-dkms driver
-///    against the kernel profile selected by the user.
-/// 3. For users on old drivers, halt&warn, execute removing ignore line from pacman conf, pacman
-///    -Rdd old drivers, install the selected kernel, install AUR drivers, run mkinitcpio and
-///    grub-mkconfig if user is on grub, and force reboot to load the new drivers safely.
+/// Installs the legacy NVIDIA driver required by Turing cards. This is the
+/// one intentional AUR exception in the base installer: it is explicitly
+/// approved before either Yay bootstrap or any driver migration begins.
 pub fn setup_turing_gpu(
     kernel_flavor: KernelFlavor,
     sys: &impl CmdExecutor,
@@ -180,10 +180,21 @@ pub fn setup_turing_gpu(
             && trimmed.starts_with("IgnorePkg")
             && (trimmed.contains("nvidia") || trimmed.contains("nvidia-dkms"))
     });
-    if is_legacy_nvidia
-        && !inquire::Confirm::new("⚠️  Legacy NVIDIA configuration detected. We need to migrate you to the new AUR drivers to restore mainline kernel support. This will rebuild your drivers and reboot your computer. Proceed?").with_default(true).prompt().unwrap_or(false) {        
-            std::process::exit(1);
+    let needs_legacy_driver = is_legacy_nvidia || !drivers_installed;
+    if needs_legacy_driver {
+        let approved = inquire::Confirm::new(
+            "⚠️  NVIDIA Turing requires optional AUR drivers. Genoa will build a pinned Yay revision if needed, rebuild your driver stack, and reboot. Continue?",
+        )
+        .with_default(false)
+        .prompt()
+        .unwrap_or(false);
+        if !approved {
+            return Err(std::io::Error::other(
+                "Legacy NVIDIA setup was cancelled before any driver packages were changed",
+            ));
         }
+        ensure_pinned_yay_for_legacy_nvidia()?;
+    }
     let mut inside_multilib = false;
     let mut lines: Vec<String> = pac_conf_content.lines().map(|s| s.to_string()).collect();
     for line in &mut lines {
@@ -215,7 +226,7 @@ pub fn setup_turing_gpu(
     if modified {
         sys.run_cmd("sudo", &["pacman", "-Sy"])?;
     }
-    if is_legacy_nvidia || !drivers_installed {
+    if needs_legacy_driver {
         let _ = sys.run_cmd_ignore_err(
             "sudo",
             &[
@@ -236,22 +247,11 @@ pub fn setup_turing_gpu(
         kernel_args.extend(kernel_flavor.kernel_packages());
         sys.run_cmd("sudo", &kernel_args)?; // Ensure the selected kernel and its DKMS headers are installed
     }
-    if is_legacy_nvidia || !drivers_installed {
+    if needs_legacy_driver {
         println!("   👉 Installing legacy NVIDIA drivers from AUR...");
-        sys.run_cmd(
-            "yay",
-            &[
-                "-S",
-                "--noconfirm",
-                "nvidia-580xx-dkms",
-                "nvidia-580xx-utils",
-                "nvidia-580xx-settings",
-                "libva-nvidia-driver",
-            ],
-        )?;
-        let _ = sys.run_cmd_ignore_err("yay", &["-S", "--noconfirm", "lib32-nvidia-580xx-utils"]); // Install 32-bit
+        install_legacy_nvidia_aur_packages()?;
     }
-    if is_legacy_nvidia || !drivers_installed {
+    if needs_legacy_driver {
         sys.run_cmd("sudo", &["mkinitcpio", "-P"])?; // Regenerate initramfs
         if sys.path_exists(Path::new("/boot/grub/grub.cfg")) {
             let _ = sys.run_cmd_ignore_err("sudo", &["grub-mkconfig", "-o", "/boot/grub/grub.cfg"]); // Regenerate GRUB config if GRUB is present

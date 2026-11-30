@@ -1,6 +1,6 @@
 use crate::traits::CmdExecutor;
 use colored::*;
-use inquire::Confirm;
+use genoa_package_manager::{LEGACY_NVIDIA_AUR_PACKAGES, ensure_pinned_yay, install_aur_packages};
 use std::path::Path;
 
 const CLEPSYDRE_PACKAGE_NAME: &str = "clepsydre-git-r.head-2-x86_64.pkg.tar.zst";
@@ -9,11 +9,6 @@ const CLEPSYDRE_PACKAGE_VERSION: &str = "r.head-2";
 const CLEPSYDRE_PACKAGE_URL: &str = "https://github.com/Mccalabrese/Genoa/releases/download/v0.2.0/clepsydre-git-r.head-2-x86_64.pkg.tar.zst";
 const CLEPSYDRE_PACKAGE_SHA256: &str =
     "3676fbf63c049f0989486ac586c803907682d2cd5f7141c93ce5a81e2d4fec4f";
-const YAY_AUR_URL: &str = "https://aur.archlinux.org/yay.git";
-const YAY_PINNED_REF: &str = "refs/genoa/pinned-yay";
-// This full commit is part of the signed Genoa release. Update it only after
-// reviewing a new Yay revision, then ship the new installer in a signed tag.
-const YAY_AUR_COMMIT: &str = "cb43f84828ab4f9700f7c6f9c6d7a923d4cfaff0";
 
 /// Ensures that every requested repository package is installed.
 ///
@@ -117,108 +112,21 @@ pub fn install_clepsydre_package(
     install_result
 }
 
-/// Bootstraps a reviewed, pinned Yay revision when it is not yet installed.
+/// Ensures the explicitly requested legacy NVIDIA flow has a reviewed, pinned
+/// Yay helper available before it changes any installed driver packages.
 ///
-/// The user must opt in because building an AUR package executes its PKGBUILD
-/// as the current user and may subsequently request sudo for installation.
-pub fn install_aur_packages(
-    sys: &impl CmdExecutor,
-    home: &Path,
-    aur_packages: &[&str],
-) -> Result<(), std::io::Error> {
-    let missing_packages: Vec<&str> = aur_packages
-        .iter()
-        .copied()
-        .filter(|package| !sys.is_package_installed(package))
-        .collect();
-    if missing_packages.is_empty() {
-        return Ok(());
-    }
-    if !sys.command_exists("yay") && !bootstrap_pinned_yay(sys, home)? {
-        println!("   ⏭️  AUR package synchronization skipped.");
-        return Ok(());
-    }
-
-    let mut args = vec!["-S", "--needed", "--noconfirm"];
-    args.extend(missing_packages);
-    if sys.run_cmd("yay", &args).is_err() {
-        eprintln!("{}", "⚠️  AUR Warning.".yellow());
-    }
-    Ok(())
+/// Ordinary Genoa installation never reaches this function. Building an AUR
+/// package executes its PKGBUILD as the current user and may subsequently
+/// request sudo for installation, so this path is deliberately opt-in.
+pub fn ensure_pinned_yay_for_legacy_nvidia() -> Result<(), std::io::Error> {
+    ensure_pinned_yay("legacy NVIDIA support")
 }
 
-fn bootstrap_pinned_yay(sys: &impl CmdExecutor, home: &Path) -> Result<bool, std::io::Error> {
-    println!("   🔐 Yay is not installed and must be built from the AUR.");
-    println!("      Source: {YAY_AUR_URL}");
-    println!("      Pinned revision: {YAY_AUR_COMMIT}");
-    println!("      Building an AUR package runs its PKGBUILD as your user.");
-
-    let approved = Confirm::new("Build this reviewed Yay revision and continue?")
-        .with_default(false)
-        .prompt()
-        .unwrap_or(false);
-    if !approved {
-        return Ok(false);
-    }
-
-    println!("   ⬇️  Bootstrapping pinned Yay revision...");
-    checkout_and_install_pinned_yay(sys, home)?;
-    println!("   ✅ Installed pinned Yay revision.");
-    Ok(true)
-}
-
-fn checkout_and_install_pinned_yay(
-    sys: &impl CmdExecutor,
-    home: &Path,
-) -> Result<(), std::io::Error> {
-    let cache_dir = home.join(".cache/genoa");
-    let clone_path = sys.create_private_temp_dir(&cache_dir, "yay-bootstrap-")?;
-    let clone_dest = clone_path
-        .to_str()
-        .ok_or_else(|| std::io::Error::other("Invalid Yay checkout path"))?;
-    let pinned_refspec = format!("{YAY_AUR_COMMIT}:{YAY_PINNED_REF}");
-
-    let result = (|| {
-        sys.run_cmd("git", &["init", "--quiet", clone_dest])?;
-        sys.run_cmd_in_dir(
-            &clone_path,
-            "git",
-            &[
-                "fetch",
-                "--depth=1",
-                "--no-tags",
-                YAY_AUR_URL,
-                &pinned_refspec,
-            ],
-        )?;
-        sys.run_cmd_in_dir(
-            &clone_path,
-            "git",
-            &["checkout", "--detach", YAY_PINNED_REF],
-        )?;
-
-        let actual_revision =
-            sys.command_output("git", &["-C", clone_dest, "rev-parse", "--verify", "HEAD"])?;
-        if actual_revision.trim() != YAY_AUR_COMMIT {
-            return Err(std::io::Error::other(format!(
-                "Yay checkout verification failed: expected {YAY_AUR_COMMIT}, got {}",
-                actual_revision.trim()
-            )));
-        }
-
-        sys.run_cmd_in_dir(
-            &clone_path,
-            "makepkg",
-            &["--syncdeps", "--install", "--noconfirm"],
-        )
-    })();
-
-    let cleanup_result = sys.remove_dir_all(&clone_path);
-    if let Err(error) = result {
-        eprintln!("{}", "❌ Failed to install pinned Yay from AUR.".red());
-        return Err(error);
-    }
-    cleanup_result?;
+/// Installs the legacy NVIDIA packages after the caller has explicitly
+/// approved and prepared the optional AUR helper.
+pub fn install_legacy_nvidia_aur_packages() -> Result<(), std::io::Error> {
+    install_aur_packages(LEGACY_NVIDIA_AUR_PACKAGES)?;
+    let _ = install_aur_packages(&["lib32-nvidia-580xx-utils"]);
     Ok(())
 }
 
@@ -406,102 +314,5 @@ mod tests {
         let binding = env.mock_files.borrow();
         let updated = binding.get("/etc/pacman.conf").unwrap();
         assert!(!updated.contains("NoExtract = usr/share/wayland-sessions"));
-    }
-
-    #[test]
-    fn test_install_aur_packages_runs_yay_when_present() {
-        let mut env = MockEnv::default();
-        env.available_commands.insert("yay".to_string());
-        let result = install_aur_packages(&env, Path::new("/home/testuser"), &["pkg-a"]);
-        assert!(result.is_ok());
-        let log = env.cmd_log.borrow();
-        assert!(log.iter().any(|entry| {
-            entry.0 == "yay"
-                && entry.1
-                    == ["-S", "--needed", "--noconfirm", "pkg-a"]
-                        .iter()
-                        .map(|s| s.to_string())
-                        .collect::<Vec<_>>()
-        }));
-    }
-
-    #[test]
-    fn test_install_aur_packages_skips_the_yay_call_when_all_are_installed() {
-        let mut env = MockEnv::default();
-        env.available_commands.insert("yay".to_string());
-        env.installed_packages.insert("pkg-a".to_string());
-
-        install_aur_packages(&env, Path::new("/home/testuser"), &["pkg-a"]).unwrap();
-        assert!(env.cmd_log.borrow().is_empty());
-    }
-
-    #[test]
-    fn test_pinned_yay_fetch_is_shallow_and_verifies_revision_before_building() {
-        let env = MockEnv::default();
-        let clone_path = "/home/testuser/.cache/genoa/yay-bootstrap-mock-0";
-        env.command_outputs.borrow_mut().insert(
-            (
-                "git".to_string(),
-                vec![
-                    "-C".to_string(),
-                    clone_path.to_string(),
-                    "rev-parse".to_string(),
-                    "--verify".to_string(),
-                    "HEAD".to_string(),
-                ],
-            ),
-            format!("{YAY_AUR_COMMIT}\n"),
-        );
-
-        let result = checkout_and_install_pinned_yay(&env, Path::new("/home/testuser"));
-
-        assert!(result.is_ok());
-        let log = env.cmd_log.borrow();
-        assert_eq!(
-            log[0],
-            (
-                "git".to_string(),
-                vec![
-                    "init".to_string(),
-                    "--quiet".to_string(),
-                    clone_path.to_string(),
-                ],
-            )
-        );
-        assert_eq!(
-            log[1],
-            (
-                "git".to_string(),
-                vec![
-                    "fetch".to_string(),
-                    "--depth=1".to_string(),
-                    "--no-tags".to_string(),
-                    YAY_AUR_URL.to_string(),
-                    format!("{YAY_AUR_COMMIT}:{YAY_PINNED_REF}"),
-                ],
-            )
-        );
-        assert_eq!(
-            log[2],
-            (
-                "git".to_string(),
-                vec![
-                    "checkout".to_string(),
-                    "--detach".to_string(),
-                    YAY_PINNED_REF.to_string(),
-                ],
-            )
-        );
-        assert_eq!(
-            log[3],
-            (
-                "makepkg".to_string(),
-                vec![
-                    "--syncdeps".to_string(),
-                    "--install".to_string(),
-                    "--noconfirm".to_string(),
-                ],
-            )
-        );
     }
 }

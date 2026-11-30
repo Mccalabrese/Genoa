@@ -190,6 +190,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "genoa-package-manager"
+version = "0.1.0"
+dependencies = [
+ "inquire",
+ "tempfile",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -248,6 +256,7 @@ version = "0.2.0"
 dependencies = [
  "colored",
  "dirs",
+ "genoa-package-manager",
  "inquire",
  "regex",
  "run_script",

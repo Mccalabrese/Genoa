@@ -7,7 +7,8 @@
 //! Core Responsibilities:
 //! 1. **Hardware Detection:** Automatically identifies GPU vendors (NVIDIA/AMD/Intel)
 //!    via `lspci` and installs the appropriate drivers/VAAPI packages.
-//! 2. **Package Management:** Orchestrates `pacman` (official repo) and `yay` (AUR) installations.
+//! 2. **Package Management:** Installs Genoa's required Pacman packages.
+//!    Optional AUR software is never installed as part of the base system.
 //! 3. **Security Hardening:** Configures UFW, Polkit, and secure directory permissions.
 //! 4. **Config Deployment:** Links dotfiles and generates machine-specific secrets (API keys)
 //!    securely without storing them in git.
@@ -50,7 +51,7 @@ use crate::session::{
 };
 use crate::traits::CmdExecutor;
 use crate::update::{
-    get_ignored_packages, install_aur_packages, install_clepsydre_package, install_pacman_packages,
+    get_ignored_packages, install_clepsydre_package, install_pacman_packages,
     optimize_pacman_config,
 };
 use crate::user::{
@@ -62,17 +63,6 @@ use crate::user::{
 
 // Hardware Specific: AMD
 const AMD_PACKAGES: &[&str] = &["vulkan-radeon", "libva-mesa-driver", "xf86-video-amdgpu"];
-
-// AUR
-const AUR_PACKAGES: &[&str] = &[
-    "zoom",
-    "slack-desktop",
-    "ledger-live-bin",
-    "visual-studio-code-bin",
-    "pinta",
-    "ttf-victor-mono",
-    "pear-desktop-bin",
-];
 
 // The installer reaches sudo after running several helpers. Restrict command
 // lookup at process entry so none of those helpers—or sudo itself—can be
@@ -97,7 +87,8 @@ const GENOA_LOCK_PAM_HELPER_PATH: &str = "/usr/local/lib/genoa/genoa-lock-pam";
 const GENOA_LOCK_PAM_PATH: &str = "/etc/pam.d/genoa-lock";
 const GENOA_LOCK_PAM_POLICY: &str = "auth include system-local-login\n";
 const RETIRED_GTKLOCK_PACKAGES: &[&str] = &["gtklock", "gtklock-runshell-module"];
-const MANAGED_IDLE_SERVICE_MARKER: &str = "# Managed by Genoa Settings.";
+const MANAGED_IDLE_SERVICE_MARKER: &str =
+    "# Managed by Genoa Settings. Local edits are preserved rather than overwritten.\n";
 // This is the Genoa Sway idle service shipped before units carried the marker
 // above.  Its exact content is safe to adopt; anything merely similar may be
 // a person's custom service and must remain untouched.
@@ -123,7 +114,6 @@ const IDLE_SERVICE_UNITS: &[(&str, &str)] = &[
         include_str!("../../idle-manager/genoa-sway-idle.service"),
     ),
 ];
-
 fn restrict_command_path() {
     // SAFETY: called by main before any threads or child processes exist; see
     // Rust 2024's environment-mutation safety requirement.
@@ -313,7 +303,7 @@ fn is_recognized_legacy_idle_service(name: &str, contents: &str) -> bool {
         // marker. Accept exactly that representation, never a partial match.
         _ => IDLE_SERVICE_UNITS.iter().any(|(managed_name, current)| {
             *managed_name == name
-                && contents == current.replacen(&format!("{MANAGED_IDLE_SERVICE_MARKER}\n"), "", 1)
+                && contents == current.replacen(MANAGED_IDLE_SERVICE_MARKER, "", 1)
         }),
     }
 }
@@ -653,10 +643,11 @@ fn main() {
     //  SHARED LOGIC (Runs on Install AND Refresh)
     // ==========================================
 
-    // 1. Sync Standard & AUR Packages
+    // 1. Sync required repository packages. Optional applications, including
+    // AUR software, are selected separately and never make base installation
+    // depend on Yay.
     if run_options.sync_packages {
         println!("\n{}", "📦 Syncing Standard Packages...".blue().bold());
-        let mut packages_synced = true;
         let mut common_pkgs = match load_effective_packages(&repo_root, &home) {
             Ok(pkgs) => pkgs,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -682,17 +673,7 @@ fn main() {
             };
         }
 
-        if !AUR_PACKAGES.is_empty() {
-            println!("\n{}", "📦 Syncing AUR Packages...".blue().bold());
-            if let Err(e) = install_aur_packages(&live_sys, &home, AUR_PACKAGES) {
-                eprintln!("   ❌ Failed to install AUR packages: {}", e);
-                packages_synced = false;
-            };
-        }
-
-        if packages_synced {
-            println!("   ✅ Package synchronization complete.");
-        }
+        println!("   ✅ Package synchronization complete.");
     }
 
     println!("\n{}", "🌐 Configuring DNS proxy...".blue().bold());

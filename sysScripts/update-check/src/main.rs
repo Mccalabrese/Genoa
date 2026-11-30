@@ -1,6 +1,6 @@
 //! Waybar Updates Module (waybar-updates)
 //!
-//! A lightweight utility to check for system updates (Pacman/Yay) and display the count in Waybar.
+//! A lightweight utility to check for system updates and display the count in Waybar.
 //!
 //! Design Priorities:
 //! 1. **Speed:** Checks must be fast to avoid blocking the bar startup.
@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const CHECKUPDATES: &str = "/usr/bin/checkupdates";
-const YAY: &str = "/usr/bin/yay";
 
 fn expand_path(path: &str) -> PathBuf {
     if let Some(stripped) = path.strip_prefix("~/")
@@ -106,14 +105,11 @@ fn run_update_source(program: &str, args: &[&str]) -> Result<usize> {
     );
 }
 
-/// Recognizes only documented, clean no-update outcomes for the fixed commands.
+/// Recognizes the documented clean no-update outcome for the fixed command.
 ///
-/// `checkupdates` reserves exit 2 for no updates. `yay -Qua` follows Pacman's
-/// exit-1 convention, but 1 is also a generic error, so it is accepted only
-/// when Yay produced no diagnostic output.
-fn is_expected_no_updates(program: &str, exit_code: Option<i32>, stderr: &str) -> bool {
-    (program == CHECKUPDATES && exit_code == Some(2))
-        || (program == YAY && exit_code == Some(1) && stderr.trim().is_empty())
+/// `checkupdates` reserves exit 2 for no updates.
+fn is_expected_no_updates(program: &str, exit_code: Option<i32>, _stderr: &str) -> bool {
+    program == CHECKUPDATES && exit_code == Some(2)
 }
 
 fn count_update_lines(stdout: &[u8]) -> usize {
@@ -123,14 +119,12 @@ fn count_update_lines(stdout: &[u8]) -> usize {
         .count()
 }
 
-/// Checks official-repository and AUR upgrades using fixed, allowlisted commands.
+/// Checks official-repository upgrades using a fixed, allowlisted command.
 ///
-/// `checkupdates` covers Pacman repositories and `yay -Qua` covers foreign/AUR packages.
-/// Neither command is sourced from user-editable configuration or passed through a shell.
+/// Optional AUR application updates are intentionally kept out of the global
+/// update badge so its count always matches what `sys-update` will install.
 fn run_check() -> Result<usize> {
-    let official_updates = run_update_source(CHECKUPDATES, &[])?;
-    let aur_updates = run_update_source(YAY, &["-Qua"])?;
-    Ok(official_updates + aur_updates)
+    run_update_source(CHECKUPDATES, &[])
 }
 
 // --- Output Formatters (Waybar JSON Protocol) ---
@@ -235,7 +229,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CHECKUPDATES, YAY, count_update_lines, is_expected_no_updates};
+    use super::{CHECKUPDATES, count_update_lines, is_expected_no_updates};
 
     #[test]
     fn update_output_counts_only_nonempty_package_lines() {
@@ -247,9 +241,5 @@ mod tests {
     fn only_clean_program_specific_no_update_statuses_are_accepted() {
         assert!(is_expected_no_updates(CHECKUPDATES, Some(2), ""));
         assert!(!is_expected_no_updates(CHECKUPDATES, Some(1), ""));
-
-        assert!(is_expected_no_updates(YAY, Some(1), ""));
-        assert!(!is_expected_no_updates(YAY, Some(1), "network unavailable"));
-        assert!(!is_expected_no_updates(YAY, Some(2), ""));
     }
 }

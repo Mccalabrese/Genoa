@@ -49,7 +49,8 @@ cache_file = "~/.cache/wallpapers.json"
 # Settings for our updater module
 # -------------------------------
 [update_check]
-# update-check uses fixed, allowlisted checkupdates and yay commands.
+# update-check tracks the official Pacman repositories. Optional AUR app
+# updates are managed separately, so this count matches sys-update exactly.
 # The file to cache the last known count
 cache_file = "~/.cache/update-check.json"
 # Icon to show if check fails but cache is available
