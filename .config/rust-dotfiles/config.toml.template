@@ -59,8 +59,9 @@ stale_icon = "⚠"
 error_icon = "!"
 
 [updater]
-# Genoa updates Arch repository packages with Pacman. Optional AUR apps are
-# managed separately so a missing or broken AUR helper cannot block updates.
+# The updater uses the fixed system Yay binary when installed, otherwise
+# falls back to the fixed system Pacman binary. There is no shell command here
+# to customize or parse.
 # Full paths to your icons (using ~)
 icon_success = "/usr/share/icons/Adwaita/48x48/status/software-update-available.png"
 icon_error = "/usr/share/icons/Adwaita/48x48/status/dialog-error.png"

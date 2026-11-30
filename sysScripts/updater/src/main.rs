@@ -47,6 +47,7 @@ const LOGO: &str = concat!(
 const TRUSTED_SYSTEM_PATH: &str = "/usr/bin:/bin";
 const SYSTEM_RUSTUP: &str = "/usr/bin/rustup";
 const PACMAN: &str = "/usr/bin/pacman";
+const YAY: &str = "/usr/bin/yay";
 const SUDO: &str = "/usr/bin/sudo";
 const RETIRED_GTKLOCK_MODULE: &str = "gtklock-runshell-module";
 
@@ -160,16 +161,25 @@ fn send_notification(summary: &str, body: &str, icon: &Path, urgency: Urgency) -
     Ok(())
 }
 
-/// Updates only packages supplied by Arch's configured repositories.
-///
-/// AUR helpers are deliberately not part of Genoa's baseline update path.
-/// People who opt into an AUR package can keep using their helper separately,
-/// without making every Genoa update depend on its availability.
-fn run_pacman_update() -> Result<()> {
-    let status = Command::new(SUDO)
-        .args([PACMAN, "-Syu"])
+/// Select a fixed package manager rather than executing a user-configured
+/// command. Yay is optional; systems without it still receive official
+/// repository updates through Pacman.
+fn update_program() -> Result<&'static str> {
+    if check_dependency(YAY) {
+        return Ok(YAY);
+    }
+    if check_dependency(PACMAN) {
+        return Ok(PACMAN);
+    }
+    bail!("Neither Yay nor Pacman is available at its expected system path")
+}
+
+fn run_system_update() -> Result<()> {
+    let program = update_program()?;
+    let status = Command::new(program)
+        .arg("-Syu")
         .status()
-        .context("Failed to start Pacman for the system update")?;
+        .with_context(|| format!("Failed to run update command {program}"))?;
     if !status.success() {
         bail!("System package update failed with {status}");
     }
@@ -379,7 +389,7 @@ fn run_worker(config: &GlobalConfig) -> Result<()> {
     println!("{LOGO}");
     retire_broken_gtklock_module()?;
     println!("🚀 Starting system package update...");
-    run_pacman_update()?;
+    run_system_update()?;
     println!("   ✅ System packages are current.");
     offer_firmware_update()?;
     let workspace = resolve_workspace_path(config.repo.as_ref());
@@ -390,9 +400,7 @@ fn run_launcher(config: &GlobalConfig) -> Result<()> {
     if !check_dependency(&config.global.terminal) {
         bail!("Terminal not found: {}", config.global.terminal);
     }
-    if !check_dependency(PACMAN) || !check_dependency(SUDO) {
-        bail!("Pacman or sudo is unavailable; cannot update the system");
-    }
+    let _ = update_program()?;
 
     let current_exe = std::env::current_exe().context("Failed to locate sys-update")?;
     let idle_helper = dirs::home_dir()
@@ -498,5 +506,23 @@ mod tests {
         assert!(!firmware_updates_available(
             &std::process::ExitStatus::from_raw(1 << 8)
         ));
+    }
+
+    #[test]
+    fn updater_config_remains_compatible_without_legacy_update_command() {
+        let config: GlobalConfig = toml::from_str(
+            r#"
+            [global]
+            terminal = "ghostty"
+
+            [updater]
+            icon_success = "/success.png"
+            icon_error = "/error.png"
+            window_title = "System Update"
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(config.updater.window_title, "System Update");
     }
 }

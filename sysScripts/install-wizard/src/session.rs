@@ -784,11 +784,6 @@ pub fn enforce_session_order(
         ("niri.desktop", "10-niri.desktop", "1. Niri"),
         ("sway.desktop", "20-sway.desktop", "2. Sway (Battery)"),
         ("gnome.desktop", "40-gnome.desktop", "3. Gnome"),
-        (
-            "gnome-wayland.desktop",
-            "40-gnome-wayland.desktop",
-            "3. Gnome-wayland",
-        ), // Handle Arch variation
     ];
 
     for (expected_name, custom_name, display_name) in updates {

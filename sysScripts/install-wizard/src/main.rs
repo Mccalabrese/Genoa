@@ -87,18 +87,11 @@ const GENOA_LOCK_PAM_HELPER_PATH: &str = "/usr/local/lib/genoa/genoa-lock-pam";
 const GENOA_LOCK_PAM_PATH: &str = "/etc/pam.d/genoa-lock";
 const GENOA_LOCK_PAM_POLICY: &str = "auth include system-local-login\n";
 const RETIRED_GTKLOCK_PACKAGES: &[&str] = &["gtklock", "gtklock-runshell-module"];
-const IDLE_SERVICE_UNITS: &[(&str, &str)] = &[
-    (
-        "genoa-niri-idle.service",
-        include_str!("../../idle-manager/genoa-niri-idle.service"),
-    ),
-    (
-        "genoa-sway-idle.service",
-        include_str!("../../idle-manager/genoa-sway-idle.service"),
-    ),
-];
 const MANAGED_IDLE_SERVICE_MARKER: &str =
     "# Managed by Genoa Settings. Local edits are preserved rather than overwritten.\n";
+// This is the Genoa Sway idle service shipped before units carried the marker
+// above.  Its exact content is safe to adopt; anything merely similar may be
+// a person's custom service and must remain untouched.
 const LEGACY_GENOA_SWAY_IDLE_SERVICE_V1: &str = r#"[Unit]
 Description=Genoa idle manager for Sway
 After=graphical-session.target
@@ -111,7 +104,16 @@ Restart=on-failure
 RestartSec=2
 PassEnvironment=DBUS_SESSION_BUS_ADDRESS SWAYSOCK WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_RUNTIME_DIR
 "#;
-
+const IDLE_SERVICE_UNITS: &[(&str, &str)] = &[
+    (
+        "genoa-niri-idle.service",
+        include_str!("../../idle-manager/genoa-niri-idle.service"),
+    ),
+    (
+        "genoa-sway-idle.service",
+        include_str!("../../idle-manager/genoa-sway-idle.service"),
+    ),
+];
 fn restrict_command_path() {
     // SAFETY: called by main before any threads or child processes exist; see
     // Rust 2024's environment-mutation safety requirement.
@@ -253,7 +255,7 @@ fn setup_idle_services(home: &Path, sys: &impl CmdExecutor) -> Result<(), std::i
             Ok(existing) if is_recognized_legacy_idle_service(name, &existing) => {
                 println!(
                     "   🔄 Adopting Genoa's previous {} service definition.",
-                    name.trim_end_matches(".service")
+                    name
                 );
                 let destination = destination
                     .to_str()
@@ -291,21 +293,19 @@ fn setup_idle_services(home: &Path, sys: &impl CmdExecutor) -> Result<(), std::i
     Ok(())
 }
 
-/// Returns true only for complete, known Genoa service definitions from before
-/// the managed-unit marker existed. This lets old Genoa installations migrate
-/// without treating an arbitrary user service as Genoa-owned.
-fn is_recognized_legacy_idle_service(name: &str, existing: &str) -> bool {
-    if name == "genoa-sway-idle.service" && existing == LEGACY_GENOA_SWAY_IDLE_SERVICE_V1 {
-        return true;
+fn is_recognized_legacy_idle_service(name: &str, contents: &str) -> bool {
+    match name {
+        "genoa-sway-idle.service" => {
+            contents.trim_end_matches('\n')
+                == LEGACY_GENOA_SWAY_IDLE_SERVICE_V1.trim_end_matches('\n')
+        }
+        // A service produced by an early settings build may only lack the
+        // marker. Accept exactly that representation, never a partial match.
+        _ => IDLE_SERVICE_UNITS.iter().any(|(managed_name, current)| {
+            *managed_name == name
+                && contents == current.replacen(MANAGED_IDLE_SERVICE_MARKER, "", 1)
+        }),
     }
-
-    IDLE_SERVICE_UNITS
-        .iter()
-        .find(|(managed_name, _)| *managed_name == name)
-        .is_some_and(|(_, managed_contents)| {
-            let without_marker = managed_contents.replacen(MANAGED_IDLE_SERVICE_MARKER, "", 1);
-            existing == without_marker
-        })
 }
 
 /// Remove the retired locker only after the new root-owned locker is present
@@ -1324,47 +1324,36 @@ mod tests {
     }
 
     #[test]
-    fn setup_idle_services_adopts_only_the_exact_legacy_sway_unit() -> Result<(), &'static str> {
+    fn setup_idle_services_adopts_only_the_exact_legacy_sway_unit() {
         let env = MockEnv::default();
         let home = Path::new("/home/testuser");
-        let sway_unit = home.join(".config/systemd/user/genoa-sway-idle.service");
+        let service = home.join(".config/systemd/user/genoa-sway-idle.service");
         env.mock_files.borrow_mut().insert(
-            sway_unit.to_string_lossy().to_string(),
-            LEGACY_GENOA_SWAY_IDLE_SERVICE_V1.to_string(),
+            service.to_string_lossy().to_string(),
+            format!("{LEGACY_GENOA_SWAY_IDLE_SERVICE_V1}\n"),
         );
 
-        setup_idle_services(home, &env).map_err(|_| "idle service setup should succeed")?;
-        let managed_sway_unit = IDLE_SERVICE_UNITS
-            .iter()
-            .find_map(|(name, contents)| (*name == "genoa-sway-idle.service").then_some(*contents))
-            .ok_or("managed Sway idle unit should exist")?;
+        setup_idle_services(home, &env).unwrap();
 
         assert_eq!(
-            env.read_file_to_string(&sway_unit)
-                .map_err(|_| "managed Sway unit should be written")?,
-            managed_sway_unit
+            env.read_file_to_string(&service).unwrap(),
+            IDLE_SERVICE_UNITS[1].1
         );
-        Ok(())
     }
 
     #[test]
-    fn setup_idle_services_preserves_an_unrecognized_sway_unit() -> Result<(), &'static str> {
+    fn setup_idle_services_preserves_an_unrecognized_sway_unit() {
         let env = MockEnv::default();
         let home = Path::new("/home/testuser");
-        let sway_unit = home.join(".config/systemd/user/genoa-sway-idle.service");
-        let custom = format!("{}# Personal change\n", LEGACY_GENOA_SWAY_IDLE_SERVICE_V1);
+        let service = home.join(".config/systemd/user/genoa-sway-idle.service");
+        let custom = "[Service]\nExecStart=/home/testuser/bin/my-idle\n";
         env.mock_files
             .borrow_mut()
-            .insert(sway_unit.to_string_lossy().to_string(), custom.clone());
+            .insert(service.to_string_lossy().to_string(), custom.to_string());
 
-        setup_idle_services(home, &env).map_err(|_| "idle service setup should succeed")?;
+        setup_idle_services(home, &env).unwrap();
 
-        assert_eq!(
-            env.read_file_to_string(&sway_unit)
-                .map_err(|_| "custom Sway unit should stay in place")?,
-            custom
-        );
-        Ok(())
+        assert_eq!(env.read_file_to_string(&service).unwrap(), custom);
     }
 
     #[test]
