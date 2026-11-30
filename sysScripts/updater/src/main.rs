@@ -47,6 +47,7 @@ const LOGO: &str = concat!(
 const TRUSTED_SYSTEM_PATH: &str = "/usr/bin:/bin";
 const SYSTEM_RUSTUP: &str = "/usr/bin/rustup";
 const PACMAN: &str = "/usr/bin/pacman";
+const YAY: &str = "/usr/bin/yay";
 const SUDO: &str = "/usr/bin/sudo";
 const RETIRED_GTKLOCK_MODULE: &str = "gtklock-runshell-module";
 
@@ -73,7 +74,6 @@ struct Global {
 
 #[derive(Deserialize, Debug)]
 struct UpdaterConfig {
-    update_command: Vec<String>,
     icon_success: String,
     icon_error: String,
     window_title: String,
@@ -161,12 +161,23 @@ fn send_notification(summary: &str, body: &str, icon: &Path, urgency: Urgency) -
     Ok(())
 }
 
-fn run_update_command(command: &[String]) -> Result<()> {
-    let (program, args) = command
-        .split_first()
-        .context("updater.update_command may not be empty")?;
+/// Select a fixed package manager rather than executing a user-configured
+/// command. Yay is optional; systems without it still receive official
+/// repository updates through Pacman.
+fn update_program() -> Result<&'static str> {
+    if check_dependency(YAY) {
+        return Ok(YAY);
+    }
+    if check_dependency(PACMAN) {
+        return Ok(PACMAN);
+    }
+    bail!("Neither Yay nor Pacman is available at its expected system path")
+}
+
+fn run_system_update() -> Result<()> {
+    let program = update_program()?;
     let status = Command::new(program)
-        .args(args)
+        .arg("-Syu")
         .status()
         .with_context(|| format!("Failed to run update command {program}"))?;
     if !status.success() {
@@ -378,7 +389,7 @@ fn run_worker(config: &GlobalConfig) -> Result<()> {
     println!("{LOGO}");
     retire_broken_gtklock_module()?;
     println!("🚀 Starting system package update...");
-    run_update_command(&config.updater.update_command)?;
+    run_system_update()?;
     println!("   ✅ System packages are current.");
     offer_firmware_update()?;
     let workspace = resolve_workspace_path(config.repo.as_ref());
@@ -386,17 +397,10 @@ fn run_worker(config: &GlobalConfig) -> Result<()> {
 }
 
 fn run_launcher(config: &GlobalConfig) -> Result<()> {
-    let update_bin = config
-        .updater
-        .update_command
-        .first()
-        .context("updater.update_command may not be empty")?;
     if !check_dependency(&config.global.terminal) {
         bail!("Terminal not found: {}", config.global.terminal);
     }
-    if !check_dependency(update_bin) {
-        bail!("Update helper not found: {update_bin}");
-    }
+    let _ = update_program()?;
 
     let current_exe = std::env::current_exe().context("Failed to locate sys-update")?;
     let idle_helper = dirs::home_dir()
@@ -502,5 +506,23 @@ mod tests {
         assert!(!firmware_updates_available(
             &std::process::ExitStatus::from_raw(1 << 8)
         ));
+    }
+
+    #[test]
+    fn updater_config_remains_compatible_without_legacy_update_command() {
+        let config: GlobalConfig = toml::from_str(
+            r#"
+            [global]
+            terminal = "ghostty"
+
+            [updater]
+            icon_success = "/success.png"
+            icon_error = "/error.png"
+            window_title = "System Update"
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(config.updater.window_title, "System Update");
     }
 }
