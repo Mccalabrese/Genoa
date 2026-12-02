@@ -39,9 +39,10 @@ struct StatusOutput {
 
 // --- System Logic ---
 
-/// Queries rfkill's stable JSON output. Returns true if any radio is soft
-/// blocked, which is the state controlled by Airplane Mode.
-fn is_blocked() -> Result<bool> {
+/// Queries rfkill's stable JSON output. Airplane Mode means every detected
+/// radio is soft-blocked; an intentionally disabled Bluetooth device alone
+/// must not masquerade as a system-wide radio shutdown.
+fn is_airplane_mode_active() -> Result<bool> {
     let output = Command::new(RFKILL_PATH)
         .args(["--json", "--output", "TYPE,SOFT"])
         .output()
@@ -60,16 +61,17 @@ fn is_blocked() -> Result<bool> {
         );
     }
 
-    blocked_from_json(&output.stdout)
+    airplane_mode_from_json(&output.stdout)
 }
 
-fn blocked_from_json(stdout: &[u8]) -> Result<bool> {
+fn airplane_mode_from_json(stdout: &[u8]) -> Result<bool> {
     let response: RfkillResponse =
         serde_json::from_slice(stdout).context("rfkill returned invalid JSON")?;
-    Ok(response
-        .rfkilldevices
-        .iter()
-        .any(|device| device.soft.eq_ignore_ascii_case("blocked")))
+    Ok(!response.rfkilldevices.is_empty()
+        && response
+            .rfkilldevices
+            .iter()
+            .all(|device| device.soft.eq_ignore_ascii_case("blocked")))
 }
 
 fn status_output(blocked: bool) -> StatusOutput {
@@ -96,12 +98,12 @@ fn print_status(blocked: bool) -> Result<()> {
 // --- Modes ---
 
 fn run_status() -> Result<()> {
-    print_status(is_blocked()?)
+    print_status(is_airplane_mode_active()?)
 }
 
 fn run_toggle() -> Result<bool> {
-    let blocked = is_blocked().context("Failed to check state")?;
-    let (action, expected_blocked, body) = if blocked {
+    let airplane_mode_active = is_airplane_mode_active().context("Failed to check state")?;
+    let (action, expected_active, body) = if airplane_mode_active {
         ("unblock", false, "Airplane Mode: OFF")
     } else {
         ("block", true, "Airplane Mode: ON")
@@ -115,11 +117,12 @@ fn run_toggle() -> Result<bool> {
         bail!("rfkill {action} all failed with {status}");
     }
 
-    let observed_blocked = is_blocked().context("Failed to verify rfkill state after toggle")?;
-    if observed_blocked != expected_blocked {
+    let observed_active =
+        is_airplane_mode_active().context("Failed to verify rfkill state after toggle")?;
+    if observed_active != expected_active {
         bail!(
             "rfkill {action} all completed, but Airplane Mode is still {}",
-            if observed_blocked {
+            if observed_active {
                 "active"
             } else {
                 "inactive"
@@ -144,7 +147,7 @@ fn run_toggle() -> Result<bool> {
         .arg("waybar")
         .status();
 
-    Ok(observed_blocked)
+    Ok(observed_active)
 }
 
 // --- Main ---
@@ -178,18 +181,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn json_status_detects_a_soft_block() {
+    fn json_status_ignores_a_single_disabled_radio() {
         let json = br#"{"rfkilldevices":[{"type":"wlan","soft":"unblocked"},{"type":"bluetooth","soft":"blocked"}]}"#;
-        assert!(blocked_from_json(json).unwrap());
+        assert!(!airplane_mode_from_json(json).unwrap());
+    }
+
+    #[test]
+    fn json_status_detects_all_radios_soft_blocked() {
+        let json = br#"{"rfkilldevices":[{"type":"wlan","soft":"blocked"},{"type":"bluetooth","soft":"blocked"}]}"#;
+        assert!(airplane_mode_from_json(json).unwrap());
     }
 
     #[test]
     fn json_status_handles_an_empty_device_list() {
-        assert!(!blocked_from_json(br#"{"rfkilldevices":[]}"#).unwrap());
+        assert!(!airplane_mode_from_json(br#"{"rfkilldevices":[]}"#).unwrap());
     }
 
     #[test]
     fn malformed_json_is_an_error_not_an_inactive_state() {
-        assert!(blocked_from_json(b"not json").is_err());
+        assert!(airplane_mode_from_json(b"not json").is_err());
     }
 }

@@ -51,6 +51,14 @@ fn airplane_mode_is_active(out: &[u8]) -> bool {
         .is_some_and(|status| status.get("class").and_then(Value::as_str) == Some("on"))
 }
 
+fn apply_airplane_mode_state(button: &gtk4::Button, output: &[u8]) {
+    if airplane_mode_is_active(output) {
+        button.add_css_class("active");
+    } else {
+        button.remove_css_class("active");
+    }
+}
+
 pub fn build_ui(app: &Application) {
     // The compositor places the layer on the active monitor, so use a stable width.
     let final_width = 400;
@@ -686,10 +694,29 @@ pub fn build_ui(app: &Application) {
             let Some(output) = result else {
                 continue;
             };
-            if airplane_mode_is_active(&output) {
-                btn_air_result.add_css_class("active");
-            } else {
-                btn_air_result.remove_css_class("active");
+            apply_airplane_mode_state(&btn_air_result, &output);
+        }
+    });
+
+    // rfkill can change through the hardware key, a desktop app, or another
+    // compositor. Refresh a small local status command rather than leaving
+    // this button tied only to its initial state or its own click handler.
+    let (air_status_tx, air_status_rx) = unbounded::<Option<Vec<u8>>>();
+    std::thread::spawn(move || {
+        loop {
+            let status = helpers::get_output_home_bin("rfkill-manager", &["--status"]);
+            if air_status_tx.send_blocking(status).is_err() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        }
+    });
+
+    let btn_air_watch = btn_air.clone();
+    glib::MainContext::default().spawn_local(async move {
+        while let Ok(status) = air_status_rx.recv().await {
+            if let Some(output) = status {
+                apply_airplane_mode_state(&btn_air_watch, &output);
             }
         }
     });
@@ -749,7 +776,6 @@ pub fn build_ui(app: &Application) {
 
     // Load the initial status without blocking the GTK thread.
     let btn_dns_load = btn_dns.clone();
-    let btn_air_load = btn_air.clone();
     let btn_mute_load = btn_mute.clone();
     let scale_bright_load = scale_brightness.clone();
     let scale_vol_load = scale_volume.clone();
@@ -757,28 +783,19 @@ pub fn build_ui(app: &Application) {
     let (status_tx, status_rx) = unbounded();
     std::thread::spawn(move || {
         let dns_o = helpers::get_output_home_bin("cf-status", &[]);
-        let air_o = helpers::get_output_home_bin("rfkill-manager", &["--status"]);
         let mute_o = helpers::get_output("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"]);
         let bright_o = helpers::get_output("brightnessctl", &["i", "-m"]);
-        let _ = status_tx.send_blocking((dns_o, air_o, mute_o, bright_o));
+        let _ = status_tx.send_blocking((dns_o, mute_o, bright_o));
     });
 
     glib::MainContext::default().spawn_local(async move {
-        if let Ok((dns_o, air_o, mute_o, bright_o)) = status_rx.recv().await {
+        if let Ok((dns_o, mute_o, bright_o)) = status_rx.recv().await {
             // Apply DNS State
             if let Some(out) = dns_o
                 && let Ok(json) = serde_json::from_slice::<Value>(&out)
                 && json.get("class").and_then(|v| v.as_str()) == Some("on")
             {
                 btn_dns_load.add_css_class("active");
-            }
-            // Apply Airplane State
-            if let Some(out) = air_o {
-                if airplane_mode_is_active(&out) {
-                    btn_air_load.add_css_class("active");
-                } else {
-                    btn_air_load.remove_css_class("active");
-                }
             }
             // Apply Mute/Volume State
             if let Some(out) = mute_o {
