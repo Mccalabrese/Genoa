@@ -76,10 +76,10 @@ pub fn build(application: &Application) {
         .build();
     pages.add_titled(&overview_page(), Some("overview"), "Overview");
     pages.add_titled(&wallpaper_page(), Some("wallpaper"), "Wallpaper");
-    let (idle_settings, load_warning) =
-        IdleSettings::load_or_default(active_idle_profile().defaults());
+    let idle_profile = active_idle_profile();
+    let (idle_settings, load_warning) = IdleSettings::load_for(idle_profile);
     pages.add_titled(
-        &lock_and_sleep_page(&idle_settings, load_warning.as_deref()),
+        &lock_and_sleep_page(idle_profile, &idle_settings, load_warning.as_deref()),
         Some("lock-and-sleep"),
         "Lock and sleep",
     );
@@ -894,11 +894,15 @@ fn current_user_binary(name: &str) -> Result<std::path::PathBuf, String> {
         .ok_or_else(|| format!("{name} is not installed"))
 }
 
-fn lock_and_sleep_page(settings: &IdleSettings, load_warning: Option<&str>) -> GtkBox {
+fn lock_and_sleep_page(
+    profile: IdleProfile,
+    settings: &IdleSettings,
+    load_warning: Option<&str>,
+) -> GtkBox {
     let page = page_container();
     page.append(&heading(
         "Lock and sleep",
-        "Set the idle sequence once for both Niri and Sway.",
+        "Set the idle sequence for the current compositor.",
     ));
 
     let dim = timeout_control("Dim display after", settings.dim_after_seconds);
@@ -947,6 +951,7 @@ fn lock_and_sleep_page(settings: &IdleSettings, load_warning: Option<&str>) -> G
     configure_idle_save(
         &save,
         &status,
+        profile,
         IdleControls {
             dim: dim.selector,
             lock: lock.selector,
@@ -960,7 +965,12 @@ fn lock_and_sleep_page(settings: &IdleSettings, load_warning: Option<&str>) -> G
     page
 }
 
-fn configure_idle_save(save: &Button, status: &Label, controls: IdleControls) {
+fn configure_idle_save(
+    save: &Button,
+    status: &Label,
+    profile: IdleProfile,
+    controls: IdleControls,
+) {
     let save_for_worker = save.clone();
     let status = status.clone();
     save.connect_clicked(move |_| {
@@ -972,7 +982,7 @@ fn configure_idle_save(save: &Button, status: &Label, controls: IdleControls) {
             inhibit_suspend_while_building: controls.build_inhibit.is_active(),
             inhibit_suspend_while_updating: controls.update_inhibit.is_active(),
         };
-        if let Err(error) = settings.save() {
+        if let Err(error) = settings.save_for(profile) {
             status.set_label(&error);
             return;
         }

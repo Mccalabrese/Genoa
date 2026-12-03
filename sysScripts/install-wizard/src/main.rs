@@ -128,10 +128,32 @@ fn update_suspend_protection_enabled(home: &Path) -> bool {
     let Ok(document) = contents.parse::<toml_edit::DocumentMut>() else {
         return true;
     };
-    document
+    let profile = if std::env::var_os("SWAYSOCK").is_some() {
+        Some("sway")
+    } else if std::env::var_os("NIRI_SOCKET").is_some() {
+        Some("niri")
+    } else {
+        None
+    };
+    suspend_protection_enabled(&document, profile)
+}
+
+fn suspend_protection_enabled(document: &toml_edit::DocumentMut, profile: Option<&str>) -> bool {
+    let legacy_value = document
         .get("inhibit_suspend_while_updating")
         .and_then(toml_edit::Item::as_bool)
-        .unwrap_or(true)
+        .unwrap_or(true);
+    let Some(profile) = profile else {
+        return legacy_value;
+    };
+    document
+        .get("profiles")
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|profiles| profiles.get(profile))
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|settings| settings.get("inhibit_suspend_while_updating"))
+        .and_then(toml_edit::Item::as_bool)
+        .unwrap_or(legacy_value)
 }
 
 fn run_with_suspend_protection(home: &Path, arguments: &[String]) -> Option<i32> {
@@ -1154,6 +1176,37 @@ mod tests {
                 release_root: true,
             }
         );
+    }
+
+    #[test]
+    fn suspend_protection_uses_the_matching_compositor_profile() {
+        let document = r#"
+            inhibit_suspend_while_updating = true
+
+            [profiles.niri]
+            inhibit_suspend_while_updating = false
+
+            [profiles.sway]
+            inhibit_suspend_while_updating = true
+        "#
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+
+        assert!(!suspend_protection_enabled(&document, Some("niri")));
+        assert!(suspend_protection_enabled(&document, Some("sway")));
+        assert!(suspend_protection_enabled(&document, None));
+    }
+
+    #[test]
+    fn suspend_protection_uses_the_legacy_value_when_profile_is_missing() {
+        let document = r#"
+            inhibit_suspend_while_updating = false
+        "#
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+
+        assert!(!suspend_protection_enabled(&document, Some("niri")));
+        assert!(!suspend_protection_enabled(&document, None));
     }
 
     #[test]
