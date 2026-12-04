@@ -76,10 +76,10 @@ pub fn build(application: &Application) {
         .build();
     pages.add_titled(&overview_page(), Some("overview"), "Overview");
     pages.add_titled(&wallpaper_page(), Some("wallpaper"), "Wallpaper");
-    let idle_profile = active_idle_profile();
-    let (idle_settings, load_warning) = IdleSettings::load_for(idle_profile);
+    let active_idle_profile = active_idle_profile();
+    let (idle_settings, load_warning) = IdleSettings::load_for(active_idle_profile);
     pages.add_titled(
-        &lock_and_sleep_page(idle_profile, &idle_settings, load_warning.as_deref()),
+        &lock_and_sleep_page(active_idle_profile, &idle_settings, load_warning.as_deref()),
         Some("lock-and-sleep"),
         "Lock and sleep",
     );
@@ -895,15 +895,18 @@ fn current_user_binary(name: &str) -> Result<std::path::PathBuf, String> {
 }
 
 fn lock_and_sleep_page(
-    profile: IdleProfile,
+    active_profile: IdleProfile,
     settings: &IdleSettings,
     load_warning: Option<&str>,
 ) -> GtkBox {
     let page = page_container();
     page.append(&heading(
         "Lock and sleep",
-        "Set the idle sequence for the current compositor.",
+        "Niri and Sway keep separate idle policies. The current session applies immediately; the other applies next time it starts.",
     ));
+
+    let profile = idle_profile_control(active_profile);
+    page.append(&profile.row);
 
     let dim = timeout_control("Dim display after", settings.dim_after_seconds);
     let lock = timeout_control("Lock session after", settings.lock_after_seconds);
@@ -948,19 +951,16 @@ fn lock_and_sleep_page(
     page.append(&save);
     page.append(&status);
 
-    configure_idle_save(
-        &save,
-        &status,
-        profile,
-        IdleControls {
-            dim: dim.selector,
-            lock: lock.selector,
-            display_off: display_off.selector,
-            suspend: suspend.selector,
-            build_inhibit: build_inhibit.switch,
-            update_inhibit: update_inhibit.switch,
-        },
-    );
+    let controls = IdleControls {
+        dim: dim.selector,
+        lock: lock.selector,
+        display_off: display_off.selector,
+        suspend: suspend.selector,
+        build_inhibit: build_inhibit.switch,
+        update_inhibit: update_inhibit.switch,
+    };
+    configure_idle_profile_selection(&profile.selector, &status, active_profile, &controls);
+    configure_idle_save(&save, &status, &profile.selector, active_profile, controls);
 
     page
 }
@@ -968,12 +968,15 @@ fn lock_and_sleep_page(
 fn configure_idle_save(
     save: &Button,
     status: &Label,
-    profile: IdleProfile,
+    profile_selector: &DropDown,
+    active_profile: IdleProfile,
     controls: IdleControls,
 ) {
     let save_for_worker = save.clone();
     let status = status.clone();
+    let profile_selector = profile_selector.clone();
     save.connect_clicked(move |_| {
+        let profile = idle_profile_from_selector(&profile_selector, active_profile);
         let settings = IdleSettings {
             dim_after_seconds: timeout_value(&controls.dim),
             lock_after_seconds: timeout_value(&controls.lock),
@@ -984,6 +987,13 @@ fn configure_idle_save(
         };
         if let Err(error) = settings.save_for(profile) {
             status.set_label(&error);
+            return;
+        }
+        if profile != active_profile {
+            status.set_label(&format!(
+                "Saved. This policy will apply the next time you start a {} session.",
+                idle_profile_name(profile)
+            ));
             return;
         }
         save_for_worker.set_sensitive(false);
@@ -1028,6 +1038,84 @@ fn configure_idle_save(
     });
 }
 
+fn configure_idle_profile_selection(
+    selector: &DropDown,
+    status: &Label,
+    active_profile: IdleProfile,
+    controls: &IdleControls,
+) {
+    let status = status.clone();
+    let controls = controls.clone();
+    selector.connect_selected_notify(move |selector| {
+        let profile = idle_profile_from_selector(selector, active_profile);
+        let (settings, warning) = IdleSettings::load_for(profile);
+        set_idle_controls(&controls, &settings);
+        match warning {
+            Some(warning) => status.set_label(&format!(
+                "The saved {} policy could not be used: {warning}. Showing safe defaults.",
+                idle_profile_name(profile)
+            )),
+            None => status.set_label(&format!("Showing {} settings.", idle_profile_name(profile))),
+        }
+    });
+}
+
+fn set_idle_controls(controls: &IdleControls, settings: &IdleSettings) {
+    set_timeout_value(&controls.dim, settings.dim_after_seconds);
+    set_timeout_value(&controls.lock, settings.lock_after_seconds);
+    set_timeout_value(&controls.display_off, settings.display_off_after_seconds);
+    set_timeout_value(&controls.suspend, settings.suspend_after_seconds);
+    controls
+        .build_inhibit
+        .set_active(settings.inhibit_suspend_while_building);
+    controls
+        .update_inhibit
+        .set_active(settings.inhibit_suspend_while_updating);
+}
+
+fn idle_profile_control(profile: IdleProfile) -> IdleProfileControl {
+    let row = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(18)
+        .hexpand(true)
+        .build();
+    let label = Label::builder()
+        .label("Edit idle policy for")
+        .xalign(0.0)
+        .hexpand(true)
+        .build();
+    let choices = StringList::new(&["Niri", "Sway"]);
+    let selector = DropDown::new(Some(choices), None::<gtk4::Expression>);
+    selector.set_selected(match profile {
+        IdleProfile::Niri => 0,
+        IdleProfile::Sway => 1,
+    });
+    row.append(&label);
+    row.append(&selector);
+    IdleProfileControl { row, selector }
+}
+
+fn idle_profile_from_selector(selector: &DropDown, fallback: IdleProfile) -> IdleProfile {
+    match selector.selected() {
+        0 => IdleProfile::Niri,
+        1 => IdleProfile::Sway,
+        _ => fallback,
+    }
+}
+
+const fn idle_profile_name(profile: IdleProfile) -> &'static str {
+    match profile {
+        IdleProfile::Niri => "Niri",
+        IdleProfile::Sway => "Sway",
+    }
+}
+
+struct IdleProfileControl {
+    row: GtkBox,
+    selector: DropDown,
+}
+
+#[derive(Clone)]
 struct IdleControls {
     dim: DropDown,
     lock: DropDown,
@@ -1061,15 +1149,19 @@ fn timeout_control(label: &str, seconds: u32) -> TimeoutControl {
         ));
     }
     let selector = DropDown::new(Some(choices), None::<gtk4::Expression>);
+    set_timeout_value(&selector, seconds);
+    row.append(&label);
+    row.append(&selector);
+    TimeoutControl { row, selector }
+}
+
+fn set_timeout_value(control: &DropDown, seconds: u32) {
     let minutes = seconds.div_ceil(60);
     let selected = TIMEOUT_MINUTES
         .iter()
         .position(|candidate| *candidate >= minutes)
         .unwrap_or(TIMEOUT_MINUTES.len().saturating_sub(1));
-    selector.set_selected(u32::try_from(selected).unwrap_or(0));
-    row.append(&label);
-    row.append(&selector);
-    TimeoutControl { row, selector }
+    control.set_selected(u32::try_from(selected).unwrap_or(0));
 }
 
 fn timeout_value(control: &DropDown) -> u32 {
