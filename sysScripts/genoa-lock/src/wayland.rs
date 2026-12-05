@@ -163,17 +163,36 @@ fn wait_for_events(
     needs_flush: bool,
     timeout: Option<Timespec>,
 ) -> Result<PollEvents, String> {
+    clock_timer.map_or_else(
+        || wait_for_events_without_clock(wayland_fd, authentication_event, needs_flush, timeout),
+        |clock_timer| {
+            wait_for_events_with_clock(
+                wayland_fd,
+                authentication_event,
+                clock_timer,
+                needs_flush,
+                timeout,
+            )
+        },
+    )
+}
+
+fn wait_for_events_with_clock(
+    wayland_fd: BorrowedFd<'_>,
+    authentication_event: &OwnedFd,
+    clock_timer: &OwnedFd,
+    needs_flush: bool,
+    timeout: Option<Timespec>,
+) -> Result<PollEvents, String> {
     let mut wayland_events = PollFlags::IN;
     if needs_flush {
         wayland_events |= PollFlags::OUT;
     }
-    let mut fds = vec![
+    let mut fds = [
         PollFd::from_borrowed_fd(wayland_fd, wayland_events),
         PollFd::new(authentication_event, PollFlags::IN),
+        PollFd::new(clock_timer, PollFlags::IN),
     ];
-    if let Some(clock_timer) = clock_timer {
-        fds.push(PollFd::new(clock_timer, PollFlags::IN));
-    }
     retry_on_intr(|| poll(&mut fds, timeout.as_ref()))
         .map_err(|error| format!("could not wait for lock events: {error}"))?;
     Ok(PollEvents {
@@ -181,11 +200,34 @@ fn wait_for_events(
             .revents()
             .intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP),
         authentication_ready: fds[1].revents().contains(PollFlags::IN),
-        clock_ready: fds.get(2).is_some_and(|clock| {
-            clock
-                .revents()
-                .intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP)
-        }),
+        clock_ready: fds[2]
+            .revents()
+            .intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP),
+    })
+}
+
+fn wait_for_events_without_clock(
+    wayland_fd: BorrowedFd<'_>,
+    authentication_event: &OwnedFd,
+    needs_flush: bool,
+    timeout: Option<Timespec>,
+) -> Result<PollEvents, String> {
+    let mut wayland_events = PollFlags::IN;
+    if needs_flush {
+        wayland_events |= PollFlags::OUT;
+    }
+    let mut fds = [
+        PollFd::from_borrowed_fd(wayland_fd, wayland_events),
+        PollFd::new(authentication_event, PollFlags::IN),
+    ];
+    retry_on_intr(|| poll(&mut fds, timeout.as_ref()))
+        .map_err(|error| format!("could not wait for lock events: {error}"))?;
+    Ok(PollEvents {
+        wayland_ready: fds[0]
+            .revents()
+            .intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP),
+        authentication_ready: fds[1].revents().contains(PollFlags::IN),
+        clock_ready: false,
     })
 }
 
@@ -319,7 +361,13 @@ impl LockState {
         auth::ensure_helper_available()?;
         let authentication_event = eventfd(0, EventfdFlags::CLOEXEC)
             .map_err(|error| format!("could not create the authentication notifier: {error}"))?;
-        let clock_timer = create_clock_timer()?;
+        let clock_timer = match create_clock_timer() {
+            Ok(timer) => Some(timer),
+            Err(error) => {
+                eprintln!("genoa-lock: clock updates are unavailable: {error}");
+                None
+            }
+        };
         Ok(Self {
             instance_guard,
             options,
@@ -335,7 +383,7 @@ impl LockState {
             surfaces: Vec::new(),
             appearance: Appearance::load()?,
             visual_redraw_after: None,
-            clock_timer: Some(clock_timer),
+            clock_timer,
             authentication_failed_until: None,
             password: Password::default(),
             authentication_event: Arc::new(authentication_event),
