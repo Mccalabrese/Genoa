@@ -89,6 +89,11 @@ const IDLE_SERVICE_CONFIG_MIGRATIONS: &[(&str, &[(&str, &str)])] = &[
 ];
 
 const SWAY_STARTUP_PATH: &str = ".config/sway/UserConfigs/Startup_Apps.conf";
+const SWAY_KEYBINDS_PATH: &str = ".config/sway/UserConfigs/UserKeybinds.conf";
+const SWAY_CONFIG_PATH: &str = ".config/sway/config";
+const NIRI_CONFIG_PATH: &str = ".config/niri/config.kdl";
+const NIRI_MANAGED_INCLUDE: &str = "include optional=true \"~/.config/genoa/niri-managed.kdl\"";
+const SWAY_MANAGED_INCLUDE: &str = "include $HOME/.config/genoa/sway-managed.conf";
 const SWAY_DBUS_ENVIRONMENT_COMMAND: &str =
     "dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP";
 const SWAY_SYSTEMD_ENVIRONMENT_COMMAND: &str =
@@ -107,6 +112,51 @@ const LOCATION_STARTUP_MIGRATIONS: &[(&str, &str, &str)] = &[
         "exec /usr/lib/gsd-datetime",
         "exec /usr/lib/geoclue-2.0/demos/agent",
     ),
+];
+
+const NIRI_MANAGED_STARTUP_LINES: &[&str] = &[
+    "spawn-at-startup \"awww-daemon\" \"--namespace\" \"niri\"",
+    "spawn-sh-at-startup \"$HOME/.cargo/bin/wp-daemon\"",
+    "spawn-at-startup \"/usr/lib/gsd-datetime\"",
+    "spawn-at-startup \"dbus-update-activation-environment\" \"--systemd\" \"WAYLAND_DISPLAY\" \"XDG_CURRENT_DESKTOP\"",
+    "spawn-at-startup \"systemctl\" \"--user\" \"import-environment\" \"WAYLAND_DISPLAY\" \"XDG_CURRENT_DESKTOP\"",
+    "spawn-at-startup \"/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1\"",
+    "spawn-at-startup \"/usr/lib/geoclue-2.0/demos/agent\"",
+    "spawn-at-startup \"nm-applet\" \"--indicator\"",
+    "spawn-at-startup \"sh\" \"-c\" \"swaync\"",
+    "spawn-at-startup \"waybar-switcher\"",
+    "spawn-at-startup \"udiskie\" \"--tray\" \"--no-automount\"",
+    "spawn-at-startup \"wl-paste\" \"--type\" \"text\" \"--watch\" \"cliphist\" \"store\"",
+    "spawn-at-startup \"wl-paste\" \"--type\" \"image\" \"--watch\" \"cliphist\" \"store\"",
+    "spawn-at-startup \"xwayland-satellite\"",
+    "spawn-sh-at-startup \"/usr/bin/dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP NIRI_SOCKET; /usr/bin/systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP NIRI_SOCKET; $HOME/.cargo/bin/genoa-idle activate niri\"",
+];
+const NIRI_MANAGED_LOCK_BLOCKS: &[&str] = &[
+    "    Super+Alt+L hotkey-overlay-title=\"Lock the Screen\" { spawn \"/usr/local/bin/genoa-lock\"; }\n",
+    "    //suspend\n    Mod+Alt+S hotkey-overlay-title=\"Lock and Suspend\" {\n        spawn \"/usr/local/bin/genoa-lock\" \"--suspend-after-lock\"\n    }\n",
+];
+const SWAY_MANAGED_STARTUP_PREFIXES: &[&str] = &[
+    "exec swaybg -i \"$(cat $HOME/.cache/swaybg_last_wallpaper)\" -m fill &",
+    "exec $HOME/.cargo/bin/wp-daemon",
+    "exec dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP SWAYSOCK",
+    "exec /usr/lib/gsd-datetime",
+    "exec /usr/lib/geoclue-2.0/demos/agent",
+    "exec systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP SWAYSOCK",
+    "exec systemctl --user enable --now gcr-ssh-agent.socket",
+    "exec /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1",
+    "exec nm-applet --indicator",
+    "exec $HOME/.cargo/bin/waybar-switcher",
+    "exec udiskie --tray --no-automount",
+    "exec blueman-applet",
+    "exec rfkill block bluetooth",
+    "exec wl-paste --type text --watch cliphist store",
+    "exec wl-paste --type image --watch cliphist store",
+    "exec_always ~/.cargo/bin/genoa-idle activate sway",
+    "exec brightnessctl set 15%",
+];
+const SWAY_MANAGED_LOCK_PREFIXES: &[&str] = &[
+    "bindsym $mainMod+Alt+s exec /usr/local/bin/genoa-lock --suspend-after-lock",
+    "bindsym Control+Mod1+l exec /usr/local/bin/genoa-lock",
 ];
 
 /// Removes source files intentionally retired by tool migrations.
@@ -192,6 +242,157 @@ pub fn migrate_idle_service_commands(
         }
     }
     Ok(())
+}
+
+/// Moves the complete, known Genoa startup and lock integration into the
+/// generated compositor fragments. Customized or partial configurations stay
+/// untouched: adding a second copy of a session command is worse than asking
+/// the owner to adopt the managed boundary deliberately.
+pub fn migrate_managed_compositor_config(
+    sys: &impl CmdExecutor,
+    home: &Path,
+) -> Result<(), std::io::Error> {
+    migrate_niri_managed_config(sys, home)?;
+    migrate_sway_managed_config(sys, home)
+}
+
+fn migrate_niri_managed_config(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::io::Error> {
+    let path = home.join(NIRI_CONFIG_PATH);
+    if !sys.path_exists(&path) {
+        return Ok(());
+    }
+    let original = sys.read_file_to_string(&path)?;
+    if has_active_config_line(&original, NIRI_MANAGED_INCLUDE) {
+        return Ok(());
+    }
+    if !NIRI_MANAGED_STARTUP_LINES
+        .iter()
+        .all(|line| has_active_config_line(&original, line))
+        || !NIRI_MANAGED_LOCK_BLOCKS
+            .iter()
+            .all(|block| original.contains(block))
+    {
+        return Ok(());
+    }
+
+    let mut updated = original;
+    for line in NIRI_MANAGED_STARTUP_LINES {
+        updated = remove_exact_config_line(&updated, line);
+    }
+    for block in NIRI_MANAGED_LOCK_BLOCKS {
+        updated = updated.replace(block, "");
+    }
+    append_managed_include(&mut updated, NIRI_MANAGED_INCLUDE, "//");
+    write_config_if_changed(sys, &path, &updated, "Niri")
+}
+
+fn migrate_sway_managed_config(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::io::Error> {
+    let startup_path = home.join(SWAY_STARTUP_PATH);
+    let keybinds_path = home.join(SWAY_KEYBINDS_PATH);
+    let config_path = home.join(SWAY_CONFIG_PATH);
+    if !sys.path_exists(&startup_path)
+        || !sys.path_exists(&keybinds_path)
+        || !sys.path_exists(&config_path)
+    {
+        return Ok(());
+    }
+
+    let startup = sys.read_file_to_string(&startup_path)?;
+    let keybinds = sys.read_file_to_string(&keybinds_path)?;
+    let config = sys.read_file_to_string(&config_path)?;
+    if has_active_config_line(&config, SWAY_MANAGED_INCLUDE) {
+        return Ok(());
+    }
+    if !SWAY_MANAGED_STARTUP_PREFIXES
+        .iter()
+        .all(|prefix| has_known_sway_line(&startup, prefix))
+        || !SWAY_MANAGED_LOCK_PREFIXES
+            .iter()
+            .all(|prefix| has_known_sway_line(&keybinds, prefix))
+    {
+        return Ok(());
+    }
+
+    // Add the include before removing the legacy lines. If a later write
+    // fails, duplicate commands are safer than a session with no locker.
+    let mut updated_config = config;
+    append_managed_include(&mut updated_config, SWAY_MANAGED_INCLUDE, "#");
+    write_config_if_changed(sys, &config_path, &updated_config, "Sway")?;
+
+    let updated_startup = remove_known_sway_lines(&startup, SWAY_MANAGED_STARTUP_PREFIXES);
+    write_config_if_changed(sys, &startup_path, &updated_startup, "Sway startup")?;
+    let updated_keybinds = remove_known_sway_lines(&keybinds, SWAY_MANAGED_LOCK_PREFIXES);
+    write_config_if_changed(sys, &keybinds_path, &updated_keybinds, "Sway keybind")
+}
+
+fn has_active_config_line(contents: &str, expected: &str) -> bool {
+    contents.lines().any(|line| {
+        let line = line.trim_start();
+        !line.starts_with('#') && !line.starts_with("//") && line.trim() == expected
+    })
+}
+
+fn has_known_sway_line(contents: &str, prefix: &str) -> bool {
+    contents
+        .lines()
+        .any(|line| is_known_sway_line(line, prefix))
+}
+
+fn is_known_sway_line(line: &str, prefix: &str) -> bool {
+    let line = line.trim_start();
+    if line.starts_with('#') {
+        return false;
+    }
+    let Some(remainder) = line.strip_prefix(prefix) else {
+        return false;
+    };
+    let remainder = remainder.trim_start();
+    remainder.is_empty() || remainder.starts_with('#')
+}
+
+fn remove_exact_config_line(contents: &str, expected: &str) -> String {
+    contents
+        .split_inclusive('\n')
+        .filter(|line| line.trim() != expected)
+        .collect()
+}
+
+fn remove_known_sway_lines(contents: &str, prefixes: &[&str]) -> String {
+    contents
+        .split_inclusive('\n')
+        .filter(|line| {
+            !prefixes
+                .iter()
+                .any(|prefix| is_known_sway_line(line, prefix))
+        })
+        .collect()
+}
+
+fn append_managed_include(contents: &mut String, include: &str, comment: &str) {
+    if !contents.ends_with('\n') {
+        contents.push('\n');
+    }
+    contents.push('\n');
+    contents.push_str(comment);
+    contents.push_str(" Managed by Genoa Settings: session startup, locking, and idle.\n");
+    contents.push_str(include);
+    contents.push('\n');
+}
+
+fn write_config_if_changed(
+    sys: &impl CmdExecutor,
+    path: &Path,
+    contents: &str,
+    label: &str,
+) -> Result<(), std::io::Error> {
+    let original = sys.read_file_to_string(path)?;
+    if original == contents {
+        return Ok(());
+    }
+    let path = path
+        .to_str()
+        .ok_or_else(|| std::io::Error::other(format!("{label} config path is not valid UTF-8")))?;
+    sys.write_string_to_file(path, contents)
 }
 
 /// Ensures Genoa's two Sway activation commands carry exactly one `SWAYSOCK`.
@@ -1235,6 +1436,95 @@ mod tests {
         let line = format!("exec {SWAY_DBUS_ENVIRONMENT_COMMAND} SWAYSOCK --custom\n");
 
         assert_eq!(normalize_sway_socket_environment(&line), line);
+    }
+
+    #[test]
+    fn managed_niri_migration_moves_only_the_known_integration() {
+        let env = MockEnv::default();
+        let home = Path::new("/home/testuser");
+        let path = home.join(NIRI_CONFIG_PATH);
+        let mut legacy = NIRI_MANAGED_STARTUP_LINES.join("\n");
+        legacy.push('\n');
+        for block in NIRI_MANAGED_LOCK_BLOCKS {
+            legacy.push_str(block);
+        }
+        legacy.push_str("window-rule { open-floating true }\n");
+        env.mock_files
+            .borrow_mut()
+            .insert(path.to_string_lossy().to_string(), legacy);
+
+        migrate_managed_compositor_config(&env, home).unwrap();
+        let once = env.read_file_to_string(&path).unwrap();
+        migrate_managed_compositor_config(&env, home).unwrap();
+
+        assert!(once.contains(NIRI_MANAGED_INCLUDE));
+        assert!(once.contains("window-rule { open-floating true }"));
+        assert!(!once.contains(NIRI_MANAGED_STARTUP_LINES[0]));
+        assert!(!once.contains(NIRI_MANAGED_LOCK_BLOCKS[0]));
+        assert_eq!(env.read_file_to_string(&path).unwrap(), once);
+    }
+
+    #[test]
+    fn managed_niri_migration_preserves_a_partial_custom_config() {
+        let env = MockEnv::default();
+        let home = Path::new("/home/testuser");
+        let path = home.join(NIRI_CONFIG_PATH);
+        let custom = format!("{}\ncustom startup\n", NIRI_MANAGED_STARTUP_LINES[0]);
+        env.mock_files
+            .borrow_mut()
+            .insert(path.to_string_lossy().to_string(), custom.clone());
+
+        migrate_managed_compositor_config(&env, home).unwrap();
+
+        assert_eq!(env.read_file_to_string(&path).unwrap(), custom);
+    }
+
+    #[test]
+    fn managed_sway_migration_moves_only_the_known_integration() {
+        let env = MockEnv::default();
+        let home = Path::new("/home/testuser");
+        let startup_path = home.join(SWAY_STARTUP_PATH);
+        let keybinds_path = home.join(SWAY_KEYBINDS_PATH);
+        let config_path = home.join(SWAY_CONFIG_PATH);
+        let startup = format!(
+            "{}\nexec custom-startup\n",
+            SWAY_MANAGED_STARTUP_PREFIXES.join("\n")
+        );
+        let keybinds = format!(
+            "{}\nbindsym Mod4+Return exec ghostty\n",
+            SWAY_MANAGED_LOCK_PREFIXES.join("\n")
+        );
+        env.mock_files
+            .borrow_mut()
+            .insert(startup_path.to_string_lossy().to_string(), startup);
+        env.mock_files
+            .borrow_mut()
+            .insert(keybinds_path.to_string_lossy().to_string(), keybinds);
+        env.mock_files.borrow_mut().insert(
+            config_path.to_string_lossy().to_string(),
+            "include $UserConfigs/UserKeybinds.conf\n".to_string(),
+        );
+
+        migrate_managed_compositor_config(&env, home).unwrap();
+        let startup_once = env.read_file_to_string(&startup_path).unwrap();
+        let keybinds_once = env.read_file_to_string(&keybinds_path).unwrap();
+        let config_once = env.read_file_to_string(&config_path).unwrap();
+        migrate_managed_compositor_config(&env, home).unwrap();
+
+        assert!(config_once.contains(SWAY_MANAGED_INCLUDE));
+        assert!(startup_once.contains("exec custom-startup"));
+        assert!(!startup_once.contains(SWAY_MANAGED_STARTUP_PREFIXES[0]));
+        assert!(keybinds_once.contains("bindsym Mod4+Return exec ghostty"));
+        assert!(!keybinds_once.contains(SWAY_MANAGED_LOCK_PREFIXES[0]));
+        assert_eq!(
+            env.read_file_to_string(&startup_path).unwrap(),
+            startup_once
+        );
+        assert_eq!(
+            env.read_file_to_string(&keybinds_path).unwrap(),
+            keybinds_once
+        );
+        assert_eq!(env.read_file_to_string(&config_path).unwrap(), config_once);
     }
 
     #[test]

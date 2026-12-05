@@ -8,11 +8,25 @@
 
 mod settings;
 
+use genoa_settings::managed_config::render_managed_compositor_config;
 use gtk4::prelude::*;
 use gtk4::{Align, Application, ApplicationWindow, Box as GtkBox, Button, Label, Orientation};
 
 fn main() {
-    let smoke_test = matches!(std::env::args().nth(1).as_deref(), Some("--smoke-test"));
+    let arguments = std::env::args().skip(1).collect::<Vec<_>>();
+    if arguments.as_slice() == ["--render-managed-config"] {
+        if let Err(error) = render_managed_compositor_config() {
+            eprintln!("genoa-settings: could not render managed compositor config: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if !arguments.is_empty() && arguments.as_slice() != ["--smoke-test"] {
+        eprintln!("usage: genoa-settings [--smoke-test|--render-managed-config]");
+        std::process::exit(2);
+    }
+
+    let smoke_test = arguments.as_slice() == ["--smoke-test"];
     let application = Application::builder()
         .application_id("io.github.genoa.Settings")
         .build();

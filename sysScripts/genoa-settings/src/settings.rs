@@ -21,6 +21,7 @@ use genoa_package_manager::{
     package_is_installed, search_packages,
 };
 use genoa_settings::idle::{IdleProfile, IdleSettings};
+use genoa_settings::managed_config::render_managed_compositor_config;
 use genoa_settings::wallpaper::{
     DecodedThumbnail, Wallpaper, configured_lock_wallpaper, decode_thumbnail, load_wallpapers,
     save_lock_wallpaper, validate_wallpaper,
@@ -64,6 +65,10 @@ struct WallpaperGallery {
 }
 
 pub fn build(application: &Application) {
+    if let Err(error) = render_managed_compositor_config() {
+        eprintln!("genoa-settings: could not refresh managed compositor config: {error}");
+    }
+
     if let Some(settings) = gtk4::Settings::default() {
         settings.set_gtk_icon_theme_name(Some("Adwaita"));
         settings.set_gtk_application_prefer_dark_theme(true);
