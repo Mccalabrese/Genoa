@@ -168,7 +168,17 @@ impl InstanceGuard {
         let mut readiness = [0; LOCK_READY.len()];
         file.read_exact(&mut readiness)
             .map_err(|error| format!("could not read lock readiness: {error}"))?;
-        Ok(readiness == LOCK_READY)
+        if readiness != LOCK_READY {
+            return Ok(false);
+        }
+
+        match flock(&file, FlockOperation::NonBlockingLockShared) {
+            Ok(()) => Ok(false),
+            Err(error) if error == Errno::AGAIN || error == Errno::WOULDBLOCK => Ok(true),
+            Err(error) => Err(format!(
+                "could not inspect the Genoa Lock session guard: {error}"
+            )),
+        }
     }
 }
 
@@ -243,6 +253,9 @@ mod tests {
             temporary.path()
         )?);
         drop(first);
+        assert!(!InstanceGuard::active_session_is_locked_in(
+            temporary.path()
+        )?);
         assert!(InstanceGuard::acquire_in(temporary.path()).is_ok());
         Ok(())
     }

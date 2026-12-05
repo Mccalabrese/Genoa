@@ -1,7 +1,7 @@
 use std::{
     fs::File,
     io::{ErrorKind, Seek, SeekFrom, Write},
-    os::fd::{AsFd, OwnedFd},
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     process::{Command, Stdio},
     sync::{Arc, mpsc::Receiver},
     thread,
@@ -18,7 +18,11 @@ use crate::{
 use chrono::{Local, Timelike};
 use rustix::{
     event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll},
-    io::{self, retry_on_intr},
+    io::{self, Errno, retry_on_intr},
+    time::{
+        Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, timerfd_create,
+        timerfd_settime,
+    },
 };
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop,
@@ -47,6 +51,12 @@ const AUTHENTICATION_FAILURE_DURATION: Duration = Duration::from_millis(1500);
 #[derive(Clone, Copy, Default)]
 pub struct LockOptions {
     pub suspend_after_lock: bool,
+}
+
+struct PollEvents {
+    wayland_ready: bool,
+    authentication_ready: bool,
+    clock_ready: bool,
 }
 
 pub fn run(options: LockOptions) -> Result<(), String> {
@@ -106,25 +116,15 @@ pub fn run(options: LockOptions) -> Result<(), String> {
         let Some(read_guard) = event_queue.prepare_read() else {
             continue;
         };
-        let (wayland_ready, authentication_ready) = {
-            let mut wayland_events = PollFlags::IN;
-            if needs_flush {
-                wayland_events |= PollFlags::OUT;
-            }
-            let mut fds = [
-                PollFd::from_borrowed_fd(read_guard.connection_fd(), wayland_events),
-                PollFd::new(state.authentication_event.as_ref(), PollFlags::IN),
-            ];
-            let timeout = state.visual_poll_timeout();
-            retry_on_intr(|| poll(&mut fds, Some(&timeout)))
-                .map_err(|error| format!("could not wait for lock events: {error}"))?;
-            let wayland_ready = fds[0]
-                .revents()
-                .intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP);
-            (wayland_ready, fds[1].revents().contains(PollFlags::IN))
-        };
+        let events = wait_for_events(
+            read_guard.connection_fd(),
+            state.authentication_event.as_ref(),
+            state.clock_timer.as_ref(),
+            needs_flush,
+            state.visual_poll_timeout(),
+        )?;
 
-        if wayland_ready {
+        if events.wayland_ready {
             match read_guard.read() {
                 Ok(_) => {
                     event_queue
@@ -141,8 +141,11 @@ pub fn run(options: LockOptions) -> Result<(), String> {
         } else {
             drop(read_guard);
         }
-        if authentication_ready {
+        if events.authentication_ready {
             state.finish_authentication();
+        }
+        if events.clock_ready {
+            state.handle_clock_timer();
         }
     }
 
@@ -151,6 +154,81 @@ pub fn run(options: LockOptions) -> Result<(), String> {
     } else {
         Err("the compositor ended the lock session".to_string())
     }
+}
+
+fn wait_for_events(
+    wayland_fd: BorrowedFd<'_>,
+    authentication_event: &OwnedFd,
+    clock_timer: Option<&OwnedFd>,
+    needs_flush: bool,
+    timeout: Option<Timespec>,
+) -> Result<PollEvents, String> {
+    clock_timer.map_or_else(
+        || wait_for_events_without_clock(wayland_fd, authentication_event, needs_flush, timeout),
+        |clock_timer| {
+            wait_for_events_with_clock(
+                wayland_fd,
+                authentication_event,
+                clock_timer,
+                needs_flush,
+                timeout,
+            )
+        },
+    )
+}
+
+fn wait_for_events_with_clock(
+    wayland_fd: BorrowedFd<'_>,
+    authentication_event: &OwnedFd,
+    clock_timer: &OwnedFd,
+    needs_flush: bool,
+    timeout: Option<Timespec>,
+) -> Result<PollEvents, String> {
+    let mut wayland_events = PollFlags::IN;
+    if needs_flush {
+        wayland_events |= PollFlags::OUT;
+    }
+    let mut fds = [
+        PollFd::from_borrowed_fd(wayland_fd, wayland_events),
+        PollFd::new(authentication_event, PollFlags::IN),
+        PollFd::new(clock_timer, PollFlags::IN),
+    ];
+    retry_on_intr(|| poll(&mut fds, timeout.as_ref()))
+        .map_err(|error| format!("could not wait for lock events: {error}"))?;
+    Ok(PollEvents {
+        wayland_ready: fds[0]
+            .revents()
+            .intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP),
+        authentication_ready: fds[1].revents().contains(PollFlags::IN),
+        clock_ready: fds[2]
+            .revents()
+            .intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP),
+    })
+}
+
+fn wait_for_events_without_clock(
+    wayland_fd: BorrowedFd<'_>,
+    authentication_event: &OwnedFd,
+    needs_flush: bool,
+    timeout: Option<Timespec>,
+) -> Result<PollEvents, String> {
+    let mut wayland_events = PollFlags::IN;
+    if needs_flush {
+        wayland_events |= PollFlags::OUT;
+    }
+    let mut fds = [
+        PollFd::from_borrowed_fd(wayland_fd, wayland_events),
+        PollFd::new(authentication_event, PollFlags::IN),
+    ];
+    retry_on_intr(|| poll(&mut fds, timeout.as_ref()))
+        .map_err(|error| format!("could not wait for lock events: {error}"))?;
+    Ok(PollEvents {
+        wayland_ready: fds[0]
+            .revents()
+            .intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP),
+        authentication_ready: fds[1].revents().contains(PollFlags::IN),
+        clock_ready: false,
+    })
 }
 
 struct LockState {
@@ -170,7 +248,7 @@ struct LockState {
     surfaces: Vec<LockSurface>,
     appearance: Appearance,
     visual_redraw_after: Option<Instant>,
-    clock_redraw_after: Instant,
+    clock_timer: Option<OwnedFd>,
     authentication_failed_until: Option<Instant>,
     password: Password,
     authentication_event: Arc<OwnedFd>,
@@ -283,6 +361,13 @@ impl LockState {
         auth::ensure_helper_available()?;
         let authentication_event = eventfd(0, EventfdFlags::CLOEXEC)
             .map_err(|error| format!("could not create the authentication notifier: {error}"))?;
+        let clock_timer = match create_clock_timer() {
+            Ok(timer) => Some(timer),
+            Err(error) => {
+                eprintln!("genoa-lock: clock updates are unavailable: {error}");
+                None
+            }
+        };
         Ok(Self {
             instance_guard,
             options,
@@ -298,7 +383,7 @@ impl LockState {
             surfaces: Vec::new(),
             appearance: Appearance::load()?,
             visual_redraw_after: None,
-            clock_redraw_after: Instant::now() + next_clock_refresh_delay(),
+            clock_timer,
             authentication_failed_until: None,
             password: Password::default(),
             authentication_event: Arc::new(authentication_event),
@@ -493,14 +578,10 @@ impl LockState {
         let failure_expired = self
             .authentication_failed_until
             .is_some_and(|deadline| deadline <= now);
-        let clock_expired = self.clock_redraw_after <= now;
-        if redraw_due || failure_expired || clock_expired {
+        if redraw_due || failure_expired {
             self.visual_redraw_after = None;
             if failure_expired {
                 self.authentication_failed_until = None;
-            }
-            if clock_expired {
-                self.clock_redraw_after = now + next_clock_refresh_delay();
             }
             for index in 0..self.surfaces.len() {
                 if let Err(error) = self.redraw_surface(index, queue_handle) {
@@ -510,19 +591,52 @@ impl LockState {
         }
     }
 
-    fn visual_poll_timeout(&self) -> Timespec {
-        let mut deadline = self.clock_redraw_after;
-        if let Some(redraw) = self.visual_redraw_after {
-            deadline = deadline.min(redraw);
-        }
+    fn visual_poll_timeout(&self) -> Option<Timespec> {
+        let mut deadline = self.visual_redraw_after;
         if let Some(failure) = self.authentication_failed_until {
-            deadline = deadline.min(failure);
+            deadline = Some(deadline.map_or(failure, |deadline| deadline.min(failure)));
         }
+        let deadline = deadline?;
         let remaining = deadline.saturating_duration_since(Instant::now());
-        Timespec {
+        Some(Timespec {
             tv_sec: i64::try_from(remaining.as_secs()).unwrap_or(i64::MAX),
             tv_nsec: i64::from(remaining.subsec_nanos()),
+        })
+    }
+
+    fn handle_clock_timer(&mut self) {
+        let result = {
+            let Some(clock_timer) = self.clock_timer.as_ref() else {
+                return;
+            };
+            let mut expirations = [0_u8; 8];
+            retry_on_intr(|| io::read(clock_timer, &mut expirations))
+        };
+        match result {
+            Ok(8) | Err(Errno::CANCELED) => {
+                if let Err(error) = self.rearm_clock_timer() {
+                    Self::report_runtime_error(error);
+                    self.clock_timer = None;
+                }
+                self.request_visual_redraw_now();
+            }
+            Ok(_) => {
+                Self::report_runtime_error("received an incomplete clock-timer event");
+                self.clock_timer = None;
+            }
+            Err(error) => {
+                Self::report_runtime_error(format!("could not read the clock timer: {error}"));
+                self.clock_timer = None;
+            }
         }
+    }
+
+    fn rearm_clock_timer(&self) -> Result<(), String> {
+        let clock_timer = self
+            .clock_timer
+            .as_ref()
+            .ok_or_else(|| "clock timer is unavailable".to_string())?;
+        arm_clock_timer(clock_timer)
     }
 
     fn redraw_surface(
@@ -789,17 +903,44 @@ impl LockState {
     }
 }
 
-/// Returns the wall-clock delay until the next minute boundary. Genoa Lock
-/// uses the monotonic `Instant` derived from this delay for the actual wait.
-fn next_clock_refresh_delay() -> Duration {
-    let now = Local::now();
-    clock_refresh_delay(now.second(), now.nanosecond())
+fn create_clock_timer() -> Result<OwnedFd, String> {
+    let timer = timerfd_create(TimerfdClockId::Realtime, TimerfdFlags::CLOEXEC)
+        .map_err(|error| format!("could not create the clock timer: {error}"))?;
+    arm_clock_timer(&timer)?;
+    Ok(timer)
 }
 
-fn clock_refresh_delay(second: u32, nanosecond: u32) -> Duration {
-    let whole_seconds = 59_u64.saturating_sub(u64::from(second));
-    let nanoseconds = 1_000_000_000_u64.saturating_sub(u64::from(nanosecond));
-    Duration::from_secs(whole_seconds) + Duration::from_nanos(nanoseconds)
+fn arm_clock_timer(timer: &OwnedFd) -> Result<(), String> {
+    let timer_specification = Itimerspec {
+        it_interval: Timespec::default(),
+        it_value: next_clock_refresh_deadline()?,
+    };
+    match timerfd_settime(
+        timer,
+        TimerfdTimerFlags::ABSTIME | TimerfdTimerFlags::CANCEL_ON_SET,
+        &timer_specification,
+    ) {
+        Ok(_) | Err(Errno::CANCELED) => Ok(()),
+        Err(error) => Err(format!("could not arm the clock timer: {error}")),
+    }
+}
+
+fn next_clock_refresh_deadline() -> Result<Timespec, String> {
+    let now = Local::now();
+    let timestamp = next_clock_refresh_second(now.timestamp(), now.second())?;
+    Ok(Timespec {
+        tv_sec: timestamp,
+        tv_nsec: 0,
+    })
+}
+
+fn next_clock_refresh_second(timestamp: i64, second: u32) -> Result<i64, String> {
+    let seconds_until_boundary = 60_i64
+        .checked_sub(i64::from(second))
+        .ok_or_else(|| "clock returned an invalid seconds value".to_string())?;
+    timestamp
+        .checked_add(seconds_until_boundary)
+        .ok_or_else(|| "next clock refresh is outside the supported range".to_string())
 }
 
 fn suspend_now() -> Result<(), String> {
@@ -1296,24 +1437,16 @@ impl Dispatch<wl_keyboard::WlKeyboard, u32> for LockState {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::{
-        LockLifecycle, MAX_GRAPHICS_BYTES, checked_buffer_len, clock_refresh_delay,
-        graphics_budget_permits,
+        LockLifecycle, MAX_GRAPHICS_BYTES, checked_buffer_len, graphics_budget_permits,
+        next_clock_refresh_second,
     };
 
     #[test]
-    fn clock_refresh_waits_for_the_next_minute_boundary() {
-        assert_eq!(clock_refresh_delay(0, 0), Duration::from_secs(60));
-        assert_eq!(
-            clock_refresh_delay(42, 500_000_000),
-            Duration::from_millis(17_500)
-        );
-        assert_eq!(
-            clock_refresh_delay(59, 999_000_000),
-            Duration::from_millis(1)
-        );
+    fn clock_refresh_targets_the_next_minute_boundary() {
+        assert_eq!(next_clock_refresh_second(120, 0), Ok(180));
+        assert_eq!(next_clock_refresh_second(162, 42), Ok(180));
+        assert_eq!(next_clock_refresh_second(179, 59), Ok(180));
     }
 
     #[test]
