@@ -66,12 +66,7 @@ pub fn run(options: LockOptions) -> Result<(), String> {
     let instance_guard = match InstanceGuard::acquire() {
         Ok(guard) => guard,
         Err(AcquireError::AlreadyRunning) if options.suspend_after_lock => {
-            if !InstanceGuard::active_session_is_locked()? {
-                return Err(
-                    "another Genoa Lock is still starting; refusing to suspend before it is ready"
-                        .to_string(),
-                );
-            }
+            InstanceGuard::wait_until_locked(Duration::from_secs(4))?;
             return suspend_now();
         }
         Err(error) => return Err(error.to_string()),
@@ -880,6 +875,9 @@ impl LockState {
             return;
         }
 
+        if let Err(error) = self.instance_guard.clear_session_locked() {
+            Self::report_runtime_error(error);
+        }
         lock.unlock_and_destroy();
         self.lifecycle = LockLifecycle::UnlockAwaitingSync;
     }
@@ -1285,7 +1283,7 @@ impl Dispatch<ext_session_lock_v1::ExtSessionLockV1, ()> for LockState {
             ext_session_lock_v1::Event::Locked => {
                 state.lifecycle = LockLifecycle::Locked;
                 if let Err(error) = state.instance_guard.mark_session_locked() {
-                    state.failure = Some(error);
+                    Self::report_runtime_error(error);
                 } else {
                     state.suspend_after_lock();
                 }
