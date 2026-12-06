@@ -8,11 +8,19 @@
 
 use std::{env, fs, path::PathBuf};
 
-use crate::secure_storage::{ensure_private_directory, read_private_string, write_private_string};
+use crate::{
+    secure_storage::{ensure_private_directory, read_private_string, write_private_string},
+    startup::StartupApps,
+};
 
 const MAX_MANAGED_CONFIG_BYTES: usize = 64 * 1024;
-const NIRI_MANAGED_CONFIG: &str = include_str!("../data/niri-managed.kdl");
-const SWAY_MANAGED_CONFIG: &str = include_str!("../data/sway-managed.conf");
+const NIRI_BLUEMAN_APPLET_PLACEHOLDER: &str = "{{blueman-applet-after-tray}}";
+const SWAY_BLUEMAN_APPLET_PLACEHOLDER: &str = "{{blueman-applet}}";
+const NIRI_MANAGED_TEMPLATE: &str = include_str!("../data/niri-managed.kdl");
+const SWAY_MANAGED_TEMPLATE: &str = include_str!("../data/sway-managed.conf");
+const NIRI_BLUEMAN_APPLET: &str =
+    "spawn-sh-at-startup \"exec \\\"$HOME/.cargo/bin/genoa-startup\\\" blueman-after-tray\"\n";
+const SWAY_BLUEMAN_APPLET: &str = "exec /usr/bin/blueman-applet\n";
 
 /// Renders the current Genoa-owned Niri and Sway config fragments.
 ///
@@ -27,13 +35,64 @@ const SWAY_MANAGED_CONFIG: &str = include_str!("../data/sway-managed.conf");
 /// either generated file cannot be validated and written safely.
 pub fn render_managed_compositor_config() -> Result<(), String> {
     let directory = managed_config_directory()?;
-    render_managed_compositor_config_in(&directory)
+    let (niri_startup, sway_startup) = StartupApps::load_all()?;
+    render_managed_compositor_config_in(&directory, &niri_startup, &sway_startup)
 }
 
-fn render_managed_compositor_config_in(directory: &std::path::Path) -> Result<(), String> {
+fn render_managed_compositor_config_in(
+    directory: &std::path::Path,
+    niri_startup: &StartupApps,
+    sway_startup: &StartupApps,
+) -> Result<(), String> {
     ensure_private_directory(directory)?;
-    write_if_changed(&directory.join("niri-managed.kdl"), NIRI_MANAGED_CONFIG)?;
-    write_if_changed(&directory.join("sway-managed.conf"), SWAY_MANAGED_CONFIG)
+    write_if_changed(
+        &directory.join("niri-managed.kdl"),
+        &render_niri_managed_config(niri_startup)?,
+    )?;
+    write_if_changed(
+        &directory.join("sway-managed.conf"),
+        &render_sway_managed_config(sway_startup)?,
+    )
+}
+
+fn render_niri_managed_config(startup: &StartupApps) -> Result<String, String> {
+    render_startup_template(
+        NIRI_MANAGED_TEMPLATE,
+        NIRI_BLUEMAN_APPLET_PLACEHOLDER,
+        if startup.blueman_applet {
+            NIRI_BLUEMAN_APPLET
+        } else {
+            ""
+        },
+        "Niri",
+    )
+}
+
+fn render_sway_managed_config(startup: &StartupApps) -> Result<String, String> {
+    render_startup_template(
+        SWAY_MANAGED_TEMPLATE,
+        SWAY_BLUEMAN_APPLET_PLACEHOLDER,
+        if startup.blueman_applet {
+            SWAY_BLUEMAN_APPLET
+        } else {
+            ""
+        },
+        "Sway",
+    )
+}
+
+fn render_startup_template(
+    template: &str,
+    placeholder: &str,
+    blueman_applet: &str,
+    compositor: &str,
+) -> Result<String, String> {
+    if template.matches(placeholder).count() != 1 {
+        return Err(format!(
+            "the {compositor} managed-config template has an invalid Blueman placeholder"
+        ));
+    }
+    Ok(template.replace(placeholder, blueman_applet))
 }
 
 fn managed_config_directory() -> Result<PathBuf, String> {
@@ -67,22 +126,42 @@ mod tests {
 
     use crate::secure_storage::read_private_string;
 
-    use super::{NIRI_MANAGED_CONFIG, SWAY_MANAGED_CONFIG, render_managed_compositor_config_in};
+    use crate::{idle::IdleProfile, startup::StartupApps};
+
+    use super::{
+        render_managed_compositor_config_in, render_niri_managed_config, render_sway_managed_config,
+    };
 
     #[test]
-    fn niri_fragment_contains_only_the_managed_integration() {
-        assert!(NIRI_MANAGED_CONFIG.contains("genoa-idle activate niri"));
-        assert!(NIRI_MANAGED_CONFIG.contains("/usr/local/bin/genoa-lock"));
-        assert!(!NIRI_MANAGED_CONFIG.contains("window-rule"));
-        assert!(!NIRI_MANAGED_CONFIG.contains("output \""));
+    fn niri_fragment_contains_only_the_managed_integration() -> Result<(), String> {
+        let config = render_niri_managed_config(&StartupApps::defaults(IdleProfile::Niri))?;
+        assert!(config.contains("genoa-idle activate niri"));
+        assert!(config.contains("/usr/local/bin/genoa-lock"));
+        assert!(config.contains("exec \\\"$HOME/.cargo/bin/genoa-startup\\\" blueman-after-tray"));
+        assert!(!config.contains("window-rule"));
+        assert!(!config.contains("output \""));
+        Ok(())
     }
 
     #[test]
-    fn sway_fragment_contains_only_the_managed_integration() {
-        assert!(SWAY_MANAGED_CONFIG.contains("genoa-idle\" activate sway"));
-        assert!(SWAY_MANAGED_CONFIG.contains("/usr/local/bin/genoa-lock"));
-        assert!(!SWAY_MANAGED_CONFIG.contains("input type:"));
-        assert!(!SWAY_MANAGED_CONFIG.contains("output "));
+    fn sway_fragment_contains_only_the_managed_integration() -> Result<(), String> {
+        let config = render_sway_managed_config(&StartupApps::defaults(IdleProfile::Sway))?;
+        assert!(config.contains("genoa-idle\" activate sway"));
+        assert!(config.contains("/usr/local/bin/genoa-lock"));
+        assert!(config.contains("/usr/bin/blueman-applet"));
+        assert!(!config.contains("input type:"));
+        assert!(!config.contains("output "));
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_blueman_is_not_rendered() -> Result<(), String> {
+        let startup = StartupApps {
+            blueman_applet: false,
+        };
+        assert!(!render_niri_managed_config(&startup)?.contains("blueman-applet"));
+        assert!(!render_sway_managed_config(&startup)?.contains("blueman-applet"));
+        Ok(())
     }
 
     #[test]
@@ -90,16 +169,14 @@ mod tests {
         let temporary = tempdir()?;
         let directory = temporary.path().join("genoa");
 
-        render_managed_compositor_config_in(&directory)?;
+        let niri = StartupApps::defaults(IdleProfile::Niri);
+        let sway = StartupApps::defaults(IdleProfile::Sway);
+        render_managed_compositor_config_in(&directory, &niri, &sway)?;
 
-        assert_eq!(
-            read_private_string(&directory.join("niri-managed.kdl"), 64 * 1024)?,
-            NIRI_MANAGED_CONFIG
-        );
-        assert_eq!(
-            read_private_string(&directory.join("sway-managed.conf"), 64 * 1024)?,
-            SWAY_MANAGED_CONFIG
-        );
+        let niri = read_private_string(&directory.join("niri-managed.kdl"), 64 * 1024)?;
+        let sway = read_private_string(&directory.join("sway-managed.conf"), 64 * 1024)?;
+        assert!(niri.contains("exec \\\"$HOME/.cargo/bin/genoa-startup\\\" blueman-after-tray"));
+        assert!(sway.contains("/usr/bin/blueman-applet"));
         Ok(())
     }
 }

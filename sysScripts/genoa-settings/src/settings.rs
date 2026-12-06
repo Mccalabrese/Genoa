@@ -22,6 +22,7 @@ use genoa_package_manager::{
 };
 use genoa_settings::idle::{IdleProfile, IdleSettings};
 use genoa_settings::managed_config::render_managed_compositor_config;
+use genoa_settings::startup::StartupApps;
 use genoa_settings::wallpaper::{
     DecodedThumbnail, Wallpaper, configured_lock_wallpaper, decode_thumbnail, load_wallpapers,
     save_lock_wallpaper, validate_wallpaper,
@@ -89,6 +90,11 @@ pub fn build(application: &Application) {
         "Lock and sleep",
     );
     pages.add_titled(
+        &startup_apps_page(active_idle_profile),
+        Some("startup-apps"),
+        "Startup apps",
+    );
+    pages.add_titled(
         &optional_packages_page(),
         Some("packages"),
         "Optional packages",
@@ -141,6 +147,105 @@ fn active_idle_profile() -> IdleProfile {
     } else {
         IdleProfile::Niri
     }
+}
+
+fn startup_apps_page(active_profile: IdleProfile) -> GtkBox {
+    let page = page_container();
+    page.append(&heading(
+        "Startup apps",
+        "Choose the small session helpers Genoa starts for each compositor. Changes take effect the next time that compositor session starts.",
+    ));
+
+    let profile = profile_control("Edit startup apps for", active_profile);
+    page.append(&profile.row);
+
+    let blueman = Switch::builder().valign(Align::Center).build();
+    let (startup, load_warning) = load_startup_apps(active_profile);
+    blueman.set_active(startup.blueman_applet);
+    let blueman_row = preference_row(
+        "Bluetooth tray applet",
+        "Start Blueman when this session begins. It appears only after a compatible tray host is running.",
+        &blueman,
+    );
+    page.append(&blueman_row);
+
+    let save = Button::with_label("Save startup apps");
+    save.add_css_class("suggested-action");
+    save.set_halign(Align::Start);
+    let status = Label::builder().xalign(0.0).wrap(true).build();
+    if let Some(warning) = load_warning {
+        status.set_label(&format!(
+            "The saved startup apps could not be used: {warning}. Showing defaults."
+        ));
+    }
+    page.append(&save);
+    page.append(&status);
+
+    configure_startup_profile_selection(&profile.selector, &blueman, &status, active_profile);
+    configure_startup_save(&save, &status, &profile.selector, &blueman, active_profile);
+
+    page
+}
+
+fn load_startup_apps(profile: IdleProfile) -> (StartupApps, Option<String>) {
+    match StartupApps::load_for(profile) {
+        Ok(settings) => (settings, None),
+        Err(error) => (StartupApps::defaults(profile), Some(error)),
+    }
+}
+
+fn configure_startup_profile_selection(
+    selector: &DropDown,
+    blueman: &Switch,
+    status: &Label,
+    active_profile: IdleProfile,
+) {
+    let blueman = blueman.clone();
+    let status = status.clone();
+    selector.connect_selected_notify(move |selector| {
+        let profile = profile_from_selector(selector, active_profile);
+        let (settings, warning) = load_startup_apps(profile);
+        blueman.set_active(settings.blueman_applet);
+        match warning {
+            Some(warning) => status.set_label(&format!(
+                "The saved {} startup apps could not be used: {warning}. Showing defaults.",
+                profile_name(profile)
+            )),
+            None => status.set_label(&format!("Showing {} startup apps.", profile_name(profile))),
+        }
+    });
+}
+
+fn configure_startup_save(
+    save: &Button,
+    status: &Label,
+    profile_selector: &DropDown,
+    blueman: &Switch,
+    active_profile: IdleProfile,
+) {
+    let status = status.clone();
+    let profile_selector = profile_selector.clone();
+    let blueman = blueman.clone();
+    save.connect_clicked(move |_| {
+        let profile = profile_from_selector(&profile_selector, active_profile);
+        let settings = StartupApps {
+            blueman_applet: blueman.is_active(),
+        };
+        if let Err(error) = settings.save_for(profile) {
+            status.set_label(&error);
+            return;
+        }
+        if let Err(error) = render_managed_compositor_config() {
+            status.set_label(&format!(
+                "Saved, but could not update the compositor startup configuration: {error}"
+            ));
+            return;
+        }
+        status.set_label(&format!(
+            "Saved. Blueman will follow this setting next time you start a {} session.",
+            profile_name(profile)
+        ));
+    });
 }
 
 fn optional_packages_page() -> GtkBox {
@@ -910,7 +1015,7 @@ fn lock_and_sleep_page(
         "Niri and Sway keep separate idle policies. The current session applies immediately; the other applies next time it starts.",
     ));
 
-    let profile = idle_profile_control(active_profile);
+    let profile = profile_control("Edit idle policy for", active_profile);
     page.append(&profile.row);
 
     let dim = timeout_control("Dim display after", settings.dim_after_seconds);
@@ -981,7 +1086,7 @@ fn configure_idle_save(
     let status = status.clone();
     let profile_selector = profile_selector.clone();
     save.connect_clicked(move |_| {
-        let profile = idle_profile_from_selector(&profile_selector, active_profile);
+        let profile = profile_from_selector(&profile_selector, active_profile);
         let settings = IdleSettings {
             dim_after_seconds: timeout_value(&controls.dim),
             lock_after_seconds: timeout_value(&controls.lock),
@@ -997,7 +1102,7 @@ fn configure_idle_save(
         if profile != active_profile {
             status.set_label(&format!(
                 "Saved. This policy will apply the next time you start a {} session.",
-                idle_profile_name(profile)
+                profile_name(profile)
             ));
             return;
         }
@@ -1052,15 +1157,15 @@ fn configure_idle_profile_selection(
     let status = status.clone();
     let controls = controls.clone();
     selector.connect_selected_notify(move |selector| {
-        let profile = idle_profile_from_selector(selector, active_profile);
+        let profile = profile_from_selector(selector, active_profile);
         let (settings, warning) = IdleSettings::load_for(profile);
         set_idle_controls(&controls, &settings);
         match warning {
             Some(warning) => status.set_label(&format!(
                 "The saved {} policy could not be used: {warning}. Showing safe defaults.",
-                idle_profile_name(profile)
+                profile_name(profile)
             )),
-            None => status.set_label(&format!("Showing {} settings.", idle_profile_name(profile))),
+            None => status.set_label(&format!("Showing {} settings.", profile_name(profile))),
         }
     });
 }
@@ -1078,14 +1183,14 @@ fn set_idle_controls(controls: &IdleControls, settings: &IdleSettings) {
         .set_active(settings.inhibit_suspend_while_updating);
 }
 
-fn idle_profile_control(profile: IdleProfile) -> IdleProfileControl {
+fn profile_control(label: &str, profile: IdleProfile) -> ProfileControl {
     let row = GtkBox::builder()
         .orientation(Orientation::Horizontal)
         .spacing(18)
         .hexpand(true)
         .build();
     let label = Label::builder()
-        .label("Edit idle policy for")
+        .label(label)
         .xalign(0.0)
         .hexpand(true)
         .build();
@@ -1097,10 +1202,10 @@ fn idle_profile_control(profile: IdleProfile) -> IdleProfileControl {
     });
     row.append(&label);
     row.append(&selector);
-    IdleProfileControl { row, selector }
+    ProfileControl { row, selector }
 }
 
-fn idle_profile_from_selector(selector: &DropDown, fallback: IdleProfile) -> IdleProfile {
+fn profile_from_selector(selector: &DropDown, fallback: IdleProfile) -> IdleProfile {
     match selector.selected() {
         0 => IdleProfile::Niri,
         1 => IdleProfile::Sway,
@@ -1108,14 +1213,14 @@ fn idle_profile_from_selector(selector: &DropDown, fallback: IdleProfile) -> Idl
     }
 }
 
-const fn idle_profile_name(profile: IdleProfile) -> &'static str {
+const fn profile_name(profile: IdleProfile) -> &'static str {
     match profile {
         IdleProfile::Niri => "Niri",
         IdleProfile::Sway => "Sway",
     }
 }
 
-struct IdleProfileControl {
+struct ProfileControl {
     row: GtkBox,
     selector: DropDown,
 }
@@ -1181,6 +1286,37 @@ fn timeout_value(control: &DropDown) -> u32 {
 struct SuspendInhibitControl {
     row: GtkBox,
     switch: Switch,
+}
+
+fn preference_row(title: &str, description: &str, control: &Switch) -> GtkBox {
+    let row = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(18)
+        .hexpand(true)
+        .build();
+    let text = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(4)
+        .hexpand(true)
+        .build();
+    text.append(
+        &Label::builder()
+            .label(title)
+            .xalign(0.0)
+            .css_classes(["heading"])
+            .build(),
+    );
+    text.append(
+        &Label::builder()
+            .label(description)
+            .xalign(0.0)
+            .wrap(true)
+            .css_classes(["dim-label"])
+            .build(),
+    );
+    row.append(&text);
+    row.append(control);
+    row
 }
 
 fn suspend_inhibit_control(label: &str, active: bool) -> SuspendInhibitControl {

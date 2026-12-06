@@ -13,6 +13,7 @@ spawn-at-startup "/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1"
 spawn-at-startup "/usr/bin/nm-applet" "--indicator"
 spawn-at-startup "/usr/bin/swaync"
 spawn-sh-at-startup "$HOME/.cargo/bin/waybar-switcher"
+{{blueman-applet-after-tray}}
 spawn-at-startup "/usr/bin/udiskie" "--tray" "--no-automount"
 spawn-at-startup "/usr/bin/wl-paste" "--type" "text" "--watch" "cliphist" "store"
 spawn-at-startup "/usr/bin/wl-paste" "--type" "image" "--watch" "cliphist" "store"
