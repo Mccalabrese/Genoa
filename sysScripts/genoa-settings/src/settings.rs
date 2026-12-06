@@ -20,6 +20,9 @@ use genoa_package_manager::{
     OptionalPackage, PackageSearch, PackageSearchResult, PackageSource, optional_packages,
     package_is_installed, search_packages,
 };
+use genoa_settings::config_adoption::{
+    AdoptionPreview, apply_preview, preview_adoption, preview_manual_takeover,
+};
 use genoa_settings::idle::{IdleProfile, IdleSettings};
 use genoa_settings::managed_config::render_managed_compositor_config;
 use genoa_settings::startup::StartupApps;
@@ -93,6 +96,11 @@ pub fn build(application: &Application) {
         &startup_apps_page(active_idle_profile),
         Some("startup-apps"),
         "Startup apps",
+    );
+    pages.add_titled(
+        &compositor_integration_page(active_idle_profile),
+        Some("compositor-integration"),
+        "Compositor integration",
     );
     pages.add_titled(
         &optional_packages_page(),
@@ -192,6 +200,221 @@ fn load_startup_apps(profile: IdleProfile) -> (StartupApps, Option<String>) {
         Ok(settings) => (settings, None),
         Err(error) => (StartupApps::defaults(profile), Some(error)),
     }
+}
+
+fn compositor_integration_page(active_profile: IdleProfile) -> GtkBox {
+    let page = page_container();
+    page.append(&heading(
+        "Compositor integration",
+        "Genoa can manage only its small startup, lock, and idle integration. Your layout, inputs, outputs, window rules, and personal keybindings stay yours.",
+    ));
+
+    let profile = profile_control("Edit integration for", active_profile);
+    page.append(&profile.row);
+    page.append(&section(
+        "Adopt managed integration",
+        "Preview adds one final Genoa include to the selected compositor configuration. It never removes personal commands. Applying creates a private timestamped backup first.",
+    ));
+
+    let controls = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(10)
+        .build();
+    let preview_adoption = Button::with_label("Preview adoption");
+    let preview_manual = Button::with_label("Preview manual takeover");
+    let apply = Button::with_label("Apply preview");
+    apply.add_css_class("suggested-action");
+    apply.set_sensitive(false);
+    controls.append(&preview_adoption);
+    controls.append(&preview_manual);
+    controls.append(&apply);
+    page.append(&controls);
+
+    let preview_text = Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .selectable(true)
+        .css_classes(["monospace"])
+        .build();
+    preview_text.set_label("Choose a preview before applying a configuration change.");
+    let status = Label::builder().xalign(0.0).wrap(true).build();
+    page.append(&preview_text);
+    page.append(&status);
+
+    let preview = Rc::new(RefCell::new(None::<AdoptionPreview>));
+    configure_integration_profile_selection(
+        &profile.selector,
+        &preview,
+        &preview_text,
+        &apply,
+        &status,
+        active_profile,
+    );
+    configure_adoption_preview(
+        &preview_adoption,
+        &profile.selector,
+        &preview,
+        &preview_text,
+        &apply,
+        &status,
+        active_profile,
+    );
+    configure_manual_takeover_preview(
+        &preview_manual,
+        &profile.selector,
+        &preview,
+        &preview_text,
+        &apply,
+        &status,
+        active_profile,
+    );
+    configure_integration_apply(&apply, &preview, &preview_text, &status);
+
+    page
+}
+
+fn configure_integration_profile_selection(
+    selector: &DropDown,
+    preview: &Rc<RefCell<Option<AdoptionPreview>>>,
+    preview_text: &Label,
+    apply: &Button,
+    status: &Label,
+    active_profile: IdleProfile,
+) {
+    let preview = Rc::clone(preview);
+    let preview_text = preview_text.clone();
+    let apply = apply.clone();
+    let status = status.clone();
+    selector.connect_selected_notify(move |selector| {
+        *preview.borrow_mut() = None;
+        apply.set_label("Apply preview");
+        apply.set_sensitive(false);
+        preview_text.set_label("Choose a preview before applying a configuration change.");
+        status.set_label(&format!(
+            "Showing {} compositor integration.",
+            profile_name(profile_from_selector(selector, active_profile))
+        ));
+    });
+}
+
+fn configure_adoption_preview(
+    button: &Button,
+    selector: &DropDown,
+    preview: &Rc<RefCell<Option<AdoptionPreview>>>,
+    preview_text: &Label,
+    apply: &Button,
+    status: &Label,
+    active_profile: IdleProfile,
+) {
+    let selector = selector.clone();
+    let preview = Rc::clone(preview);
+    let preview_text = preview_text.clone();
+    let apply = apply.clone();
+    let status = status.clone();
+    button.connect_clicked(move |_| {
+        let profile = profile_from_selector(&selector, active_profile);
+        set_integration_preview(
+            preview_adoption(profile),
+            &preview,
+            &preview_text,
+            &apply,
+            &status,
+        );
+    });
+}
+
+fn configure_manual_takeover_preview(
+    button: &Button,
+    selector: &DropDown,
+    preview: &Rc<RefCell<Option<AdoptionPreview>>>,
+    preview_text: &Label,
+    apply: &Button,
+    status: &Label,
+    active_profile: IdleProfile,
+) {
+    let selector = selector.clone();
+    let preview = Rc::clone(preview);
+    let preview_text = preview_text.clone();
+    let apply = apply.clone();
+    let status = status.clone();
+    button.connect_clicked(move |_| {
+        let profile = profile_from_selector(&selector, active_profile);
+        set_integration_preview(
+            preview_manual_takeover(profile),
+            &preview,
+            &preview_text,
+            &apply,
+            &status,
+        );
+    });
+}
+
+fn set_integration_preview(
+    result: Result<AdoptionPreview, String>,
+    preview: &Rc<RefCell<Option<AdoptionPreview>>>,
+    preview_text: &Label,
+    apply: &Button,
+    status: &Label,
+) {
+    match result {
+        Ok(next_preview) => {
+            preview_text.set_label(&next_preview.description());
+            apply.set_label(next_preview.apply_label());
+            apply.set_sensitive(next_preview.has_change());
+            *preview.borrow_mut() = Some(next_preview);
+            status.set_label("Preview ready. Review it, then apply the exact displayed change.");
+        }
+        Err(error) => {
+            *preview.borrow_mut() = None;
+            apply.set_label("Apply preview");
+            apply.set_sensitive(false);
+            preview_text.set_label("No preview is available.");
+            status.set_label(&error);
+        }
+    }
+}
+
+fn configure_integration_apply(
+    apply: &Button,
+    preview: &Rc<RefCell<Option<AdoptionPreview>>>,
+    preview_text: &Label,
+    status: &Label,
+) {
+    let preview_state = Rc::clone(preview);
+    let preview_text = preview_text.clone();
+    let apply_for_handler = apply.clone();
+    let status = status.clone();
+    apply.connect_clicked(move |_| {
+        let borrowed = preview_state.borrow();
+        let Some(preview) = borrowed.as_ref() else {
+            status.set_label("Create a fresh preview before applying a change.");
+            return;
+        };
+        if preview.needs_managed_fragment()
+            && let Err(error) = render_managed_compositor_config()
+        {
+            status.set_label(&format!(
+                "Could not prepare Genoa's managed integration: {error}"
+            ));
+            return;
+        }
+        match apply_preview(preview) {
+            Ok(backup) => {
+                status.set_label(&format!(
+                    "Applied. The original configuration is backed up privately in {}.",
+                    backup.display()
+                ));
+                preview_text.set_label(
+                    "Change applied. Create a new preview before making another change.",
+                );
+                apply_for_handler.set_label("Apply preview");
+                apply_for_handler.set_sensitive(false);
+                drop(borrowed);
+                *preview_state.borrow_mut() = None;
+            }
+            Err(error) => status.set_label(&error),
+        }
+    });
 }
 
 fn configure_startup_profile_selection(
