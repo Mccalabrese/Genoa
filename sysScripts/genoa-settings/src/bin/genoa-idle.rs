@@ -205,7 +205,12 @@ fn write_managed_idle_service(destination: &Path, contents: &str) -> Result<(), 
 }
 
 fn inhibit_suspend(activity: &str, command: &[String]) -> Result<(), String> {
-    let settings = IdleSettings::load_or_default(IdleSettings::default()).0;
+    let profile = if env::var_os("SWAYSOCK").is_some() {
+        IdleProfile::Sway
+    } else {
+        IdleProfile::Niri
+    };
+    let settings = IdleSettings::load_for(profile).0;
     let (enabled, reason) = match activity {
         "building" => (
             settings.inhibit_suspend_while_building,
@@ -253,7 +258,7 @@ fn inhibit_suspend(activity: &str, command: &[String]) -> Result<(), String> {
 }
 
 fn run_swayidle(compositor: Compositor) -> Result<(), String> {
-    let (settings, warning) = IdleSettings::load_or_default(compositor.idle_profile().defaults());
+    let (settings, warning) = IdleSettings::load_for(compositor.idle_profile());
     if let Some(warning) = warning {
         eprintln!("genoa-idle: {warning}; using Genoa's safe defaults");
     }

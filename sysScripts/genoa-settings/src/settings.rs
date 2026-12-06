@@ -20,7 +20,12 @@ use genoa_package_manager::{
     OptionalPackage, PackageSearch, PackageSearchResult, PackageSource, optional_packages,
     package_is_installed, search_packages,
 };
+use genoa_settings::config_adoption::{
+    AdoptionPreview, apply_preview, preview_adoption, preview_manual_takeover,
+};
 use genoa_settings::idle::{IdleProfile, IdleSettings};
+use genoa_settings::managed_config::render_managed_compositor_config;
+use genoa_settings::startup::StartupApps;
 use genoa_settings::wallpaper::{
     DecodedThumbnail, Wallpaper, configured_lock_wallpaper, decode_thumbnail, load_wallpapers,
     save_lock_wallpaper, validate_wallpaper,
@@ -64,6 +69,10 @@ struct WallpaperGallery {
 }
 
 pub fn build(application: &Application) {
+    if let Err(error) = render_managed_compositor_config() {
+        eprintln!("genoa-settings: could not refresh managed compositor config: {error}");
+    }
+
     if let Some(settings) = gtk4::Settings::default() {
         settings.set_gtk_icon_theme_name(Some("Adwaita"));
         settings.set_gtk_application_prefer_dark_theme(true);
@@ -76,12 +85,22 @@ pub fn build(application: &Application) {
         .build();
     pages.add_titled(&overview_page(), Some("overview"), "Overview");
     pages.add_titled(&wallpaper_page(), Some("wallpaper"), "Wallpaper");
-    let (idle_settings, load_warning) =
-        IdleSettings::load_or_default(active_idle_profile().defaults());
+    let active_idle_profile = active_idle_profile();
+    let (idle_settings, load_warning) = IdleSettings::load_for(active_idle_profile);
     pages.add_titled(
-        &lock_and_sleep_page(&idle_settings, load_warning.as_deref()),
+        &lock_and_sleep_page(active_idle_profile, &idle_settings, load_warning.as_deref()),
         Some("lock-and-sleep"),
         "Lock and sleep",
+    );
+    pages.add_titled(
+        &startup_apps_page(active_idle_profile),
+        Some("startup-apps"),
+        "Startup apps",
+    );
+    pages.add_titled(
+        &compositor_integration_page(active_idle_profile),
+        Some("compositor-integration"),
+        "Compositor integration",
     );
     pages.add_titled(
         &optional_packages_page(),
@@ -136,6 +155,320 @@ fn active_idle_profile() -> IdleProfile {
     } else {
         IdleProfile::Niri
     }
+}
+
+fn startup_apps_page(active_profile: IdleProfile) -> GtkBox {
+    let page = page_container();
+    page.append(&heading(
+        "Startup apps",
+        "Choose the small session helpers Genoa starts for each compositor. Changes take effect the next time that compositor session starts.",
+    ));
+
+    let profile = profile_control("Edit startup apps for", active_profile);
+    page.append(&profile.row);
+
+    let blueman = Switch::builder().valign(Align::Center).build();
+    let (startup, load_warning) = load_startup_apps(active_profile);
+    blueman.set_active(startup.blueman_applet);
+    let blueman_row = preference_row(
+        "Bluetooth tray applet",
+        "Start Blueman when this session begins. It appears only after a compatible tray host is running.",
+        &blueman,
+    );
+    page.append(&blueman_row);
+
+    let save = Button::with_label("Save startup apps");
+    save.add_css_class("suggested-action");
+    save.set_halign(Align::Start);
+    let status = Label::builder().xalign(0.0).wrap(true).build();
+    if let Some(warning) = load_warning {
+        status.set_label(&format!(
+            "The saved startup apps could not be used: {warning}. Showing defaults."
+        ));
+    }
+    page.append(&save);
+    page.append(&status);
+
+    configure_startup_profile_selection(&profile.selector, &blueman, &status, active_profile);
+    configure_startup_save(&save, &status, &profile.selector, &blueman, active_profile);
+
+    page
+}
+
+fn load_startup_apps(profile: IdleProfile) -> (StartupApps, Option<String>) {
+    match StartupApps::load_for(profile) {
+        Ok(settings) => (settings, None),
+        Err(error) => (StartupApps::defaults(profile), Some(error)),
+    }
+}
+
+fn compositor_integration_page(active_profile: IdleProfile) -> GtkBox {
+    let page = page_container();
+    page.append(&heading(
+        "Compositor integration",
+        "Genoa can manage only its small startup, lock, and idle integration. Your layout, inputs, outputs, window rules, and personal keybindings stay yours.",
+    ));
+
+    let profile = profile_control("Edit integration for", active_profile);
+    page.append(&profile.row);
+    page.append(&section(
+        "Adopt managed integration",
+        "Preview adds one final Genoa include to the selected compositor configuration. It never removes personal commands. Applying creates a private timestamped backup first.",
+    ));
+
+    let controls = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(10)
+        .build();
+    let preview_adoption = Button::with_label("Preview adoption");
+    let preview_manual = Button::with_label("Preview manual takeover");
+    let apply = Button::with_label("Apply preview");
+    apply.add_css_class("suggested-action");
+    apply.set_sensitive(false);
+    controls.append(&preview_adoption);
+    controls.append(&preview_manual);
+    controls.append(&apply);
+    page.append(&controls);
+
+    let preview_text = Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .selectable(true)
+        .css_classes(["monospace"])
+        .build();
+    preview_text.set_label("Choose a preview before applying a configuration change.");
+    let status = Label::builder().xalign(0.0).wrap(true).build();
+    page.append(&preview_text);
+    page.append(&status);
+
+    let preview = Rc::new(RefCell::new(None::<AdoptionPreview>));
+    configure_integration_profile_selection(
+        &profile.selector,
+        &preview,
+        &preview_text,
+        &apply,
+        &status,
+        active_profile,
+    );
+    configure_adoption_preview(
+        &preview_adoption,
+        &profile.selector,
+        &preview,
+        &preview_text,
+        &apply,
+        &status,
+        active_profile,
+    );
+    configure_manual_takeover_preview(
+        &preview_manual,
+        &profile.selector,
+        &preview,
+        &preview_text,
+        &apply,
+        &status,
+        active_profile,
+    );
+    configure_integration_apply(&apply, &preview, &preview_text, &status);
+
+    page
+}
+
+fn configure_integration_profile_selection(
+    selector: &DropDown,
+    preview: &Rc<RefCell<Option<AdoptionPreview>>>,
+    preview_text: &Label,
+    apply: &Button,
+    status: &Label,
+    active_profile: IdleProfile,
+) {
+    let preview = Rc::clone(preview);
+    let preview_text = preview_text.clone();
+    let apply = apply.clone();
+    let status = status.clone();
+    selector.connect_selected_notify(move |selector| {
+        *preview.borrow_mut() = None;
+        apply.set_label("Apply preview");
+        apply.set_sensitive(false);
+        preview_text.set_label("Choose a preview before applying a configuration change.");
+        status.set_label(&format!(
+            "Showing {} compositor integration.",
+            profile_name(profile_from_selector(selector, active_profile))
+        ));
+    });
+}
+
+fn configure_adoption_preview(
+    button: &Button,
+    selector: &DropDown,
+    preview: &Rc<RefCell<Option<AdoptionPreview>>>,
+    preview_text: &Label,
+    apply: &Button,
+    status: &Label,
+    active_profile: IdleProfile,
+) {
+    let selector = selector.clone();
+    let preview = Rc::clone(preview);
+    let preview_text = preview_text.clone();
+    let apply = apply.clone();
+    let status = status.clone();
+    button.connect_clicked(move |_| {
+        let profile = profile_from_selector(&selector, active_profile);
+        set_integration_preview(
+            preview_adoption(profile),
+            &preview,
+            &preview_text,
+            &apply,
+            &status,
+        );
+    });
+}
+
+fn configure_manual_takeover_preview(
+    button: &Button,
+    selector: &DropDown,
+    preview: &Rc<RefCell<Option<AdoptionPreview>>>,
+    preview_text: &Label,
+    apply: &Button,
+    status: &Label,
+    active_profile: IdleProfile,
+) {
+    let selector = selector.clone();
+    let preview = Rc::clone(preview);
+    let preview_text = preview_text.clone();
+    let apply = apply.clone();
+    let status = status.clone();
+    button.connect_clicked(move |_| {
+        let profile = profile_from_selector(&selector, active_profile);
+        set_integration_preview(
+            preview_manual_takeover(profile),
+            &preview,
+            &preview_text,
+            &apply,
+            &status,
+        );
+    });
+}
+
+fn set_integration_preview(
+    result: Result<AdoptionPreview, String>,
+    preview: &Rc<RefCell<Option<AdoptionPreview>>>,
+    preview_text: &Label,
+    apply: &Button,
+    status: &Label,
+) {
+    match result {
+        Ok(next_preview) => {
+            preview_text.set_label(&next_preview.description());
+            apply.set_label(next_preview.apply_label());
+            apply.set_sensitive(next_preview.has_change());
+            *preview.borrow_mut() = Some(next_preview);
+            status.set_label("Preview ready. Review it, then apply the exact displayed change.");
+        }
+        Err(error) => {
+            *preview.borrow_mut() = None;
+            apply.set_label("Apply preview");
+            apply.set_sensitive(false);
+            preview_text.set_label("No preview is available.");
+            status.set_label(&error);
+        }
+    }
+}
+
+fn configure_integration_apply(
+    apply: &Button,
+    preview: &Rc<RefCell<Option<AdoptionPreview>>>,
+    preview_text: &Label,
+    status: &Label,
+) {
+    let preview_state = Rc::clone(preview);
+    let preview_text = preview_text.clone();
+    let apply_for_handler = apply.clone();
+    let status = status.clone();
+    apply.connect_clicked(move |_| {
+        let borrowed = preview_state.borrow();
+        let Some(preview) = borrowed.as_ref() else {
+            status.set_label("Create a fresh preview before applying a change.");
+            return;
+        };
+        if preview.needs_managed_fragment()
+            && let Err(error) = render_managed_compositor_config()
+        {
+            status.set_label(&format!(
+                "Could not prepare Genoa's managed integration: {error}"
+            ));
+            return;
+        }
+        match apply_preview(preview) {
+            Ok(backup) => {
+                status.set_label(&format!(
+                    "Applied. The original configuration is backed up privately in {}.",
+                    backup.display()
+                ));
+                preview_text.set_label(
+                    "Change applied. Create a new preview before making another change.",
+                );
+                apply_for_handler.set_label("Apply preview");
+                apply_for_handler.set_sensitive(false);
+                drop(borrowed);
+                *preview_state.borrow_mut() = None;
+            }
+            Err(error) => status.set_label(&error),
+        }
+    });
+}
+
+fn configure_startup_profile_selection(
+    selector: &DropDown,
+    blueman: &Switch,
+    status: &Label,
+    active_profile: IdleProfile,
+) {
+    let blueman = blueman.clone();
+    let status = status.clone();
+    selector.connect_selected_notify(move |selector| {
+        let profile = profile_from_selector(selector, active_profile);
+        let (settings, warning) = load_startup_apps(profile);
+        blueman.set_active(settings.blueman_applet);
+        match warning {
+            Some(warning) => status.set_label(&format!(
+                "The saved {} startup apps could not be used: {warning}. Showing defaults.",
+                profile_name(profile)
+            )),
+            None => status.set_label(&format!("Showing {} startup apps.", profile_name(profile))),
+        }
+    });
+}
+
+fn configure_startup_save(
+    save: &Button,
+    status: &Label,
+    profile_selector: &DropDown,
+    blueman: &Switch,
+    active_profile: IdleProfile,
+) {
+    let status = status.clone();
+    let profile_selector = profile_selector.clone();
+    let blueman = blueman.clone();
+    save.connect_clicked(move |_| {
+        let profile = profile_from_selector(&profile_selector, active_profile);
+        let settings = StartupApps {
+            blueman_applet: blueman.is_active(),
+        };
+        if let Err(error) = settings.save_for(profile) {
+            status.set_label(&error);
+            return;
+        }
+        if let Err(error) = render_managed_compositor_config() {
+            status.set_label(&format!(
+                "Saved, but could not update the compositor startup configuration: {error}"
+            ));
+            return;
+        }
+        status.set_label(&format!(
+            "Saved. Blueman will follow this setting next time you start a {} session.",
+            profile_name(profile)
+        ));
+    });
 }
 
 fn optional_packages_page() -> GtkBox {
@@ -894,12 +1227,19 @@ fn current_user_binary(name: &str) -> Result<std::path::PathBuf, String> {
         .ok_or_else(|| format!("{name} is not installed"))
 }
 
-fn lock_and_sleep_page(settings: &IdleSettings, load_warning: Option<&str>) -> GtkBox {
+fn lock_and_sleep_page(
+    active_profile: IdleProfile,
+    settings: &IdleSettings,
+    load_warning: Option<&str>,
+) -> GtkBox {
     let page = page_container();
     page.append(&heading(
         "Lock and sleep",
-        "Set the idle sequence once for both Niri and Sway.",
+        "Niri and Sway keep separate idle policies. The current session applies immediately; the other applies next time it starts.",
     ));
+
+    let profile = profile_control("Edit idle policy for", active_profile);
+    page.append(&profile.row);
 
     let dim = timeout_control("Dim display after", settings.dim_after_seconds);
     let lock = timeout_control("Lock session after", settings.lock_after_seconds);
@@ -944,26 +1284,32 @@ fn lock_and_sleep_page(settings: &IdleSettings, load_warning: Option<&str>) -> G
     page.append(&save);
     page.append(&status);
 
-    configure_idle_save(
-        &save,
-        &status,
-        IdleControls {
-            dim: dim.selector,
-            lock: lock.selector,
-            display_off: display_off.selector,
-            suspend: suspend.selector,
-            build_inhibit: build_inhibit.switch,
-            update_inhibit: update_inhibit.switch,
-        },
-    );
+    let controls = IdleControls {
+        dim: dim.selector,
+        lock: lock.selector,
+        display_off: display_off.selector,
+        suspend: suspend.selector,
+        build_inhibit: build_inhibit.switch,
+        update_inhibit: update_inhibit.switch,
+    };
+    configure_idle_profile_selection(&profile.selector, &status, active_profile, &controls);
+    configure_idle_save(&save, &status, &profile.selector, active_profile, controls);
 
     page
 }
 
-fn configure_idle_save(save: &Button, status: &Label, controls: IdleControls) {
+fn configure_idle_save(
+    save: &Button,
+    status: &Label,
+    profile_selector: &DropDown,
+    active_profile: IdleProfile,
+    controls: IdleControls,
+) {
     let save_for_worker = save.clone();
     let status = status.clone();
+    let profile_selector = profile_selector.clone();
     save.connect_clicked(move |_| {
+        let profile = profile_from_selector(&profile_selector, active_profile);
         let settings = IdleSettings {
             dim_after_seconds: timeout_value(&controls.dim),
             lock_after_seconds: timeout_value(&controls.lock),
@@ -972,8 +1318,15 @@ fn configure_idle_save(save: &Button, status: &Label, controls: IdleControls) {
             inhibit_suspend_while_building: controls.build_inhibit.is_active(),
             inhibit_suspend_while_updating: controls.update_inhibit.is_active(),
         };
-        if let Err(error) = settings.save() {
+        if let Err(error) = settings.save_for(profile) {
             status.set_label(&error);
+            return;
+        }
+        if profile != active_profile {
+            status.set_label(&format!(
+                "Saved. This policy will apply the next time you start a {} session.",
+                profile_name(profile)
+            ));
             return;
         }
         save_for_worker.set_sensitive(false);
@@ -1018,6 +1371,84 @@ fn configure_idle_save(save: &Button, status: &Label, controls: IdleControls) {
     });
 }
 
+fn configure_idle_profile_selection(
+    selector: &DropDown,
+    status: &Label,
+    active_profile: IdleProfile,
+    controls: &IdleControls,
+) {
+    let status = status.clone();
+    let controls = controls.clone();
+    selector.connect_selected_notify(move |selector| {
+        let profile = profile_from_selector(selector, active_profile);
+        let (settings, warning) = IdleSettings::load_for(profile);
+        set_idle_controls(&controls, &settings);
+        match warning {
+            Some(warning) => status.set_label(&format!(
+                "The saved {} policy could not be used: {warning}. Showing safe defaults.",
+                profile_name(profile)
+            )),
+            None => status.set_label(&format!("Showing {} settings.", profile_name(profile))),
+        }
+    });
+}
+
+fn set_idle_controls(controls: &IdleControls, settings: &IdleSettings) {
+    set_timeout_value(&controls.dim, settings.dim_after_seconds);
+    set_timeout_value(&controls.lock, settings.lock_after_seconds);
+    set_timeout_value(&controls.display_off, settings.display_off_after_seconds);
+    set_timeout_value(&controls.suspend, settings.suspend_after_seconds);
+    controls
+        .build_inhibit
+        .set_active(settings.inhibit_suspend_while_building);
+    controls
+        .update_inhibit
+        .set_active(settings.inhibit_suspend_while_updating);
+}
+
+fn profile_control(label: &str, profile: IdleProfile) -> ProfileControl {
+    let row = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(18)
+        .hexpand(true)
+        .build();
+    let label = Label::builder()
+        .label(label)
+        .xalign(0.0)
+        .hexpand(true)
+        .build();
+    let choices = StringList::new(&["Niri", "Sway"]);
+    let selector = DropDown::new(Some(choices), None::<gtk4::Expression>);
+    selector.set_selected(match profile {
+        IdleProfile::Niri => 0,
+        IdleProfile::Sway => 1,
+    });
+    row.append(&label);
+    row.append(&selector);
+    ProfileControl { row, selector }
+}
+
+fn profile_from_selector(selector: &DropDown, fallback: IdleProfile) -> IdleProfile {
+    match selector.selected() {
+        0 => IdleProfile::Niri,
+        1 => IdleProfile::Sway,
+        _ => fallback,
+    }
+}
+
+const fn profile_name(profile: IdleProfile) -> &'static str {
+    match profile {
+        IdleProfile::Niri => "Niri",
+        IdleProfile::Sway => "Sway",
+    }
+}
+
+struct ProfileControl {
+    row: GtkBox,
+    selector: DropDown,
+}
+
+#[derive(Clone)]
 struct IdleControls {
     dim: DropDown,
     lock: DropDown,
@@ -1051,15 +1482,19 @@ fn timeout_control(label: &str, seconds: u32) -> TimeoutControl {
         ));
     }
     let selector = DropDown::new(Some(choices), None::<gtk4::Expression>);
+    set_timeout_value(&selector, seconds);
+    row.append(&label);
+    row.append(&selector);
+    TimeoutControl { row, selector }
+}
+
+fn set_timeout_value(control: &DropDown, seconds: u32) {
     let minutes = seconds.div_ceil(60);
     let selected = TIMEOUT_MINUTES
         .iter()
         .position(|candidate| *candidate >= minutes)
         .unwrap_or(TIMEOUT_MINUTES.len().saturating_sub(1));
-    selector.set_selected(u32::try_from(selected).unwrap_or(0));
-    row.append(&label);
-    row.append(&selector);
-    TimeoutControl { row, selector }
+    control.set_selected(u32::try_from(selected).unwrap_or(0));
 }
 
 fn timeout_value(control: &DropDown) -> u32 {
@@ -1074,6 +1509,37 @@ fn timeout_value(control: &DropDown) -> u32 {
 struct SuspendInhibitControl {
     row: GtkBox,
     switch: Switch,
+}
+
+fn preference_row(title: &str, description: &str, control: &Switch) -> GtkBox {
+    let row = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(18)
+        .hexpand(true)
+        .build();
+    let text = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(4)
+        .hexpand(true)
+        .build();
+    text.append(
+        &Label::builder()
+            .label(title)
+            .xalign(0.0)
+            .css_classes(["heading"])
+            .build(),
+    );
+    text.append(
+        &Label::builder()
+            .label(description)
+            .xalign(0.0)
+            .wrap(true)
+            .css_classes(["dim-label"])
+            .build(),
+    );
+    row.append(&text);
+    row.append(control);
+    row
 }
 
 fn suspend_inhibit_control(label: &str, active: bool) -> SuspendInhibitControl {

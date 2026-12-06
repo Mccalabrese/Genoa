@@ -57,8 +57,9 @@ use crate::update::{
 use crate::user::{
     build_custom_apps, finalize_setup, link_dotfiles_and_copy_resources,
     migrate_gtklock_lock_commands, migrate_idle_service_commands,
-    patch_waybar_known_genoa_commands, remove_retired_gtklock_config, remove_retired_tool_sources,
-    setup_librewolf, setup_papers, setup_secrets_and_geoclue, setup_waybar_configs,
+    migrate_managed_compositor_config, patch_waybar_known_genoa_commands,
+    remove_retired_gtklock_config, remove_retired_tool_sources, setup_librewolf, setup_papers,
+    setup_secrets_and_geoclue, setup_waybar_configs,
 };
 
 // Hardware Specific: AMD
@@ -128,10 +129,32 @@ fn update_suspend_protection_enabled(home: &Path) -> bool {
     let Ok(document) = contents.parse::<toml_edit::DocumentMut>() else {
         return true;
     };
-    document
+    let profile = if std::env::var_os("SWAYSOCK").is_some() {
+        Some("sway")
+    } else if std::env::var_os("NIRI_SOCKET").is_some() {
+        Some("niri")
+    } else {
+        None
+    };
+    suspend_protection_enabled(&document, profile)
+}
+
+fn suspend_protection_enabled(document: &toml_edit::DocumentMut, profile: Option<&str>) -> bool {
+    let legacy_value = document
         .get("inhibit_suspend_while_updating")
         .and_then(toml_edit::Item::as_bool)
-        .unwrap_or(true)
+        .unwrap_or(true);
+    let Some(profile) = profile else {
+        return legacy_value;
+    };
+    document
+        .get("profiles")
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|profiles| profiles.get(profile))
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|settings| settings.get("inhibit_suspend_while_updating"))
+        .and_then(toml_edit::Item::as_bool)
+        .unwrap_or(legacy_value)
 }
 
 fn run_with_suspend_protection(home: &Path, arguments: &[String]) -> Option<i32> {
@@ -373,6 +396,25 @@ fn offer_signed_release_migration(home: &Path, repo_root: &Path, options: &RunOp
         Err(error) => eprintln!(
             "   ⚠️  Could not start the rebuilt updater: {error}. You can retry from the next system update."
         ),
+    }
+}
+
+/// Generates the user-owned compositor fragments before any config starts
+/// including them. This is intentionally unprivileged: a modified settings
+/// binary can only affect the invoking user's configuration, never root state.
+fn render_managed_compositor_config(home: &Path) -> Result<(), String> {
+    let settings = home.join(".cargo/bin/genoa-settings");
+    if !settings.is_file() {
+        return Err(format!("{} is not installed", settings.display()));
+    }
+    let status = Command::new(&settings)
+        .arg("--render-managed-config")
+        .status()
+        .map_err(|error| format!("could not start {}: {error}", settings.display()))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("genoa-settings exited with {status}"))
     }
 }
 
@@ -745,6 +787,13 @@ fn main() {
     };
     if custom_apps_built {
         let mut helpers_installed = helper_installed;
+        let managed_compositor_config_ready = match render_managed_compositor_config(&home) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("   ⚠️  Failed to render managed compositor config: {error}");
+                false
+            }
+        };
         let mut idle_protection_ready = false;
         match install_genoa_lock(&live_sys, &repo_root) {
             Ok(()) => {
@@ -763,11 +812,21 @@ fn main() {
             }
         }
         if idle_protection_ready {
-            match setup_idle_services(&home, &live_sys)
-                .and_then(|()| migrate_idle_service_commands(&live_sys, &home))
-            {
-                Ok(()) => println!("   ✅ Idle resume protection ready."),
-                Err(e) => eprintln!("   ⚠️  Failed to deploy idle resume protection: {e}"),
+            let idle_result = setup_idle_services(&home, &live_sys)
+                .and_then(|()| migrate_idle_service_commands(&live_sys, &home));
+            if let Err(error) = idle_result {
+                eprintln!("   ⚠️  Failed to deploy idle resume protection: {error}");
+            } else if managed_compositor_config_ready {
+                match migrate_managed_compositor_config(&live_sys, &home) {
+                    Ok(()) => println!("   ✅ Idle resume protection ready."),
+                    Err(error) => {
+                        eprintln!("   ⚠️  Failed to migrate managed compositor config: {error}")
+                    }
+                }
+            } else {
+                eprintln!(
+                    "   ⚠️  Idle resume protection is ready, but managed compositor migration was skipped."
+                );
             }
         }
         offer_signed_release_migration(&home, &repo_root, &run_options);
@@ -1154,6 +1213,37 @@ mod tests {
                 release_root: true,
             }
         );
+    }
+
+    #[test]
+    fn suspend_protection_uses_the_matching_compositor_profile() {
+        let document = r#"
+            inhibit_suspend_while_updating = true
+
+            [profiles.niri]
+            inhibit_suspend_while_updating = false
+
+            [profiles.sway]
+            inhibit_suspend_while_updating = true
+        "#
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+
+        assert!(!suspend_protection_enabled(&document, Some("niri")));
+        assert!(suspend_protection_enabled(&document, Some("sway")));
+        assert!(suspend_protection_enabled(&document, None));
+    }
+
+    #[test]
+    fn suspend_protection_uses_the_legacy_value_when_profile_is_missing() {
+        let document = r#"
+            inhibit_suspend_while_updating = false
+        "#
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+
+        assert!(!suspend_protection_enabled(&document, Some("niri")));
+        assert!(!suspend_protection_enabled(&document, None));
     }
 
     #[test]
