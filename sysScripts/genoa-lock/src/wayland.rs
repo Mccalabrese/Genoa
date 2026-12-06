@@ -1285,7 +1285,7 @@ impl Dispatch<ext_session_lock_v1::ExtSessionLockV1, ()> for LockState {
             ext_session_lock_v1::Event::Locked => {
                 state.lifecycle = LockLifecycle::Locked;
                 if let Err(error) = state.instance_guard.mark_session_locked() {
-                    state.failure = Some(error);
+                    Self::report_runtime_error(error);
                 } else {
                     state.suspend_after_lock();
                 }
