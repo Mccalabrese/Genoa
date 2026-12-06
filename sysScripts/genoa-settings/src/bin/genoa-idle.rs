@@ -77,7 +77,7 @@ fn run() -> Result<(), String> {
     let mut arguments = env::args();
     let _program = arguments.next();
     let command = arguments.next().ok_or_else(|| {
-        "usage: genoa-idle <activate|run|after-resume|dim|restore|lock|suspend|before-sleep|inhibit-suspend>"
+        "usage: genoa-idle <activate|run|dim|restore|lock|suspend|before-sleep|inhibit-suspend>"
             .to_string()
     })?;
 
@@ -100,15 +100,6 @@ fn run() -> Result<(), String> {
             }
             run_swayidle(Compositor::parse(&compositor)?)
         }
-        "after-resume" => {
-            let compositor = arguments
-                .next()
-                .ok_or_else(|| "usage: genoa-idle after-resume <niri|sway>".to_string())?;
-            if arguments.next().is_some() {
-                return Err("usage: genoa-idle after-resume <niri|sway>".to_string());
-            }
-            restart_idle_service_after_resume(Compositor::parse(&compositor)?)
-        }
         "dim" if arguments.next().is_none() => dim_display(),
         "restore" if arguments.next().is_none() => restore_display_brightness(),
         "lock" if arguments.next().is_none() => spawn_lock(&[]),
@@ -123,7 +114,7 @@ fn run() -> Result<(), String> {
             inhibit_suspend(&activity, &command)
         }
         _ => Err(
-            "usage: genoa-idle <activate|run|after-resume|dim|restore|lock|suspend|before-sleep|inhibit-suspend>".to_string(),
+            "usage: genoa-idle <activate|run|dim|restore|lock|suspend|before-sleep|inhibit-suspend>".to_string(),
         ),
     }
 }
@@ -150,18 +141,6 @@ fn activate_idle_service(compositor: Compositor) -> Result<(), String> {
     run_status(
         Command::new("/usr/bin/systemctl").args(["--user", "restart", service]),
         "could not restart idle management",
-    )
-}
-
-fn restart_idle_service_after_resume(compositor: Compositor) -> Result<(), String> {
-    run_status(
-        Command::new("/usr/bin/systemctl").args([
-            "--user",
-            "restart",
-            "--no-block",
-            compositor.idle_service(),
-        ]),
-        "could not reset idle management after resume",
     )
 }
 
@@ -287,10 +266,6 @@ fn swayidle_arguments(
     let executable = shell_quote(executable);
     let command = |name: &str| format!("{executable} {name}");
     let guarded = |command: String| format!("{GENOA_IDLE_SUSPEND} --check && {command}");
-    let after_resume = match compositor {
-        Compositor::Niri => command("after-resume niri"),
-        Compositor::Sway => command("after-resume sway"),
-    };
     vec![
         "-w".to_string(),
         "timeout".to_string(),
@@ -309,8 +284,6 @@ fn swayidle_arguments(
         "timeout".to_string(),
         settings.suspend_after_seconds.to_string(),
         guarded(command("suspend")),
-        "after-resume".to_string(),
-        after_resume,
         "before-sleep".to_string(),
         command("before-sleep"),
     ]
@@ -430,9 +403,6 @@ mod tests {
                 .count()
                 >= 4
         );
-        assert!(arguments.iter().any(|argument| {
-            argument == "'/home/test/.cargo/bin/genoa-idle' after-resume sway"
-        }));
     }
 
     #[test]
