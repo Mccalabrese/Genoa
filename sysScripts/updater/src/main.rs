@@ -161,25 +161,55 @@ fn send_notification(summary: &str, body: &str, icon: &Path, urgency: Urgency) -
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UpdateProgram {
+    Pacman,
+    Yay,
+}
+
+impl UpdateProgram {
+    const fn path(self) -> &'static str {
+        match self {
+            Self::Pacman => PACMAN,
+            Self::Yay => YAY,
+        }
+    }
+
+    const fn needs_sudo(self) -> bool {
+        matches!(self, Self::Pacman)
+    }
+}
+
 /// Select a fixed package manager rather than executing a user-configured
 /// command. Yay is optional; systems without it still receive official
 /// repository updates through Pacman.
-fn update_program() -> Result<&'static str> {
+fn update_program() -> Result<UpdateProgram> {
     if check_dependency(YAY) {
-        return Ok(YAY);
+        return Ok(UpdateProgram::Yay);
     }
     if check_dependency(PACMAN) {
-        return Ok(PACMAN);
+        return Ok(UpdateProgram::Pacman);
     }
     bail!("Neither Yay nor Pacman is available at its expected system path")
 }
 
+fn system_update_command(program: UpdateProgram) -> Command {
+    let mut command = if program.needs_sudo() {
+        let mut command = Command::new(SUDO);
+        command.arg(program.path());
+        command
+    } else {
+        Command::new(program.path())
+    };
+    command.arg("-Syu");
+    command
+}
+
 fn run_system_update() -> Result<()> {
     let program = update_program()?;
-    let status = Command::new(program)
-        .arg("-Syu")
+    let status = system_update_command(program)
         .status()
-        .with_context(|| format!("Failed to run update command {program}"))?;
+        .with_context(|| format!("Failed to run update command {}", program.path()))?;
     if !status.success() {
         bail!("System package update failed with {status}");
     }
@@ -469,6 +499,7 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
     use std::os::unix::process::ExitStatusExt;
 
     #[test]
@@ -524,5 +555,25 @@ mod tests {
         .unwrap();
 
         assert_eq!(config.updater.window_title, "System Update");
+    }
+
+    #[test]
+    fn pacman_updates_use_the_fixed_sudo_path() {
+        let command = system_update_command(UpdateProgram::Pacman);
+        assert_eq!(command.get_program(), OsStr::new(SUDO));
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            vec![OsStr::new(PACMAN), OsStr::new("-Syu")]
+        );
+    }
+
+    #[test]
+    fn yay_updates_do_not_wrap_yay_in_sudo() {
+        let command = system_update_command(UpdateProgram::Yay);
+        assert_eq!(command.get_program(), OsStr::new(YAY));
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            vec![OsStr::new("-Syu")]
+        );
     }
 }
