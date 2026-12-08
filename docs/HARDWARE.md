@@ -47,8 +47,9 @@ For NVIDIA-specific details and verification commands, see
 ## Before installing
 
 1. Start with a current Arch Linux system and working network connection.
-2. Read the [manual installation guide](MANUAL_INSTALL.md), especially the GPU
-   section that applies to your device.
+2. Read the [manual installation guide](MANUAL_INSTALL.md) and the
+   [NVIDIA power guide](POWER_MANAGEMENT.md) when the machine has NVIDIA
+   graphics.
 3. Keep a bootable recovery medium available for any system-level Linux setup.
 4. If you use Secure Boot, encryption, a custom initramfs generator, or custom
    compositor configuration, read installer prompts closely and keep your

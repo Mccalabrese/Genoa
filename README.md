@@ -45,7 +45,8 @@ graphics rather than assuming a fixed laptop or `/dev/dri/card*` layout.
 - **Wallpaper Manager** indexes and validates wallpapers in the background;
   Genoa Settings selects them and compositor-specific helpers apply them.
 - **Optional Packages** keeps extra pacman and AUR software out of the base
-  installation. AUR use always requires an explicit user decision.
+  installation. Pacman is the default package manager; AUR search and
+  installation require an explicit decision to set up Yay.
 - **Signed runtime releases** update Genoa's managed tools without replacing
   the user's `~/Genoa` checkout or personal compositor edits.
 
@@ -115,9 +116,30 @@ Genoa separates managed runtime code from personal configuration:
   documents it in the [Config Change Guide](docs/CONFIG_CHANGES.md) rather
   than silently replacing custom configuration.
 
+### What `sys-update` handles
+
+One update command handles the normal maintenance path. It first updates Arch
+packages through Pacman, or through Yay when the user has already chosen to
+install Yay. In that latter case, Yay updates both the configured Arch
+repositories and installed AUR packages. Genoa does not install Yay merely to
+run an update.
+
+It then checks firmware metadata with `fwupdmgr` and reports whether firmware
+is already current. If an update is available, it explains that and asks before
+applying it. Finally, it can stage a verified signed Genoa release, rebuild its
+managed Rust tools, and refresh the managed system integration. Users do not
+need separate routines for Genoa tools, Pacman packages, optional Yay-managed
+packages, and firmware checks.
+
+The one deliberate installer exception is legacy NVIDIA Turing support: it
+asks before bootstrapping a reviewed, pinned Yay revision because that driver
+stack is AUR-only. See [Updates, packages, and firmware](docs/UPDATES.md) for
+the exact boundary.
+
 ## Documentation
 
 - [Hardware support and GPU behavior](docs/HARDWARE.md)
+- [Updates, packages, and firmware](docs/UPDATES.md)
 - [Manual installation guide](docs/MANUAL_INSTALL.md)
 - [NVIDIA hybrid power management](docs/POWER_MANAGEMENT.md)
 - [Sidebar guide](docs/SIDEBAR.md)

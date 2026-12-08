@@ -1,146 +1,86 @@
 # Sidebar
 
-The sidebar is a small GTK4 layer-shell control panel for Genoa's Niri and Sway sessions. It opens on demand and closes when it loses focus, unless the pointer is still over the window.
+The sidebar is Genoa's small GTK4 layer-shell control panel for Niri and Sway.
+It is designed as a quick control surface, not a replacement desktop shell:
+it opens on demand and normally closes after it loses focus.
 
-The goal is simple: keep common controls in one place without turning the sidebar into another large desktop application.
+## What it provides
 
-## What it includes
+- Session actions: idle inhibition, lock, lock then suspend, logout, reboot,
+  and power off.
+- System actions: updates, airplane mode, DNS proxy control, audio mute,
+  wallpaper selection, radio, and the keybind launcher.
+- Brightness and PipeWire volume controls, including state refreshes after
+  hardware-key changes.
+- A `playerctl` media card when an MPRIS player is available.
+- A one-time system-information card (kernel, shell, session, package count,
+  and uptime).
+- A calendar backed by Evolution Data Server through the packaged Clepsydre
+  bindings.
+- A compact Yahoo Finance watchlist. Clicking it opens the full terminal UI.
 
-### Session controls
+The lock actions call Genoa Lock. A request to lock then suspend waits for the
+Wayland session lock before suspend is allowed. Genoa Lock owns the per-session
+instance guard, so an idle, hotkey, or sidebar request cannot fight another
+locker for keyboard focus.
 
-The top row contains controls for:
+## Launching it
 
-- idle inhibition
-- suspend
-- locking the screen
-- logging out
-- rebooting
-- powering off
+The normal launcher is `~/Genoa/sidebar-toggle`. It starts
+`~/.cargo/bin/sidebar` when none is running and closes the existing sidebar
+when one is open. Add that launcher to a personal keybinding or panel action;
+Genoa deliberately does not require Waybar for the sidebar.
 
-The idle button pauses or resumes `swayidle` and `hypridle` with `SIGSTOP`/`SIGCONT`, and restores its state when the sidebar opens.
+Genoa Settings manages only its adopted Niri/Sway snippets. If a user keeps a
+fully manual compositor configuration, that configuration remains responsible
+for choosing a sidebar binding or launcher.
 
-### System controls
+## Runtime dependencies
 
-The second row provides quick access to:
+The installer supplies the usual dependencies. For manual debugging, these are
+the relevant local tools:
 
-- radio-menu
-- system updates
-- airplane mode
-- Cloudflare DNS over HTTPS
-- audio mute
-- wallpaper selection
-- the keybind launcher
+- `playerctl` for the media card
+- `brightnessctl` for brightness
+- `wpctl` for volume and mute
+- `gnome-calendar` for opening calendar events
+- `cf-status` and `cf-toggle` for DNS status and control
+- `update-check` and `updater` for update status and launch
+- `waybar-finance` for the finance row and terminal finance UI
+- `kb-launcher` and `radio-menu` for their action buttons
 
-The DNS badge is refreshed for a short period after toggling. The update badge is checked every 30 minutes. Both checks run outside the GTK thread.
+The sidebar's calendar support also needs the packaged `clepsydre-git`
+dependency. The installer retrieves a known package, verifies its checksum, and
+installs it with Pacman before building the sidebar. Developers should use the
+installer refresh path instead of copying a release URL from an old document.
 
-### Brightness and volume
-
-The sliders control `brightnessctl` and the default PipeWire sink through `wpctl`. The sidebar also checks for changes made outside the window, such as hardware keys.
-
-The current implementation deliberately keeps the slider write path simple. A drag can issue several quick commands, so slider responsiveness remains an area for improvement.
-
-### Media
-
-The media card uses `playerctl` to read the active MPRIS player. It stays hidden when no player is available and shows the current title, artist, and playback state when one appears.
-
-The previous, play/pause, and next buttons are fire-and-forget `playerctl` commands. The next metadata refresh updates the displayed state.
-
-### System information
-
-The system card displays a startup snapshot of:
-
-- kernel version
-- login shell
-- current desktop/session
-- installed package count
-- uptime
-
-These values are intentionally fetched once instead of being polled.
-
-### Finance
-
-The finance row displays the JSON output from `waybar-finance`. Clicking it opens the full finance TUI in Ghostty.
-
-### Calendar
-
-The calendar has month and day views. Calendar events are read through the experimental `clepsydre-eds` and `clepsydre-rebind` dependencies instead of the old standalone C query helper.
-
-Calendar queries run on a dedicated worker with its own GLib context. Results return to the GTK thread through an async channel, so opening or changing months does not block the sidebar while Evolution Data Server responds.
-
-The month view marks days containing appointments. The day view lists the appointments for the selected date and can open an event in GNOME Calendar.
-
-## Opening the sidebar
-
-The Waybar module is defined in `.config/waybar/ModulesCustom`:
-
-```jsonc
-"custom/sidebar_toggle": {
-  "format": "  ",
-  "on-click": "$HOME/Genoa/sidebar-toggle"
-}
-```
-
-The `sidebar-toggle` script launches `~/.cargo/bin/sidebar` when it is closed and terminates the running process when it is open. It also uses `/tmp/sidebar_just_closed` to avoid immediately reopening the window after the sidebar closes itself because focus moved elsewhere.
-
-## Building it manually
+## Building for development
 
 From the repository root:
 
 ```bash
 cargo build --release --manifest-path sysScripts/sidebar/Cargo.toml
-cp sysScripts/sidebar/target/release/sidebar ~/.cargo/bin/sidebar
+cargo install --path sysScripts/sidebar
 ```
 
-The normal updater builds Genoa's Rust tools, so this manual build is mainly useful when working on the sidebar itself.
+The normal updater rebuilds managed Genoa tools from a verified release. A
+manual build is for testing source changes in the current user account.
 
-The build needs the GTK4 and layer-shell development libraries available through the system package manager. Calendar support also needs the Evolution Data Server libraries required by the `clepsydre` crates. Runtime features depend on the local tools being installed:
+## Diagnostics and privacy
 
-- `playerctl` for media
-- `brightnessctl` for brightness
-- `wpctl` for volume and mute
-- `gnome-calendar` for opening calendar events
-- `cf-status` and `cf-toggle` for DNS status and toggling. The toggle requires a running NetworkManager and manages a dedicated `/etc/NetworkManager/conf.d/90-dnscrypt-proxy.conf` override instead of editing `/etc/resolv.conf`. When off, it uses direct Cloudflare DNS (`1.1.1.1` and `1.0.0.1`).
-- `update-check` and `updater` for system updates
-- `waybar-finance` for the finance row
-- `kb-launcher` and `radio-menu` for their launch buttons
-
-### The packaged clepsydre dependency
-
-The calendar currently depends on a locally packaged WIP build of clepsydre. The install wizard downloads this package, verifies its SHA-256 checksum, and installs it before compiling the Rust tools. The local-package operation is `pacman -U` with an uppercase `U`.
-
-If you are building the sidebar manually, install the same package first:
-
-```bash
-clepsydre_pkg="$HOME/.cache/genoa/clepsydre-git-r.head-2-x86_64.pkg.tar.zst"
-mkdir -p "$(dirname "$clepsydre_pkg")"
-curl --fail --location --retry 3 --retry-delay 2 \
-  --proto '=https' --tlsv1.2 \
-  --output "$clepsydre_pkg" \
-  "https://github.com/Mccalabrese/Genoa/releases/download/v0.2.0/clepsydre-git-r.head-2-x86_64.pkg.tar.zst"
-echo "3676fbf63c049f0989486ac586c803907682d2cd5f7141c93ce5a81e2d4fec4f  $clepsydre_pkg" \
-  | sha256sum --check
-sudo pacman -U --needed --noconfirm "$clepsydre_pkg"
-```
-
-## Source layout
-
-- `src/main.rs` sets the GTK environment and starts the application.
-- `src/ui.rs` builds the window, controls, calendar views, and background status tasks.
-- `src/helpers.rs` contains command helpers, calendar rendering, calendar worker code, and shared widget factories.
-- `src/media.rs` owns the playerctl card.
-- `src/sysinfo.rs` builds the one-time system information card.
-- `src/style.rs` contains the embedded GTK CSS.
-
-The GTK thread owns widgets and rendering. Anything that waits on a subprocess or calendar service is kept off that thread, with results delivered back through the GLib main context.
-
-## Troubleshooting
-
-If a command fails, the sidebar records a short failure line in:
+When a sidebar command fails, the sidebar may record a short, bounded
+diagnostic line in:
 
 ```text
-$XDG_RUNTIME_DIR/sidebar-telemetry.log
+$XDG_RUNTIME_DIR/genoa/sidebar-telemetry.log
 ```
 
-If `XDG_RUNTIME_DIR` is unavailable, it falls back to `/tmp/sidebar-telemetry.log`.
+The directory and file must be owned by the active user and private; the code
+refuses symlinks and never falls back to `/tmp`. The log rotates at 64 KiB and
+records an argument count rather than command arguments, so secrets passed to a
+tool are not copied into telemetry.
 
-For a missing control, first check that the corresponding command exists in `PATH` or in `~/.cargo/bin`. For calendar problems, check that the Evolution Data Server libraries are installed and that a calendar account is available to the desktop session.
+For a missing control, first confirm that its corresponding system tool or
+Genoa binary is installed. For calendar issues, confirm that Evolution Data
+Server is running for the desktop session and that a calendar account is
+available.
