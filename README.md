@@ -2,7 +2,7 @@
   <img src="logo.svg" width="200" height="200" alt="Genoa logo">
 </p>
 
-<h1 align="center">Genoa — a battery-aware Arch Linux environment</h1>
+<h1 align="center">Genoa — Lean, security-conscious tooling for a maintainable Arch Linux desktop</h1>
 
 <p align="center">
   <strong>Niri · Sway · GNOME · Wayland · Rust</strong>
@@ -15,17 +15,21 @@
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-000000?logo=rust&logoColor=white" alt="Rust"></a>
 </p>
 
-Genoa is an opinionated Arch Linux environment for people who want a capable
-Wayland desktop without handing their personal configuration over to an
-updater. It pairs user-owned Niri, Sway, and GNOME configuration with small,
-auditable Rust tools for settings, locking, idle handling, wallpapers,
-packages, and system updates.
+Genoa turns a basic Arch Linux installation into a practical Wayland environment built around Niri, Sway, and GNOME without force-resetting your editable workspace or silently overwriting personal configuration.
 
-Niri is Genoa's primary desktop. Sway is a deliberately lean, iGPU-focused
-session for battery-sensitive work. GNOME remains available as a full desktop
-and compatibility session. Genoa is **not** a standalone Linux distribution,
-and it is **not ThinkPad-only**: the installer detects AMD, Intel, and NVIDIA
-graphics rather than assuming a fixed laptop or `/dev/dri/card*` layout.
+It is opinionated about the tedious parts: sensible desktop defaults, system integration, power management, secure release updates, and carefully scoped migrations. Your compositor configuration, dotfiles, workflow, and local experimentation remain yours.
+
+sys-update provides one user-invoked maintenance path for official Arch packages, optionally installed Yay/AUR packages, firmware-update awareness, and verified signed Genoa runtime releases. It stages managed releases separately from ~/Genoa, so updating Genoa does not mean surrendering your checkout.
+
+Built for maintenance: Small Rust utilities for settings, locking, idle behavior, wallpapers, packages, and updates.
+
+Security-conscious by design: Verified signed releases, narrowly scoped privilege boundaries, fixed-command handling in sensitive paths, and no forced checkout over personal work.
+
+Pacman first: Genoa does not install Yay or use the AUR by default. AUR support is an explicit choice.
+
+Practical, not prescriptive: Use Genoa’s defaults, adopt only its managed compositor snippets, or keep your configuration fully manual.
+
+Genoa is not a distribution. It is a set of tools and defaults for people who want Arch to stay theirs after installation.
 
 > Genoa makes real system changes and is actively developed. Read the
 > [hardware guide](docs/HARDWARE.md) and [manual installation guide](docs/MANUAL_INSTALL.md)
