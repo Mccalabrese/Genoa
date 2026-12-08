@@ -1,8 +1,7 @@
 # genoa-lock
 
-`genoa-lock` is an intentionally small, experimental Wayland session locker.
-It is a clean-room Rust implementation: no gtklock source or plugin ABI is
-included.
+`genoa-lock` is Genoa's intentionally small Wayland session locker. It is a
+clean-room Rust implementation: no GTKLock source or plugin ABI is included.
 
 ## Current scope
 
@@ -17,7 +16,7 @@ included.
   the session is locked. A later suspend request detects that confirmed lock
   and suspends; it never suspends while a new locker is still starting.
 - Owns a private per-session instance guard, so overlapping hotkey, sidebar,
-  Waybar, or idle requests cannot compete for keyboard focus.
+  or idle requests cannot compete for keyboard focus.
 - Reuses one released shared-memory buffer per output and applies a global
   graphics-memory budget.
 
@@ -29,20 +28,16 @@ password dots, but does not yet implement compose keys or input methods.
 
 ## Security status
 
-This is a prototype being integrated for hardware testing. Genoa's installer
-installs the release-built binary as root-owned `/usr/local/bin/genoa-lock`,
-installs its dedicated PAM policy, and then migrates the known Sway and Niri
-lock launch sites. It keeps GTKLock installed if it detects an active custom
-GTKLock command it cannot rewrite safely.
+Genoa's installer installs the release-built binary as root-owned
+`/usr/local/bin/genoa-lock`, installs its dedicated PAM policy, and migrates
+the known Sway and Niri lock launch sites. It leaves an unknown custom GTKLock
+command alone rather than risking removal of a user's only working locker.
 
-Before treating it as a generally supported production locker, the integration
-test plan must still cover the target compositors, multiple displays,
-hot-plugging, suspend/resume, PAM failures, and recovery from a compositor or
-locker crash.
-
-The protocol binding is currently exposed by `wayland-protocols` as a staging
-protocol. That is another reason to keep this isolated until it has received
-real hardware testing.
+The locker is actively tested, but screen locking is security-sensitive code:
+multiple displays, hot-plugging, suspend/resume, PAM failures, and recovery
+from compositor or locker crashes remain release-critical test areas. The
+protocol binding is currently exposed by `wayland-protocols` as a staging
+protocol, so implementation changes deserve particular review.
 
 ## PAM
 

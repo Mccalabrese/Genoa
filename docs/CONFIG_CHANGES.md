@@ -1,6 +1,11 @@
 # Required Config Changes
 
-Genoa's updater deliberately does not overwrite user dotfiles. It normally updates only the managed Rust tools in `sysScripts`, so personal setup and customization remain intact. The GTKLock retirement below is the narrow exception: it rewrites only Genoa's former, known lock commands, and leaves GTKLock installed if it finds a custom active command it cannot safely migrate.
+Genoa's updater deliberately does not overwrite user-owned dotfiles. It updates
+the verified runtime tools and their known, managed integration; personal
+configuration remains intact unless the user has explicitly adopted a
+Genoa-managed compositor snippet. The GTKLock retirement below is a narrow
+exception: it rewrites only Genoa's former, known lock commands, and leaves
+GTKLock installed if it finds a custom active command it cannot safely migrate.
 
 This guide records important changes. It is not an exhaustive changelog; the configs in this repository are always the complete, current examples.
 
@@ -82,7 +87,12 @@ sudo pacman -Rns thunar thunar-volman tumbler
 
 ---
 
-## Previous Config Changes
+## Historical config changes
+
+The entries below apply only to the dated releases they name. They are retained
+for people upgrading older installations; they are not a description of the
+current default configuration. In particular, references to Waybar and the
+retired GTKLock flow are historical.
 
 ### Genoa Lock Replaces GTKLock
 
