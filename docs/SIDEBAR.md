@@ -1,8 +1,8 @@
 # Sidebar
 
-The sidebar is a small GTK4 layer-shell control panel for my Niri, Sway, and Hyprland sessions. It is opened from the sidebar button in Waybar and closes when it loses focus, unless the pointer is still over the window.
+The sidebar is a small GTK4 layer-shell control panel for Genoa's Niri and Sway sessions. It opens on demand and closes when it loses focus, unless the pointer is still over the window.
 
-The goal is simple: keep the controls I use most often in one place without turning the sidebar into another large desktop application.
+The goal is simple: keep common controls in one place without turning the sidebar into another large desktop application.
 
 ## What it includes
 
@@ -37,7 +37,7 @@ The DNS badge is refreshed for a short period after toggling. The update badge i
 
 The sliders control `brightnessctl` and the default PipeWire sink through `wpctl`. The sidebar also checks for changes made outside the window, such as hardware keys.
 
-The current implementation deliberately keeps the slider write path simple. A drag can issue several quick commands, so slider responsiveness is still an area I may revisit separately.
+The current implementation deliberately keeps the slider write path simple. A drag can issue several quick commands, so slider responsiveness remains an area for improvement.
 
 ### Media
 
@@ -91,7 +91,7 @@ cargo build --release --manifest-path sysScripts/sidebar/Cargo.toml
 cp sysScripts/sidebar/target/release/sidebar ~/.cargo/bin/sidebar
 ```
 
-The normal updater builds the Rust tools for me, so this manual build is mainly useful when working on the sidebar itself.
+The normal updater builds Genoa's Rust tools, so this manual build is mainly useful when working on the sidebar itself.
 
 The build needs the GTK4 and layer-shell development libraries available through the system package manager. Calendar support also needs the Evolution Data Server libraries required by the `clepsydre` crates. Runtime features depend on the local tools being installed:
 
