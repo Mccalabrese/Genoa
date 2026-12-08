@@ -1,14 +1,14 @@
 # Required Config Changes
 
-My updater deliberately does not overwrite your dotfiles. It normally updates only the managed Rust tools in `sysScripts`, so you can keep your own setup and personalization. The GTKLock retirement below is the narrow exception: it rewrites only Genoa's former, known lock commands, and leaves GTKLock installed if it finds a custom active command it cannot safely migrate.
+Genoa's updater deliberately does not overwrite user dotfiles. It normally updates only the managed Rust tools in `sysScripts`, so personal setup and customization remain intact. The GTKLock retirement below is the narrow exception: it rewrites only Genoa's former, known lock commands, and leaves GTKLock installed if it finds a custom active command it cannot safely migrate.
 
-I will keep the important changes here. This is not an exhaustive changelog; the configs in this repository are always the complete, current examples.
+This guide records important changes. It is not an exhaustive changelog; the configs in this repository are always the complete, current examples.
 
 ## GNOME Files Replaces Thunar
 
 **September 5, 2026 — applies to anyone who installed Genoa before this date.**
 
-New Genoa installs now launch GNOME Files (`nautilus`) instead of Thunar. I am not removing Thunar, modifying your existing config, or changing your package state through the updater.
+New Genoa installs now launch GNOME Files (`nautilus`) instead of Thunar. Genoa does not remove Thunar, modify existing configuration, or change package state through the updater.
 
 If you want your current install to use GNOME Files too, first make sure it is available:
 
