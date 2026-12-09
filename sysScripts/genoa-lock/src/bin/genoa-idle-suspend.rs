@@ -19,6 +19,7 @@ use std::{
 
 use rustix::{
     fs::{FlockOperation, flock},
+    io::retry_on_intr,
     time::{ClockId, Timespec, clock_gettime},
 };
 use uzers::get_current_uid;
@@ -66,13 +67,40 @@ fn main() -> ExitCode {
 
 fn record_baseline() -> Result<(), String> {
     let mut state = open_state_file()?;
+    let previous = match read_state(&mut state) {
+        Ok(state) => state,
+        Err(error) => {
+            eprintln!("genoa-idle-suspend: invalid idle baseline; resetting it: {error}");
+            None
+        }
+    };
+    let cumulative_suspend = cumulative_suspend_time()?;
+    let monotonic = monotonic_time()?;
     write_state(
         &mut state,
-        GuardState {
-            cumulative_suspend: cumulative_suspend_time()?,
-            suppress_until: Duration::ZERO,
-        },
+        baseline_after_record(previous, cumulative_suspend, monotonic),
     )
+}
+
+fn baseline_after_record(
+    previous: Option<GuardState>,
+    cumulative_suspend: Duration,
+    monotonic: Duration,
+) -> GuardState {
+    let suppress_until = match previous {
+        // A new login has no earlier idle callbacks to suppress.
+        None => Duration::ZERO,
+        Some(state) if timer_aged_through_suspend(state.cumulative_suspend, cumulative_suspend) => {
+            suppress_until(monotonic)
+        }
+        // Restarting the idle service while awake must not erase an existing
+        // post-resume window before its stale callbacks have drained.
+        Some(state) => state.suppress_until,
+    };
+    GuardState {
+        cumulative_suspend,
+        suppress_until,
+    }
 }
 
 fn suspend_if_timer_is_current() -> Result<(), String> {
@@ -147,8 +175,8 @@ fn timer_aged_through_suspend(baseline: Duration, now: Duration) -> bool {
 }
 
 fn cumulative_suspend_time() -> Result<Duration, String> {
-    let monotonic = duration_from_timespec(clock_gettime(ClockId::Monotonic))?;
     let boottime = duration_from_timespec(clock_gettime(ClockId::Boottime))?;
+    let monotonic = duration_from_timespec(clock_gettime(ClockId::Monotonic))?;
     Ok(boottime.saturating_sub(monotonic))
 }
 
@@ -193,7 +221,7 @@ fn open_state_file_in(runtime: &Path) -> Result<File, String> {
         .open(&path)
         .map_err(|error| format!("could not open {}: {error}", path.display()))?;
     ensure_private_regular_file(&file, &path)?;
-    flock(&file, FlockOperation::NonBlockingLockExclusive)
+    retry_on_intr(|| flock(&file, FlockOperation::LockExclusive))
         .map_err(|error| format!("another idle-suspend helper is running: {error}"))?;
     Ok(file)
 }
@@ -285,8 +313,8 @@ mod tests {
     use std::{os::unix::fs::PermissionsExt, time::Duration};
 
     use super::{
-        GuardState, RESUME_GUARD_DURATION, decide_idle_action, open_state_file_in, read_state,
-        timer_aged_through_suspend, write_state,
+        GuardState, RESUME_GUARD_DURATION, baseline_after_record, decide_idle_action,
+        open_state_file_in, read_state, timer_aged_through_suspend, write_state,
     };
 
     #[test]
@@ -356,5 +384,41 @@ mod tests {
             Duration::from_secs(1_061),
         );
         assert!(should_run);
+    }
+
+    #[test]
+    fn first_baseline_after_login_is_not_suppressed() {
+        let baseline =
+            baseline_after_record(None, Duration::from_secs(12), Duration::from_secs(1_000));
+        assert_eq!(baseline.suppress_until, Duration::ZERO);
+    }
+
+    #[test]
+    fn recording_after_suspend_suppresses_stale_callbacks() {
+        let baseline = baseline_after_record(
+            Some(GuardState {
+                cumulative_suspend: Duration::from_secs(10),
+                suppress_until: Duration::ZERO,
+            }),
+            Duration::from_secs(12),
+            Duration::from_secs(1_000),
+        );
+        assert_eq!(
+            baseline.suppress_until,
+            Duration::from_secs(1_000) + RESUME_GUARD_DURATION
+        );
+    }
+
+    #[test]
+    fn recording_while_awake_preserves_an_active_suppression_window() {
+        let baseline = baseline_after_record(
+            Some(GuardState {
+                cumulative_suspend: Duration::from_secs(12),
+                suppress_until: Duration::from_secs(1_060),
+            }),
+            Duration::from_secs(12),
+            Duration::from_secs(1_005),
+        );
+        assert_eq!(baseline.suppress_until, Duration::from_secs(1_060));
     }
 }
