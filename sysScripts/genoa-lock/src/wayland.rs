@@ -615,6 +615,7 @@ impl LockState {
                 }
                 self.request_visual_redraw_now();
             }
+            Err(error) if error == Errno::AGAIN || error == Errno::WOULDBLOCK => {}
             Ok(_) => {
                 Self::report_runtime_error("received an incomplete clock-timer event");
                 self.clock_timer = None;
@@ -902,8 +903,11 @@ impl LockState {
 }
 
 fn create_clock_timer() -> Result<OwnedFd, String> {
-    let timer = timerfd_create(TimerfdClockId::Realtime, TimerfdFlags::CLOEXEC)
-        .map_err(|error| format!("could not create the clock timer: {error}"))?;
+    let timer = timerfd_create(
+        TimerfdClockId::Realtime,
+        TimerfdFlags::CLOEXEC | TimerfdFlags::NONBLOCK,
+    )
+    .map_err(|error| format!("could not create the clock timer: {error}"))?;
     arm_clock_timer(&timer)?;
     Ok(timer)
 }
@@ -934,7 +938,7 @@ fn next_clock_refresh_deadline() -> Result<Timespec, String> {
 
 fn next_clock_refresh_second(timestamp: i64, second: u32) -> Result<i64, String> {
     let seconds_until_boundary = 60_i64
-        .checked_sub(i64::from(second))
+        .checked_sub(i64::from(second.min(59)))
         .ok_or_else(|| "clock returned an invalid seconds value".to_string())?;
     timestamp
         .checked_add(seconds_until_boundary)
@@ -1445,6 +1449,7 @@ mod tests {
         assert_eq!(next_clock_refresh_second(120, 0), Ok(180));
         assert_eq!(next_clock_refresh_second(162, 42), Ok(180));
         assert_eq!(next_clock_refresh_second(179, 59), Ok(180));
+        assert_eq!(next_clock_refresh_second(179, 60), Ok(180));
     }
 
     #[test]
