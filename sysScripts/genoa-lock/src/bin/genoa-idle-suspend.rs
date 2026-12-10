@@ -122,9 +122,9 @@ fn suspend_if_timer_is_current() -> Result<(), String> {
 }
 
 fn stale_idle_action_is_current() -> Result<bool, String> {
+    let mut state_file = open_state_file()?;
     let cumulative_suspend = cumulative_suspend_time()?;
     let monotonic = monotonic_time()?;
-    let mut state_file = open_state_file()?;
     let state = match read_state(&mut state_file) {
         Ok(state) => state,
         Err(error) => {
@@ -222,7 +222,7 @@ fn open_state_file_in(runtime: &Path) -> Result<File, String> {
         .map_err(|error| format!("could not open {}: {error}", path.display()))?;
     ensure_private_regular_file(&file, &path)?;
     retry_on_intr(|| flock(&file, FlockOperation::LockExclusive))
-        .map_err(|error| format!("another idle-suspend helper is running: {error}"))?;
+        .map_err(|error| format!("could not lock {}: {error}", path.display()))?;
     Ok(file)
 }
 
