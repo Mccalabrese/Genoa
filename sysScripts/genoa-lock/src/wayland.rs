@@ -13,7 +13,7 @@ use crate::{
     input::KeyboardInput,
     instance::{AcquireError, InstanceGuard},
     password::Password,
-    visual::Appearance,
+    visual::{Appearance, FrameRegion},
 };
 use chrono::{Local, Timelike};
 use rustix::{
@@ -307,6 +307,53 @@ struct LockSurface {
 struct SurfaceFrames {
     background: Vec<u8>,
     working: Vec<u8>,
+    working_is_background: bool,
+}
+
+impl SurfaceFrames {
+    fn restore_region(&mut self, width: u32, region: FrameRegion) -> Result<(), String> {
+        let stride = usize::try_from(width)
+            .ok()
+            .and_then(|width| width.checked_mul(4))
+            .ok_or_else(|| "lock surface stride is too large".to_string())?;
+        let region_x = usize::try_from(region.x).map_err(|_| "lock region is too large")?;
+        let region_y = usize::try_from(region.y).map_err(|_| "lock region is too large")?;
+        let region_width = usize::try_from(region.width).map_err(|_| "lock region is too large")?;
+        let region_height =
+            usize::try_from(region.height).map_err(|_| "lock region is too large")?;
+        let row_start = region_x
+            .checked_mul(4)
+            .ok_or_else(|| "lock region is too large".to_string())?;
+        let row_len = region_width
+            .checked_mul(4)
+            .ok_or_else(|| "lock region is too large".to_string())?;
+        let first_row = region_y
+            .checked_mul(stride)
+            .ok_or_else(|| "lock region is too large".to_string())?;
+
+        for row in 0..region_height {
+            let offset = first_row
+                .checked_add(
+                    row.checked_mul(stride)
+                        .ok_or_else(|| "lock region is too large".to_string())?,
+                )
+                .and_then(|offset| offset.checked_add(row_start))
+                .ok_or_else(|| "lock region is too large".to_string())?;
+            let end = offset
+                .checked_add(row_len)
+                .ok_or_else(|| "lock region is too large".to_string())?;
+            let source = self
+                .background
+                .get(offset..end)
+                .ok_or_else(|| "lock region falls outside the cached background".to_string())?;
+            let destination = self
+                .working
+                .get_mut(offset..end)
+                .ok_or_else(|| "lock region falls outside the working frame".to_string())?;
+            destination.copy_from_slice(source);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -345,6 +392,7 @@ struct ShmBuffer {
     height: u32,
     byte_len: usize,
     released: bool,
+    initialized: bool,
 }
 
 impl LockState {
@@ -733,12 +781,14 @@ impl LockState {
             .as_ref()
             .map(|buffer| (buffer.width, buffer.height))
             .ok_or_else(|| "cannot paint an unconfigured lock surface".to_string())?;
+        let foreground = Appearance::foreground_layout(width, height)?;
         let lock_surface = &mut self.surfaces[index];
         if lock_surface.frames.is_none() {
             let background = self.appearance.background(width, height)?;
             lock_surface.frames = Some(SurfaceFrames {
                 working: background.clone(),
                 background,
+                working_is_background: true,
             });
         }
         let (frames, buffer) = match (&mut lock_surface.frames, &mut lock_surface.buffer) {
@@ -746,23 +796,53 @@ impl LockState {
             (None, _) => return Err("could not access the cached lock frames".to_string()),
             (_, None) => return Err("could not access the lock surface buffer".to_string()),
         };
-        frames.working.copy_from_slice(&frames.background);
-        self.appearance.draw_foreground(
+        let full_repaint = !buffer.initialized;
+        if full_repaint && !frames.working_is_background {
+            frames.working.copy_from_slice(&frames.background);
+        } else if !full_repaint {
+            frames.restore_region(width, foreground.region())?;
+        }
+        Appearance::draw_foreground(
             &mut frames.working,
             width,
             height,
+            &foreground,
             self.password.display_len(),
             self.authentication.is_some(),
             self.authentication_failed_until.is_some(),
         )?;
-        buffer.write_frame(&frames.working)?;
+        frames.working_is_background = false;
+        if full_repaint {
+            buffer.write_frame(&frames.working)?;
+            buffer.initialized = true;
+        } else if let Err(error) = buffer.write_rows(
+            &frames.working,
+            foreground.region().y,
+            foreground.region().height,
+        ) {
+            buffer.initialized = false;
+            return Err(error);
+        }
         buffer.released = false;
         lock_surface.redraw_pending = false;
         if let Some(serial) = configure_serial {
             lock_surface.session_surface.ack_configure(serial);
         }
         lock_surface.surface.attach(Some(&buffer.buffer), 0, 0);
-        lock_surface.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        if full_repaint {
+            lock_surface.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        } else {
+            lock_surface.surface.damage_buffer(
+                i32::try_from(foreground.region().x)
+                    .map_err(|_| "lock damage region is too large")?,
+                i32::try_from(foreground.region().y)
+                    .map_err(|_| "lock damage region is too large")?,
+                i32::try_from(foreground.region().width)
+                    .map_err(|_| "lock damage region is too large")?,
+                i32::try_from(foreground.region().height)
+                    .map_err(|_| "lock damage region is too large")?,
+            );
+        }
         lock_surface.surface.commit();
         Ok(())
     }
@@ -1000,6 +1080,7 @@ impl ShmBuffer {
             height,
             byte_len,
             released: false,
+            initialized: false,
         })
     }
 
@@ -1012,6 +1093,38 @@ impl ShmBuffer {
             .map_err(|error| format!("could not rewind the lock buffer: {error}"))?;
         self.file
             .write_all(frame)
+            .map_err(|error| format!("could not paint the lock buffer: {error}"))
+    }
+
+    fn write_rows(&mut self, frame: &[u8], first_row: u32, row_count: u32) -> Result<(), String> {
+        if frame.len() != self.byte_len {
+            return Err("lock frame has an unexpected byte length".to_string());
+        }
+        let stride = self
+            .byte_len
+            .checked_div(usize::try_from(self.height).map_err(|_| "lock height is too large")?)
+            .ok_or_else(|| "lock surface has an invalid stride".to_string())?;
+        let first_row = usize::try_from(first_row).map_err(|_| "lock region is too large")?;
+        let row_count = usize::try_from(row_count).map_err(|_| "lock region is too large")?;
+        let last_row = first_row
+            .checked_add(row_count)
+            .ok_or_else(|| "lock region is too large".to_string())?;
+        let start = first_row
+            .checked_mul(stride)
+            .ok_or_else(|| "lock region is too large".to_string())?;
+        let end = last_row
+            .checked_mul(stride)
+            .ok_or_else(|| "lock region is too large".to_string())?;
+        let rows = frame
+            .get(start..end)
+            .ok_or_else(|| "lock region falls outside the frame".to_string())?;
+        self.file
+            .seek(SeekFrom::Start(
+                u64::try_from(start).map_err(|_| "lock region is too large")?,
+            ))
+            .map_err(|error| format!("could not seek the lock buffer: {error}"))?;
+        self.file
+            .write_all(rows)
             .map_err(|error| format!("could not paint the lock buffer: {error}"))
     }
 }

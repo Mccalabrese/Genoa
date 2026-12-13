@@ -108,7 +108,7 @@ impl KeyboardInput {
             )
         };
         let written = usize::try_from(written).ok()?;
-        if written >= buffer.len() {
+        if written == 0 || written >= buffer.len() {
             return None;
         }
         let bytes = buffer[..written]
