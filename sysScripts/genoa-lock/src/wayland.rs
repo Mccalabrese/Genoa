@@ -307,6 +307,7 @@ struct LockSurface {
 struct SurfaceFrames {
     background: Vec<u8>,
     working: Vec<u8>,
+    working_is_background: bool,
 }
 
 impl SurfaceFrames {
@@ -780,12 +781,14 @@ impl LockState {
             .as_ref()
             .map(|buffer| (buffer.width, buffer.height))
             .ok_or_else(|| "cannot paint an unconfigured lock surface".to_string())?;
+        let foreground = Appearance::foreground_layout(width, height)?;
         let lock_surface = &mut self.surfaces[index];
         if lock_surface.frames.is_none() {
             let background = self.appearance.background(width, height)?;
             lock_surface.frames = Some(SurfaceFrames {
                 working: background.clone(),
                 background,
+                working_is_background: true,
             });
         }
         let (frames, buffer) = match (&mut lock_surface.frames, &mut lock_surface.buffer) {
@@ -793,26 +796,32 @@ impl LockState {
             (None, _) => return Err("could not access the cached lock frames".to_string()),
             (_, None) => return Err("could not access the lock surface buffer".to_string()),
         };
-        let foreground = Appearance::foreground_region(width, height);
         let full_repaint = !buffer.initialized;
-        if full_repaint {
+        if full_repaint && !frames.working_is_background {
             frames.working.copy_from_slice(&frames.background);
-        } else {
-            frames.restore_region(width, foreground)?;
+        } else if !full_repaint {
+            frames.restore_region(width, foreground.region())?;
         }
         Appearance::draw_foreground(
             &mut frames.working,
             width,
             height,
+            &foreground,
             self.password.display_len(),
             self.authentication.is_some(),
             self.authentication_failed_until.is_some(),
         )?;
+        frames.working_is_background = false;
         if full_repaint {
             buffer.write_frame(&frames.working)?;
             buffer.initialized = true;
-        } else {
-            buffer.write_rows(&frames.working, foreground.y, foreground.height)?;
+        } else if let Err(error) = buffer.write_rows(
+            &frames.working,
+            foreground.region().y,
+            foreground.region().height,
+        ) {
+            buffer.initialized = false;
+            return Err(error);
         }
         buffer.released = false;
         lock_surface.redraw_pending = false;
@@ -824,10 +833,14 @@ impl LockState {
             lock_surface.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
         } else {
             lock_surface.surface.damage_buffer(
-                i32::try_from(foreground.x).map_err(|_| "lock damage region is too large")?,
-                i32::try_from(foreground.y).map_err(|_| "lock damage region is too large")?,
-                i32::try_from(foreground.width).map_err(|_| "lock damage region is too large")?,
-                i32::try_from(foreground.height).map_err(|_| "lock damage region is too large")?,
+                i32::try_from(foreground.region().x)
+                    .map_err(|_| "lock damage region is too large")?,
+                i32::try_from(foreground.region().y)
+                    .map_err(|_| "lock damage region is too large")?,
+                i32::try_from(foreground.region().width)
+                    .map_err(|_| "lock damage region is too large")?,
+                i32::try_from(foreground.region().height)
+                    .map_err(|_| "lock damage region is too large")?,
             );
         }
         lock_surface.surface.commit();
