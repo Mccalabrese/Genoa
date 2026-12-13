@@ -27,6 +27,18 @@ const LOCK_WALLPAPER_MAX_DIMENSION: u32 = 8_192;
 const LOCK_WALLPAPER_MAX_PIXELS: u64 = 16 * 1024 * 1024;
 const MAX_WEATHER_LINES: usize = 9;
 const MAX_WEATHER_LINE_CHARS: usize = 58;
+const CLOCK_TEXT_WIDTH: i32 = 5 * 8 * 10;
+const CLOCK_TEXT_HEIGHT: i32 = 8 * 10;
+const PASSWORD_BOX_MAX_WIDTH: u32 = 520;
+const PASSWORD_BOX_HEIGHT: i32 = 68;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrameRegion {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
 
 pub struct Appearance {
     wallpaper: Wallpaper,
@@ -85,12 +97,39 @@ impl Appearance {
         let mut frame = vec![0_u8; pixels];
         self.draw_wallpaper(&mut frame, width, height);
         darken(&mut frame, 96);
+        self.weather.draw(&mut frame, width, height);
         Ok(frame)
+    }
+
+    pub fn foreground_region(width: u32, height: u32) -> FrameRegion {
+        let width_i32 = i32::try_from(width).unwrap_or(i32::MAX);
+        let height_i32 = i32::try_from(height).unwrap_or(i32::MAX);
+        let centre_x = width_i32 / 2;
+        let clock_x = centre_x - CLOCK_TEXT_WIDTH / 2;
+        let clock_y = height_i32 / 3;
+        let box_width = i32::try_from(width.min(PASSWORD_BOX_MAX_WIDTH)).unwrap_or(i32::MAX);
+        let box_x = centre_x - box_width / 2;
+        let box_y = height_i32 / 2;
+
+        let left = clock_x.min(box_x).clamp(0, width_i32);
+        let top = clock_y.min(box_y).clamp(0, height_i32);
+        let right = (clock_x + CLOCK_TEXT_WIDTH)
+            .max(box_x + box_width)
+            .clamp(0, width_i32);
+        let bottom = (clock_y + CLOCK_TEXT_HEIGHT)
+            .max(box_y + PASSWORD_BOX_HEIGHT)
+            .clamp(0, height_i32);
+
+        FrameRegion {
+            x: u32::try_from(left).unwrap_or(0),
+            y: u32::try_from(top).unwrap_or(0),
+            width: u32::try_from(right - left).unwrap_or(0),
+            height: u32::try_from(bottom - top).unwrap_or(0),
+        }
     }
 
     /// Draws the clock and lock controls over a cached wallpaper background.
     pub fn draw_foreground(
-        &self,
         frame: &mut [u8],
         width: u32,
         height: u32,
@@ -115,8 +154,9 @@ impl Appearance {
             [222, 210, 195, 255],
         );
 
-        let box_width = i32::try_from(width.min(520)).map_err(|_| "lock width is too large")?;
-        let box_height = 68;
+        let box_width = i32::try_from(width.min(PASSWORD_BOX_MAX_WIDTH))
+            .map_err(|_| "lock width is too large")?;
+        let box_height = PASSWORD_BOX_HEIGHT;
         let box_x = centre_x - box_width / 2;
         let box_y = height_i32 / 2;
         fill_rect(
@@ -170,8 +210,6 @@ impl Appearance {
                 [222, 210, 195, 255],
             );
         }
-
-        self.weather.draw(frame, width, height);
         Ok(())
     }
 
@@ -825,7 +863,7 @@ mod tests {
     fn embedded_appearance_renders_an_opaque_frame() -> Result<(), String> {
         let appearance = Appearance::load()?;
         let mut frame = appearance.background(64, 64)?;
-        appearance.draw_foreground(&mut frame, 64, 64, 3, false, false)?;
+        Appearance::draw_foreground(&mut frame, 64, 64, 3, false, false)?;
 
         assert_eq!(frame.len(), 64 * 64 * 4);
         let (pixels, remainder) = frame.as_chunks::<4>();
@@ -839,6 +877,19 @@ mod tests {
         let mut pixels = [0_u8; 4];
         put_pixel(&mut pixels, 1, 1, 0, 0, [255, 0, 0, 255]);
         assert_eq!(pixels, [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn foreground_region_covers_the_clock_and_password_box() {
+        assert_eq!(
+            Appearance::foreground_region(3_840, 2_160),
+            super::FrameRegion {
+                x: 1_660,
+                y: 720,
+                width: 520,
+                height: 428,
+            }
+        );
     }
 
     #[test]
