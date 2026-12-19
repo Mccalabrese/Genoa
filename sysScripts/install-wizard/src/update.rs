@@ -9,6 +9,8 @@ const CLEPSYDRE_PACKAGE_VERSION: &str = "r.head-2";
 const CLEPSYDRE_PACKAGE_URL: &str = "https://github.com/Mccalabrese/Genoa/releases/download/v0.2.0/clepsydre-git-r.head-2-x86_64.pkg.tar.zst";
 const CLEPSYDRE_PACKAGE_SHA256: &str =
     "3676fbf63c049f0989486ac586c803907682d2cd5f7141c93ce5a81e2d4fec4f";
+const JACK2_PACKAGE: &str = "jack2";
+const PIPEWIRE_JACK_PACKAGE: &str = "pipewire-jack";
 
 /// Ensures that every requested repository package is installed.
 ///
@@ -20,7 +22,7 @@ pub fn install_pacman_packages(
     sys: &impl CmdExecutor,
     packages: &[&str],
 ) -> Result<(), std::io::Error> {
-    let missing_packages: Vec<&str> = packages
+    let mut missing_packages: Vec<&str> = packages
         .iter()
         .copied()
         .filter(|package| !sys.is_package_installed(package))
@@ -28,6 +30,12 @@ pub fn install_pacman_packages(
     if missing_packages.is_empty() {
         return Ok(());
     }
+
+    transition_jack2_to_pipewire_if_needed(sys, &mut missing_packages)?;
+    if missing_packages.is_empty() {
+        return Ok(());
+    }
+
     let mut args = vec!["pacman", "-S", "--needed", "--noconfirm"];
     args.extend(&missing_packages);
     if let Err(e) = sys.run_cmd("sudo", &args) {
@@ -42,6 +50,45 @@ pub fn install_pacman_packages(
         return Err(e);
     }
     println!("   ✅ Installed packages: {}", missing_packages.join(", "));
+    Ok(())
+}
+
+/// Installs PipeWire's JACK compatibility layer in the same transaction that
+/// removes `jack2`. A separate forced removal would briefly leave dependent
+/// packages without their `jack` provider and could break the transaction.
+///
+/// Pacman's `--ask=4` changes only its conflict-package question to yes. It is
+/// deliberately restricted to this one fixed package transition; the regular
+/// package batch never accepts arbitrary conflict removals.
+fn transition_jack2_to_pipewire_if_needed(
+    sys: &impl CmdExecutor,
+    missing_packages: &mut Vec<&str>,
+) -> Result<(), std::io::Error> {
+    if !missing_packages.contains(&PIPEWIRE_JACK_PACKAGE)
+        || !sys.is_package_installed(JACK2_PACKAGE)
+    {
+        return Ok(());
+    }
+
+    println!("   🔊 Replacing jack2 with PipeWire's JACK compatibility layer...");
+    sys.run_cmd(
+        "sudo",
+        &[
+            "pacman",
+            "-S",
+            "--needed",
+            "--noconfirm",
+            "--ask=4",
+            PIPEWIRE_JACK_PACKAGE,
+        ],
+    )
+    .map_err(|error| {
+        std::io::Error::other(format!(
+            "could not replace {JACK2_PACKAGE} with {PIPEWIRE_JACK_PACKAGE}: {error}"
+        ))
+    })?;
+    missing_packages.retain(|package| *package != PIPEWIRE_JACK_PACKAGE);
+    println!("   ✅ PipeWire JACK compatibility ready.");
     Ok(())
 }
 
@@ -241,6 +288,41 @@ mod tests {
 
         install_pacman_packages(&env, &["foo", "bar"]).unwrap();
         assert!(env.cmd_log.borrow().is_empty());
+    }
+
+    #[test]
+    fn pipewire_jack_replaces_installed_jack2_in_its_own_transaction() {
+        let mut env = MockEnv::default();
+        env.installed_packages.insert(JACK2_PACKAGE.to_string());
+
+        install_pacman_packages(&env, &["foo", PIPEWIRE_JACK_PACKAGE]).unwrap();
+
+        assert_eq!(
+            env.cmd_log.borrow().as_slice(),
+            &[
+                (
+                    "sudo".to_string(),
+                    vec![
+                        "pacman".to_string(),
+                        "-S".to_string(),
+                        "--needed".to_string(),
+                        "--noconfirm".to_string(),
+                        "--ask=4".to_string(),
+                        PIPEWIRE_JACK_PACKAGE.to_string(),
+                    ],
+                ),
+                (
+                    "sudo".to_string(),
+                    vec![
+                        "pacman".to_string(),
+                        "-S".to_string(),
+                        "--needed".to_string(),
+                        "--noconfirm".to_string(),
+                        "foo".to_string(),
+                    ],
+                ),
+            ]
+        );
     }
 
     #[test]
