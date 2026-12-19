@@ -704,7 +704,18 @@ fn has_active_crypttab_entries(sys: &impl CmdExecutor) -> Result<bool, std::io::
     if !sys.path_exists(crypttab_path) {
         return Ok(false);
     }
-    Ok(sys.read_file_to_string(crypttab_path)?.lines().any(|line| {
+
+    // Archinstall correctly creates /etc/crypttab as root-only (0600). We
+    // still need to inspect it before deciding that a LUKS migration is safe,
+    // so use the fixed root-owned path instead of weakening its permissions.
+    let contents = sys
+        .command_output("sudo", &["/usr/bin/cat", CRYPTTAB_PATH])
+        .map_err(|error| {
+            std::io::Error::other(format!(
+                "could not inspect the root-only {CRYPTTAB_PATH} before the LUKS migration: {error}"
+            ))
+        })?;
+    Ok(contents.lines().any(|line| {
         let trimmed = line.trim();
         !trimmed.is_empty() && !trimmed.starts_with('#')
     }))
@@ -1642,6 +1653,35 @@ server_names = ['cloudflare']
         assert_eq!(
             migration.updated,
             "rd.luks.name=fedcba98-7654-3210-fedc-ba9876543210=cryptroot root=/dev/mapper/cryptroot rw\n"
+        );
+    }
+
+    #[test]
+    fn standard_luks_migration_refuses_an_active_root_only_crypttab() {
+        let env = MockEnv::default();
+        env.mock_files.borrow_mut().insert(
+            KERNEL_CMDLINE_PATH.to_string(),
+            "cryptdevice=UUID=01234567-89ab-cdef-0123-456789abcdef:cryptroot root=/dev/mapper/cryptroot rw\n"
+                .to_string(),
+        );
+        // Presence is enough to model Archinstall's 0600 crypttab; the
+        // contents can be supplied only through the privileged fixed-path
+        // read used by the real installer.
+        env.mock_files
+            .borrow_mut()
+            .insert(CRYPTTAB_PATH.to_string(), String::new());
+        env.command_outputs.borrow_mut().insert(
+            (
+                "sudo".to_string(),
+                vec!["/usr/bin/cat".to_string(), CRYPTTAB_PATH.to_string()],
+            ),
+            "cryptroot UUID=01234567-89ab-cdef-0123-456789abcdef none luks\n".to_string(),
+        );
+
+        assert!(
+            standard_luks_command_line_migration(&env)
+                .unwrap()
+                .is_none()
         );
     }
 
