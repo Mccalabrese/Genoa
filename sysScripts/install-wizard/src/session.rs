@@ -679,8 +679,13 @@ fn standard_luks_command_line_migration(
         LegacyLuksDevice::Uuid(uuid) => (*uuid).to_string(),
         LegacyLuksDevice::PartUuid(part_uuid) => {
             let device = format!("/dev/disk/by-partuuid/{part_uuid}");
-            let Ok(uuid) = sys.command_output("blkid", &["-s", "UUID", "-o", "value", &device])
-            else {
+            // Resolving a PARTUUID requires reading the block device. On a
+            // normal Archinstall system that is intentionally not readable by
+            // the desktop user, even though `/etc/kernel/cmdline` is.
+            let Ok(uuid) = sys.command_output(
+                "sudo",
+                &["/usr/bin/blkid", "-s", "UUID", "-o", "value", &device],
+            ) else {
                 return Ok(None);
             };
             let uuid = uuid.trim();
@@ -1617,8 +1622,9 @@ server_names = ['cloudflare']
         );
         env.command_outputs.borrow_mut().insert(
             (
-                "blkid".to_string(),
+                "sudo".to_string(),
                 vec![
+                    "/usr/bin/blkid".to_string(),
                     "-s".to_string(),
                     "UUID".to_string(),
                     "-o".to_string(),
