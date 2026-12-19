@@ -9,6 +9,10 @@ const MKINITCPIO_DROP_IN_DIRECTORY: &str = "/etc/mkinitcpio.conf.d";
 const MKINITCPIO_PRESET_DIRECTORY: &str = "/etc/mkinitcpio.d";
 const MKINITCPIO_MIGRATION_BACKUP_PATH: &str =
     "/etc/genoa/migrations/mkinitcpio.conf.pre-systemd-initramfs-v1";
+const KERNEL_CMDLINE_PATH: &str = "/etc/kernel/cmdline";
+const CRYPTTAB_PATH: &str = "/etc/crypttab";
+const LUKS_CMDLINE_MIGRATION_BACKUP_PATH: &str =
+    "/etc/genoa/migrations/kernel-cmdline.pre-systemd-initramfs-v1";
 const LEGACY_HOOKS: &[&str] = &[
     "base",
     "udev",
@@ -35,12 +39,59 @@ const SYSTEMD_HOOKS: &[&str] = &[
     "filesystems",
     "fsck",
 ];
+const LEGACY_LUKS_HOOKS: &[&str] = &[
+    "base",
+    "udev",
+    "autodetect",
+    "microcode",
+    "modconf",
+    "kms",
+    "keyboard",
+    "keymap",
+    "consolefont",
+    "block",
+    "encrypt",
+    "filesystems",
+    "fsck",
+];
+const SYSTEMD_LUKS_HOOKS: &[&str] = &[
+    "systemd",
+    "autodetect",
+    "microcode",
+    "modconf",
+    "kms",
+    "keyboard",
+    "sd-vconsole",
+    "block",
+    "sd-encrypt",
+    "filesystems",
+    "fsck",
+];
 
 #[derive(Debug, PartialEq, Eq)]
 enum SystemdHookMigration {
     AlreadyConfigured,
-    Upgrade(String),
+    Upgrade {
+        config: String,
+        migrates_luks_command_line: bool,
+    },
     NeedsManualReview,
+}
+
+struct LuksCommandLineMigration {
+    original: String,
+    updated: String,
+}
+
+enum LegacyLuksDevice<'a> {
+    Uuid(&'a str),
+    PartUuid(&'a str),
+}
+
+struct LegacyLuksRoot<'a> {
+    cryptdevice_index: usize,
+    device: LegacyLuksDevice<'a>,
+    mapper: &'a str,
 }
 
 /// Configures essential system services and settings, including mkinitcpio sanitation, enabling
@@ -337,10 +388,33 @@ pub fn migrate_mkinitcpio_to_systemd_initramfs(
     match inspect_systemd_hook_migration(&contents) {
         SystemdHookMigration::AlreadyConfigured => Ok(()),
         SystemdHookMigration::NeedsManualReview => acknowledge_manual_initramfs_review(),
-        SystemdHookMigration::Upgrade(updated) => {
+        SystemdHookMigration::Upgrade {
+            config: updated_config,
+            migrates_luks_command_line,
+        } => {
+            let luks_command_line = if migrates_luks_command_line {
+                match standard_luks_command_line_migration(sys)? {
+                    Some(migration) => Some(migration),
+                    None => return acknowledge_manual_initramfs_review(),
+                }
+            } else {
+                None
+            };
+
+            if luks_command_line.is_some() {
+                println!(
+                    "   🔐 Moving the standard LUKS root configuration to systemd's sd-encrypt format..."
+                );
+            }
+
             // Confirm the installed mkinitcpio actually provides both systemd
             // hooks before changing the source configuration.
-            for hook in ["systemd", "sd-vconsole"] {
+            let required_hooks: &[&str] = if luks_command_line.is_some() {
+                &["systemd", "sd-vconsole", "sd-encrypt"]
+            } else {
+                &["systemd", "sd-vconsole"]
+            };
+            for hook in required_hooks {
                 sys.command_output("mkinitcpio", &["-H", hook])
                     .map_err(|error| {
                         std::io::Error::other(format!(
@@ -356,19 +430,52 @@ pub fn migrate_mkinitcpio_to_systemd_initramfs(
                 &contents,
                 "600",
             )?;
-            sys.install_string_to_root_file(config_path, &updated, "644")?;
+
+            if let Some(migration) = &luks_command_line {
+                sys.install_string_to_root_file(
+                    Path::new(LUKS_CMDLINE_MIGRATION_BACKUP_PATH),
+                    &migration.original,
+                    "600",
+                )?;
+            }
+
+            sys.install_string_to_root_file(config_path, &updated_config, "644")?;
+            if let Some(migration) = &luks_command_line
+                && let Err(error) = sys.install_string_to_root_file(
+                    Path::new(KERNEL_CMDLINE_PATH),
+                    &migration.updated,
+                    "644",
+                )
+            {
+                let _ = sys.install_string_to_root_file(config_path, &contents, "644");
+                return Err(std::io::Error::other(format!(
+                    "could not update the standard LUKS kernel command line; /etc/mkinitcpio.conf was restored: {error}"
+                )));
+            }
 
             if let Err(build_error) = sys.run_cmd("sudo", &["mkinitcpio", "-P"]) {
                 let restore_result = sys.install_string_to_root_file(config_path, &contents, "644");
+                let restore_command_line_result = luks_command_line.as_ref().map(|migration| {
+                    sys.install_string_to_root_file(
+                        Path::new(KERNEL_CMDLINE_PATH),
+                        &migration.original,
+                        "644",
+                    )
+                });
                 return Err(match restore_result {
-                    Ok(_) => match sys.run_cmd("sudo", &["mkinitcpio", "-P"]) {
-                        Ok(()) => std::io::Error::other(format!(
-                            "the systemd initramfs build failed; the original configuration and initramfs were restored: {build_error}"
-                        )),
-                        Err(recovery_error) => std::io::Error::other(format!(
-                            "the systemd initramfs build failed ({build_error}); /etc/mkinitcpio.conf was restored, but rebuilding the original initramfs also failed: {recovery_error}"
-                        )),
-                    },
+                    Ok(_) if restore_command_line_result.is_none_or(|result| result.is_ok()) => {
+                        match sys.run_cmd("sudo", &["mkinitcpio", "-P"]) {
+                            Ok(()) => std::io::Error::other(format!(
+                                "the systemd initramfs build failed; the original configuration, kernel command line, and initramfs were restored: {build_error}"
+                            )),
+                            Err(recovery_error) => std::io::Error::other(format!(
+                                "the systemd initramfs build failed ({build_error}); the original configuration was restored, but rebuilding the original initramfs also failed: {recovery_error}"
+                            )),
+                        }
+                    }
+                    Ok(_) => std::io::Error::other(format!(
+                        "the systemd initramfs build failed ({build_error}); /etc/mkinitcpio.conf was restored, but restoring /etc/kernel/cmdline also failed"
+                    )),
                     Err(restore_error) => std::io::Error::other(format!(
                         "the systemd initramfs build failed ({build_error}) and restoring /etc/mkinitcpio.conf also failed: {restore_error}"
                     )),
@@ -469,7 +576,9 @@ fn acknowledge_manual_initramfs_review() -> Result<(), std::io::Error> {
 }
 
 fn inspect_systemd_hook_migration(contents: &str) -> SystemdHookMigration {
-    let Some((start, end, replacement)) = systemd_hook_replacement(contents) else {
+    let Some((start, end, replacement, migrates_luks_command_line)) =
+        systemd_hook_replacement(contents)
+    else {
         return SystemdHookMigration::NeedsManualReview;
     };
     if contents[start..end] == replacement {
@@ -479,14 +588,17 @@ fn inspect_systemd_hook_migration(contents: &str) -> SystemdHookMigration {
         updated.push_str(&contents[..start]);
         updated.push_str(&replacement);
         updated.push_str(&contents[end..]);
-        SystemdHookMigration::Upgrade(updated)
+        SystemdHookMigration::Upgrade {
+            config: updated,
+            migrates_luks_command_line,
+        }
     }
 }
 
 /// Returns the byte range of the sole active HOOKS line and its safe replacement.
 /// Shell expressions, multiple assignments, non-ASCII line endings, and unfamiliar
 /// layouts deliberately return None rather than trying to interpret shell syntax.
-fn systemd_hook_replacement(contents: &str) -> Option<(usize, usize, String)> {
+fn systemd_hook_replacement(contents: &str) -> Option<(usize, usize, String, bool)> {
     if contents.contains('\r') {
         return None;
     }
@@ -508,8 +620,8 @@ fn systemd_hook_replacement(contents: &str) -> Option<(usize, usize, String)> {
     }
 
     let (start, end, indentation, suffix, hooks) = found?;
-    if hooks == SYSTEMD_HOOKS {
-        return Some((start, end, contents[start..end].to_string()));
+    if hooks == SYSTEMD_HOOKS || hooks == SYSTEMD_LUKS_HOOKS {
+        return Some((start, end, contents[start..end].to_string(), false));
     }
 
     let legacy_without_resume = hooks
@@ -522,15 +634,155 @@ fn systemd_hook_replacement(contents: &str) -> Option<(usize, usize, String)> {
         .filter(|hook| hook.as_str() == "resume")
         .count()
         <= 1;
-    if legacy_without_resume != LEGACY_HOOKS || !has_at_most_one_resume {
+    if !has_at_most_one_resume {
         return None;
     }
+
+    let (replacement_hooks, migrates_luks_command_line) = if legacy_without_resume == LEGACY_HOOKS {
+        (SYSTEMD_HOOKS, false)
+    } else if legacy_without_resume == LEGACY_LUKS_HOOKS {
+        (SYSTEMD_LUKS_HOOKS, true)
+    } else {
+        return None;
+    };
 
     Some((
         start,
         end,
-        format!("{indentation}HOOKS=({}){suffix}", SYSTEMD_HOOKS.join(" ")),
+        format!(
+            "{indentation}HOOKS=({}){suffix}",
+            replacement_hooks.join(" ")
+        ),
+        migrates_luks_command_line,
     ))
+}
+
+/// Returns a migration only for Archinstall's uncomplicated encrypted-root
+/// command line: one UUID- or PARTUUID-form `cryptdevice` value and a root
+/// device using the same mapper. `sd-encrypt` uses systemd's `rd.luks.name`
+/// syntax instead, so PARTUUID layouts are resolved to the LUKS UUID first.
+/// Keyfiles, LVM, extra initramfs volumes, and other arrangements deliberately
+/// remain manual because their safe conversion needs more context.
+fn standard_luks_command_line_migration(
+    sys: &impl CmdExecutor,
+) -> Result<Option<LuksCommandLineMigration>, std::io::Error> {
+    let command_line_path = Path::new(KERNEL_CMDLINE_PATH);
+    if !sys.path_exists(command_line_path) || has_active_crypttab_entries(sys)? {
+        return Ok(None);
+    }
+
+    let original = sys.read_file_to_string(command_line_path)?;
+    let Some(parts) = parse_standard_luks_command_line(&original) else {
+        return Ok(None);
+    };
+    let luks_uuid = match &parts.device {
+        LegacyLuksDevice::Uuid(uuid) => (*uuid).to_string(),
+        LegacyLuksDevice::PartUuid(part_uuid) => {
+            let device = format!("/dev/disk/by-partuuid/{part_uuid}");
+            let Ok(uuid) = sys.command_output("blkid", &["-s", "UUID", "-o", "value", &device])
+            else {
+                return Ok(None);
+            };
+            let uuid = uuid.trim();
+            if !is_canonical_uuid(uuid) {
+                return Ok(None);
+            }
+            uuid.to_string()
+        }
+    };
+    let updated = rewrite_standard_luks_command_line(&original, &parts, &luks_uuid);
+    Ok(Some(LuksCommandLineMigration { original, updated }))
+}
+
+fn has_active_crypttab_entries(sys: &impl CmdExecutor) -> Result<bool, std::io::Error> {
+    let crypttab_path = Path::new(CRYPTTAB_PATH);
+    if !sys.path_exists(crypttab_path) {
+        return Ok(false);
+    }
+    Ok(sys.read_file_to_string(crypttab_path)?.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.is_empty() && !trimmed.starts_with('#')
+    }))
+}
+
+fn parse_standard_luks_command_line(contents: &str) -> Option<LegacyLuksRoot<'_>> {
+    let arguments = contents.split_whitespace().collect::<Vec<_>>();
+    if arguments.is_empty()
+        || arguments.iter().any(|argument| {
+            argument.starts_with("rd.luks.")
+                || argument.starts_with("cryptkey=")
+                || argument.starts_with("luks=")
+        })
+    {
+        return None;
+    }
+
+    let cryptdevice_indexes = arguments
+        .iter()
+        .enumerate()
+        .filter_map(|(index, argument)| argument.starts_with("cryptdevice=").then_some(index))
+        .collect::<Vec<_>>();
+    let [cryptdevice_index] = cryptdevice_indexes.as_slice() else {
+        return None;
+    };
+
+    let (device, mapper) = parse_standard_cryptdevice(arguments[*cryptdevice_index])?;
+    if !arguments
+        .iter()
+        .any(|argument| *argument == format!("root=/dev/mapper/{mapper}"))
+    {
+        return None;
+    }
+
+    Some(LegacyLuksRoot {
+        cryptdevice_index: *cryptdevice_index,
+        device,
+        mapper,
+    })
+}
+
+fn rewrite_standard_luks_command_line(
+    contents: &str,
+    migration: &LegacyLuksRoot<'_>,
+    luks_uuid: &str,
+) -> String {
+    let arguments = contents.split_whitespace().collect::<Vec<_>>();
+    let mut updated = arguments
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    updated[migration.cryptdevice_index] = format!("rd.luks.name={luks_uuid}={}", migration.mapper);
+    format!("{}\n", updated.join(" "))
+}
+
+fn parse_standard_cryptdevice(argument: &str) -> Option<(LegacyLuksDevice<'_>, &str)> {
+    let value = argument.strip_prefix("cryptdevice=")?;
+    let (uuid, mapper) = value.split_once(':')?;
+    let device = if let Some(uuid) = uuid.strip_prefix("UUID=") {
+        LegacyLuksDevice::Uuid(uuid)
+    } else {
+        LegacyLuksDevice::PartUuid(uuid.strip_prefix("PARTUUID=")?)
+    };
+    let identifier = match device {
+        LegacyLuksDevice::Uuid(identifier) | LegacyLuksDevice::PartUuid(identifier) => identifier,
+    };
+    if !is_canonical_uuid(identifier)
+        || mapper.is_empty()
+        || !mapper
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return None;
+    }
+    Some((device, mapper))
+}
+
+fn is_canonical_uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| {
+            matches!(index, 8 | 13 | 18 | 23) && byte == b'-'
+                || !matches!(index, 8 | 13 | 18 | 23) && byte.is_ascii_hexdigit()
+        })
 }
 
 fn parse_simple_hooks_line(
@@ -1132,9 +1384,14 @@ server_names = ['cloudflare']
     #[test]
     fn systemd_initramfs_migration_rewrites_only_the_standard_legacy_hooks() {
         let input = format!("# Keep this comment\n{STANDARD_LEGACY_HOOKS}MODULES=(amdgpu)\n");
-        let SystemdHookMigration::Upgrade(updated) = inspect_systemd_hook_migration(&input) else {
+        let SystemdHookMigration::Upgrade {
+            config: updated,
+            migrates_luks_command_line,
+        } = inspect_systemd_hook_migration(&input)
+        else {
             panic!("the standard legacy hook layout should be eligible for migration");
         };
+        assert!(!migrates_luks_command_line);
         assert_eq!(
             updated,
             format!("# Keep this comment\n{STANDARD_SYSTEMD_HOOKS}MODULES=(amdgpu)\n")
@@ -1144,10 +1401,59 @@ server_names = ['cloudflare']
     #[test]
     fn systemd_initramfs_migration_removes_legacy_resume_hook() {
         let input = "HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block resume filesystems fsck)\n";
-        let SystemdHookMigration::Upgrade(updated) = inspect_systemd_hook_migration(input) else {
+        let SystemdHookMigration::Upgrade {
+            config: updated,
+            migrates_luks_command_line,
+        } = inspect_systemd_hook_migration(input)
+        else {
             panic!("the standard legacy layout with resume should be eligible for migration");
         };
+        assert!(!migrates_luks_command_line);
         assert_eq!(updated, STANDARD_SYSTEMD_HOOKS);
+    }
+
+    #[test]
+    fn systemd_initramfs_migration_handles_the_standard_luks_layout() {
+        let input = "HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block encrypt filesystems fsck)\n";
+        let SystemdHookMigration::Upgrade {
+            config,
+            migrates_luks_command_line,
+        } = inspect_systemd_hook_migration(input)
+        else {
+            panic!("the standard Archinstall LUKS layout should be eligible for migration");
+        };
+
+        assert!(migrates_luks_command_line);
+        assert_eq!(
+            config,
+            "HOOKS=(systemd autodetect microcode modconf kms keyboard sd-vconsole block sd-encrypt filesystems fsck)\n"
+        );
+    }
+
+    #[test]
+    fn standard_luks_command_line_uses_systemd_syntax() {
+        let input = "cryptdevice=UUID=01234567-89ab-cdef-0123-456789abcdef:cryptroot root=/dev/mapper/cryptroot rw rootflags=subvol=@\n";
+        let migration = parse_standard_luks_command_line(input).unwrap();
+        assert_eq!(
+            rewrite_standard_luks_command_line(
+                input,
+                &migration,
+                "01234567-89ab-cdef-0123-456789abcdef",
+            ),
+            "rd.luks.name=01234567-89ab-cdef-0123-456789abcdef=cryptroot root=/dev/mapper/cryptroot rw rootflags=subvol=@\n"
+        );
+    }
+
+    #[test]
+    fn standard_luks_command_line_rejects_keyfiles_and_mismatched_roots() {
+        assert!(parse_standard_luks_command_line(
+            "cryptdevice=UUID=01234567-89ab-cdef-0123-456789abcdef:cryptroot cryptkey=rootfs:/key root=/dev/mapper/cryptroot\n"
+        )
+        .is_none());
+        assert!(parse_standard_luks_command_line(
+            "cryptdevice=UUID=01234567-89ab-cdef-0123-456789abcdef:cryptroot root=/dev/mapper/vg-root\n"
+        )
+        .is_none());
     }
 
     #[test]
@@ -1159,13 +1465,8 @@ server_names = ['cloudflare']
     }
 
     #[test]
-    fn systemd_initramfs_migration_refuses_encrypted_or_custom_layouts() {
-        let encrypted = "HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block encrypt filesystems fsck)\n";
+    fn systemd_initramfs_migration_refuses_custom_layouts() {
         let custom = "HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block plymouth filesystems fsck)\n";
-        assert_eq!(
-            inspect_systemd_hook_migration(encrypted),
-            SystemdHookMigration::NeedsManualReview
-        );
         assert_eq!(
             inspect_systemd_hook_migration(custom),
             SystemdHookMigration::NeedsManualReview
@@ -1265,6 +1566,76 @@ server_names = ['cloudflare']
                         .is_some_and(|path| path == MKINITCPIO_MIGRATION_BACKUP_PATH)
             }),
             "the original configuration must be backed up before rebuilding"
+        );
+    }
+
+    #[test]
+    fn standard_luks_migration_backs_up_and_updates_the_kernel_command_line() {
+        let mut env = MockEnv::default();
+        env.available_commands.insert("mkinitcpio".to_string());
+        env.mock_files.borrow_mut().insert(
+            "/etc/mkinitcpio.conf".to_string(),
+            "HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block encrypt filesystems fsck)\n"
+                .to_string(),
+        );
+        env.mock_files.borrow_mut().insert(
+            KERNEL_CMDLINE_PATH.to_string(),
+            "cryptdevice=UUID=01234567-89ab-cdef-0123-456789abcdef:cryptroot root=/dev/mapper/cryptroot rw\n"
+                .to_string(),
+        );
+        for hook in ["systemd", "sd-vconsole", "sd-encrypt"] {
+            env.command_outputs.borrow_mut().insert(
+                (
+                    "mkinitcpio".to_string(),
+                    vec!["-H".to_string(), hook.to_string()],
+                ),
+                "hook available".to_string(),
+            );
+        }
+
+        migrate_mkinitcpio_to_systemd_initramfs(&env).unwrap();
+
+        let files = env.mock_files.borrow();
+        assert!(files[MKINITCPIO_CONFIG_PATH].contains("sd-encrypt"));
+        assert_eq!(
+            files.get(KERNEL_CMDLINE_PATH),
+            Some(
+                &"rd.luks.name=01234567-89ab-cdef-0123-456789abcdef=cryptroot root=/dev/mapper/cryptroot rw\n"
+                    .to_string()
+            )
+        );
+        assert!(files.contains_key(LUKS_CMDLINE_MIGRATION_BACKUP_PATH));
+    }
+
+    #[test]
+    fn standard_luks_migration_resolves_an_archinstall_partuuid() {
+        let env = MockEnv::default();
+        env.mock_files.borrow_mut().insert(
+            KERNEL_CMDLINE_PATH.to_string(),
+            "cryptdevice=PARTUUID=01234567-89ab-cdef-0123-456789abcdef:cryptroot root=/dev/mapper/cryptroot rw\n"
+                .to_string(),
+        );
+        env.command_outputs.borrow_mut().insert(
+            (
+                "blkid".to_string(),
+                vec![
+                    "-s".to_string(),
+                    "UUID".to_string(),
+                    "-o".to_string(),
+                    "value".to_string(),
+                    "/dev/disk/by-partuuid/01234567-89ab-cdef-0123-456789abcdef".to_string(),
+                ],
+            ),
+            "fedcba98-7654-3210-fedc-ba9876543210\n".to_string(),
+        );
+
+        let migration = standard_luks_command_line_migration(&env)
+            .unwrap()
+            .expect("the resolved PARTUUID layout should be eligible");
+
+        assert_eq!(
+            migration.updated,
+            "rd.luks.name=fedcba98-7654-3210-fedc-ba9876543210=cryptroot root=/dev/mapper/cryptroot rw\n"
         );
     }
 

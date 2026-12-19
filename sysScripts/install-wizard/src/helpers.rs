@@ -271,7 +271,6 @@ pub fn repair_repo_symlink_targets(
         (".zshrc", ".zshrc"),
         (".config/waybar", ".config/waybar"),
         (".config/sway", ".config/sway"),
-        (".config/hypr", ".config/hypr"),
         (".config/niri", ".config/niri"),
         (".config/rofi", ".config/rofi"),
         (".config/ghostty", ".config/ghostty"),

@@ -173,7 +173,9 @@ pub fn setup_turing_gpu(
 ) -> Result<(), std::io::Error> {
     let pacman_conf = Path::new("/etc/pacman.conf");
     let pac_conf_content = sys.read_file_to_string(pacman_conf)?;
-    let drivers_installed = sys.run_cmd("pacman", &["-Q", "nvidia-580xx-dkms"]).is_ok();
+    // An absent legacy driver is a normal fresh-install state, not an error.
+    // Keep the presence check quiet so the user only sees actual failures.
+    let drivers_installed = sys.is_package_installed("nvidia-580xx-dkms");
     let is_legacy_nvidia = pac_conf_content.lines().any(|line| {
         let trimmed = line.trim_start();
         !trimmed.starts_with('#')
@@ -227,22 +229,7 @@ pub fn setup_turing_gpu(
         sys.run_cmd("sudo", &["pacman", "-Sy"])?;
     }
     if needs_legacy_driver {
-        let _ = sys.run_cmd_ignore_err(
-            "sudo",
-            &[
-                "pacman",
-                "-Rdd",
-                "--noconfirm",
-                "nvidia-dkms",
-                "nvidia-utils",
-                "nvidia-settings",
-            ],
-        );
-        let _ = sys.run_cmd_ignore_err(
-            "sudo",
-            &["pacman", "-Rdd", "--noconfirm", "lib32-nvidia-utils"],
-        ); // Remove 32-bit drivers if present
-        let _ = sys.run_cmd_ignore_err("sudo", &["pacman", "-Rdd", "--noconfirm", "libxnvctrl"]);
+        remove_conflicting_official_nvidia_packages(sys)?;
         let mut kernel_args = vec!["pacman", "-S", "--needed", "--noconfirm"];
         kernel_args.extend(kernel_flavor.kernel_packages());
         sys.run_cmd("sudo", &kernel_args)?; // Ensure the selected kernel and its DKMS headers are installed
@@ -260,6 +247,38 @@ pub fn setup_turing_gpu(
         std::process::exit(0); // In case reboot command fails, we still want to exit to prevent further issues
     }
     Ok(())
+}
+
+/// Removes only installed official NVIDIA packages that conflict with the
+/// legacy AUR stack.  A fresh install normally has none, so attempting a
+/// removal would only create misleading "target not found" output.
+fn remove_conflicting_official_nvidia_packages(
+    sys: &impl CmdExecutor,
+) -> Result<(), std::io::Error> {
+    const CONFLICTING_PACKAGES: &[&str] = &[
+        "nvidia-dkms",
+        "nvidia-utils",
+        "nvidia-settings",
+        "lib32-nvidia-utils",
+        "libxnvctrl",
+    ];
+
+    let installed = CONFLICTING_PACKAGES
+        .iter()
+        .copied()
+        .filter(|package| sys.is_package_installed(package))
+        .collect::<Vec<_>>();
+    if installed.is_empty() {
+        return Ok(());
+    }
+
+    println!(
+        "   👉 Removing conflicting official NVIDIA packages: {}",
+        installed.join(", ")
+    );
+    let mut arguments = vec!["pacman", "-Rdd", "--noconfirm"];
+    arguments.extend(installed);
+    sys.run_cmd("sudo", &arguments)
 }
 
 /// Generates the sway-hybrid wrapper script with DYNAMIC paths.
@@ -825,7 +844,9 @@ mod tests {
 
     #[test]
     fn test_setup_turing_gpu_enables_multilib() {
-        let env = MockEnv::default();
+        let mut env = MockEnv::default();
+        env.installed_packages
+            .insert("nvidia-580xx-dkms".to_string());
         env.mock_files.borrow_mut().insert(
             "/etc/pacman.conf".to_string(),
             "[options]\nHoldPkg = pacman\n#[multilib]\n#Include = /etc/pacman.d/mirrorlist\n"
@@ -847,5 +868,28 @@ mod tests {
                         .map(|s| s.to_string())
                         .collect::<Vec<_>>()
         }));
+    }
+
+    #[test]
+    fn legacy_nvidia_cleanup_only_removes_installed_conflicts() {
+        let mut env = MockEnv::default();
+        env.installed_packages.insert("nvidia-utils".to_string());
+        env.installed_packages.insert("nvidia-settings".to_string());
+
+        remove_conflicting_official_nvidia_packages(&env).unwrap();
+
+        assert_eq!(
+            env.cmd_log.borrow().as_slice(),
+            &[(
+                "sudo".to_string(),
+                vec![
+                    "pacman".to_string(),
+                    "-Rdd".to_string(),
+                    "--noconfirm".to_string(),
+                    "nvidia-utils".to_string(),
+                    "nvidia-settings".to_string(),
+                ],
+            )]
+        );
     }
 }
