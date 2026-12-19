@@ -23,6 +23,9 @@ use genoa_package_manager::{
 use genoa_settings::config_adoption::{
     AdoptionPreview, apply_preview, preview_adoption, preview_manual_takeover,
 };
+use genoa_settings::drawer::{
+    DesktopApplication, DrawerSettings, desktop_applications, max_drawer_entries,
+};
 use genoa_settings::idle::{IdleProfile, IdleSettings};
 use genoa_settings::managed_config::render_managed_compositor_config;
 use genoa_settings::startup::StartupApps;
@@ -72,6 +75,9 @@ pub fn build(application: &Application) {
     if let Err(error) = render_managed_compositor_config() {
         eprintln!("genoa-settings: could not refresh managed compositor config: {error}");
     }
+    if let Err(error) = genoa_settings::drawer::ensure_waybar_fragment() {
+        eprintln!("genoa-settings: could not refresh the app drawer: {error}");
+    }
 
     if let Some(settings) = gtk4::Settings::default() {
         settings.set_gtk_icon_theme_name(Some("Adwaita"));
@@ -107,6 +113,7 @@ pub fn build(application: &Application) {
         Some("packages"),
         "Optional packages",
     );
+    pages.add_titled(&app_drawer_page(), Some("app-drawer"), "App drawer");
 
     let navigation = StackSidebar::builder().stack(&pages).build();
     navigation.set_width_request(190);
@@ -529,6 +536,237 @@ fn optional_packages_page() -> GtkBox {
     page
 }
 
+fn app_drawer_page() -> GtkBox {
+    let page = page_container();
+    page.append(&heading(
+        "App drawer",
+        "Add shortcuts for the installed applications you want in Waybar's expandable drawer.",
+    ));
+    page.append(&section(
+        "Add an application",
+        "Choose an installed application, then add it as a drawer shortcut. Install more apps from Optional packages first.",
+    ));
+
+    let status = Label::builder().xalign(0.0).wrap(true).build();
+    let settings = match DrawerSettings::load() {
+        Ok(settings) => settings,
+        Err(error) => {
+            status.set_label(&format!(
+                "Could not load saved app drawer choices: {error}. No changes have been made."
+            ));
+            DrawerSettings::default()
+        }
+    };
+    let applications = Rc::new(desktop_applications());
+    let selected = Rc::new(RefCell::new(settings.desktop_ids().to_vec()));
+    let choices = StringList::new(&[]);
+    choices.append("Choose an installed application");
+    for application in applications.iter() {
+        choices.append(&format!(
+            "{} ({})",
+            application.name, application.desktop_id
+        ));
+    }
+    let chooser = DropDown::builder()
+        .model(&choices)
+        .hexpand(true)
+        .selected(0)
+        .build();
+    let add = Button::with_label("Add to drawer");
+    add.add_css_class("suggested-action");
+    add.set_sensitive(!applications.is_empty());
+    let controls = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(10)
+        .build();
+    controls.append(&chooser);
+    controls.append(&add);
+    page.append(&controls);
+    page.append(&section(
+        "Your drawer shortcuts",
+        "Remove a shortcut here without uninstalling the application.",
+    ));
+    let rows = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(8)
+        .build();
+    let scroll = ScrolledWindow::builder()
+        .vexpand(true)
+        .min_content_height(280)
+        .child(&rows)
+        .build();
+    refresh_app_drawer_rows(&rows, &selected, &applications, &status);
+    if applications.is_empty() {
+        status.set_label("No visible desktop applications were found.");
+    }
+    connect_app_drawer_add_button(&add, &chooser, &rows, &selected, &applications, &status);
+    page.append(&scroll);
+    page.append(&save_app_drawer_button(selected, &status));
+    page.append(&status);
+    page
+}
+
+fn connect_app_drawer_add_button(
+    add: &Button,
+    chooser: &DropDown,
+    rows: &GtkBox,
+    selected: &Rc<RefCell<Vec<String>>>,
+    applications: &Rc<Vec<DesktopApplication>>,
+    status: &Label,
+) {
+    let rows = rows.downgrade();
+    let selected = selected.clone();
+    let applications = applications.clone();
+    let status = status.clone();
+    let chooser = chooser.downgrade();
+    add.connect_clicked(move |_| {
+        let Some(chooser) = chooser.upgrade() else {
+            return;
+        };
+        let index = chooser.selected();
+        if index == 0 {
+            status.set_label("Choose an installed application first.");
+            return;
+        }
+        let Some(application) = applications.get((index - 1) as usize) else {
+            status.set_label("The selected application is no longer available.");
+            return;
+        };
+        let mut drawer = selected.borrow_mut();
+        if drawer.iter().any(|id| id == &application.desktop_id) {
+            status.set_label("That application is already in the drawer.");
+            return;
+        }
+        if drawer.len() == max_drawer_entries() {
+            status.set_label(&format!(
+                "A drawer can have at most {} shortcuts.",
+                max_drawer_entries()
+            ));
+            return;
+        }
+        drawer.push(application.desktop_id.clone());
+        drop(drawer);
+        chooser.set_selected(0);
+        if let Some(rows) = rows.upgrade() {
+            refresh_app_drawer_rows(&rows, &selected, &applications, &status);
+        }
+        status.set_label("Shortcut added. Save to apply it to Waybar.");
+    });
+}
+
+fn refresh_app_drawer_rows(
+    rows: &GtkBox,
+    selected: &Rc<RefCell<Vec<String>>>,
+    applications: &Rc<Vec<DesktopApplication>>,
+    status: &Label,
+) {
+    clear_children(rows);
+    let drawer = selected.borrow().clone();
+    if drawer.is_empty() {
+        rows.append(
+            &Label::builder()
+                .label("No personal application shortcuts yet.")
+                .xalign(0.0)
+                .css_classes(["dim-label"])
+                .build(),
+        );
+        return;
+    }
+    for desktop_id in drawer {
+        rows.append(&app_drawer_row(
+            &desktop_id,
+            rows,
+            selected,
+            applications,
+            status,
+        ));
+    }
+}
+
+fn app_drawer_row(
+    desktop_id: &str,
+    rows: &GtkBox,
+    selected: &Rc<RefCell<Vec<String>>>,
+    applications: &Rc<Vec<DesktopApplication>>,
+    status: &Label,
+) -> GtkBox {
+    let row = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(16)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(12)
+        .margin_end(12)
+        .build();
+    let details = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(3)
+        .hexpand(true)
+        .build();
+    let application = applications
+        .iter()
+        .find(|application| application.desktop_id == desktop_id);
+    let name = application.map_or(desktop_id, |application| application.name.as_str());
+    details.append(
+        &Label::builder()
+            .label(name)
+            .xalign(0.0)
+            .css_classes(["heading"])
+            .build(),
+    );
+    details.append(&drawer_status_label(if application.is_some() {
+        "Installed application"
+    } else {
+        "Application is no longer installed"
+    }));
+    row.append(&details);
+    let remove = Button::with_label("Remove");
+    remove.set_valign(Align::Center);
+    let desktop_id = desktop_id.to_string();
+    let rows = rows.downgrade();
+    let selected = selected.clone();
+    let applications = applications.clone();
+    let status = status.clone();
+    remove.connect_clicked(move |_| {
+        selected.borrow_mut().retain(|id| id != &desktop_id);
+        if let Some(rows) = rows.upgrade() {
+            refresh_app_drawer_rows(&rows, &selected, &applications, &status);
+        }
+        status.set_label("Shortcut removed. Save to apply it to Waybar.");
+    });
+    row.append(&remove);
+    row
+}
+
+fn drawer_status_label(label: &str) -> Label {
+    Label::builder()
+        .label(label)
+        .xalign(0.0)
+        .css_classes(["dim-label"])
+        .build()
+}
+
+fn save_app_drawer_button(selected: Rc<RefCell<Vec<String>>>, status: &Label) -> Button {
+    let save = Button::with_label("Save app drawer");
+    save.add_css_class("suggested-action");
+    save.set_halign(Align::Start);
+    let status = status.clone();
+    save.connect_clicked(move |_| {
+        let result = DrawerSettings::from_desktop_ids(selected.borrow().clone())
+            .and_then(|settings| settings.save());
+        match result {
+            Ok(()) => match restart_waybar() {
+                Ok(()) => status.set_label("Saved. Waybar is restarting."),
+                Err(error) => {
+                    status.set_label(&format!("Saved, but could not restart Waybar: {error}"));
+                }
+            },
+            Err(error) => status.set_label(&error),
+        }
+    });
+    save
+}
+
 fn package_search_controls(status: &Label) -> (GtkBox, GtkBox) {
     let controls = GtkBox::builder()
         .orientation(Orientation::Horizontal)
@@ -803,6 +1041,14 @@ fn launch_package_terminal<const N: usize>(arguments: [&str; N]) -> Result<(), S
         .spawn()
         .map(|_| ())
         .map_err(|error| format!("could not open the package installer: {error}"))
+}
+
+fn restart_waybar() -> Result<(), String> {
+    let switcher = current_user_binary("waybar-switcher")?;
+    Command::new(switcher)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("could not restart Waybar: {error}"))
 }
 
 fn configured_terminal() -> Result<PathBuf, String> {
