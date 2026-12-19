@@ -80,6 +80,13 @@ const OPTIONAL_PACKAGES: &[OptionalPackage] = &[
         source: PackageSource::Official,
     },
     OptionalPackage {
+        id: "discord",
+        name: "Discord",
+        package_name: "discord",
+        description: "Voice and text chat desktop client.",
+        source: PackageSource::Official,
+    },
+    OptionalPackage {
         id: "zoom",
         name: "Zoom",
         package_name: "zoom",
@@ -581,7 +588,7 @@ mod tests {
     #[test]
     fn optional_catalogue_has_unique_stable_ids() {
         let packages = optional_packages();
-        assert_eq!(packages.len(), 7);
+        assert_eq!(packages.len(), 8);
         for (index, package) in packages.iter().enumerate() {
             assert_ne!(package.id, "");
             assert_ne!(package.package_name, "");
@@ -594,10 +601,13 @@ mod tests {
     }
 
     #[test]
-    fn pinta_is_the_one_official_optional_package() -> Result<(), &'static str> {
+    fn official_optional_packages_are_in_the_catalogue() -> Result<(), &'static str> {
         let pinta = optional_package("pinta").ok_or("Pinta must be in the catalogue")?;
         assert_eq!(pinta.source, PackageSource::Official);
         assert_eq!(pinta.package_name, "pinta");
+        let discord = optional_package("discord").ok_or("Discord must be in the catalogue")?;
+        assert_eq!(discord.source, PackageSource::Official);
+        assert_eq!(discord.package_name, "discord");
         assert!(optional_package("not-in-the-catalogue").is_none());
         Ok(())
     }

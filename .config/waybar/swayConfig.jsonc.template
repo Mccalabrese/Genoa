@@ -5,6 +5,7 @@
       "$HOME/.config/waybar/ModulesWorkspaces",
       "$HOME/.config/waybar/ModulesCustom",
       "$HOME/.config/waybar/ModulesGroups",
+      "$HOME/.config/genoa/waybar-drawer.jsonc",
       "$HOME/.config/waybar/UserModules"
     ],
     "layer": "top",
@@ -19,7 +20,7 @@
     "modules-left": [
       "clock",
       "tray",
-      "group/apps"
+      "group/genoa-apps"
     ],
     "modules-center": [
       "custom/sway_workspace_number",
