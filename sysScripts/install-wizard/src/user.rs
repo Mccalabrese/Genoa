@@ -10,6 +10,34 @@ const BEACONDB_GEOLOCATE_URL: &str = "https://api.beacondb.net/v1/geolocate";
 const SYSTEM_RUSTUP: &str = "/usr/bin/rustup";
 const CONFIG_TEMPLATE: &str = include_str!("../../../.config/rust-dotfiles/config.toml.template");
 
+/// Repository-owned files installed as user-facing symlinks on a fresh Genoa
+/// setup. Retired compositor directories must not appear here: an absent source
+/// would otherwise turn a harmless legacy removal into a failed installation.
+const FRESH_INSTALL_LINKS: &[(&str, &str)] = &[
+    (".tmux.conf", ".tmux.conf"),
+    (".profile", ".profile"),
+    (".zshrc", ".zshrc"),
+    (".config/waybar", ".config/waybar"),
+    (".config/sway", ".config/sway"),
+    (".config/niri", ".config/niri"),
+    (".config/rofi", ".config/rofi"),
+    (".config/ghostty", ".config/ghostty"),
+    (".config/fastfetch", ".config/fastfetch"),
+    (".config/gtk-3.0", ".config/gtk-3.0"),
+    (".config/gtk-4.0", ".config/gtk-4.0"),
+    (".config/environment.d", ".config/environment.d"),
+    (".config/mako", ".config/mako"),
+    (".config/xdg-desktop-portal", ".config/xdg-desktop-portal"),
+    (
+        "sysScripts/genoa-settings/data/idle-inhibit.zsh",
+        ".config/genoa/idle-inhibit.zsh",
+    ),
+    (
+        "sysScripts/genoa-settings/data/io.github.genoa.Settings.desktop",
+        ".local/share/applications/io.github.genoa.Settings.desktop",
+    ),
+];
+
 const RETIRED_TOOL_SOURCES: &[&str] = &[
     "sysScripts/sidebar/build.rs",
     "sysScripts/sidebar/src/calendar_query.c",
@@ -1059,33 +1087,7 @@ pub fn link_dotfiles_and_copy_resources(
     // Create the application directory privately before linking its shell
     // integration so later settings writes do not need to repair permissions.
     sys.ensure_private_dir(&home.join(".config/genoa"))?;
-    let links = vec![
-        (".tmux.conf", ".tmux.conf"),
-        (".profile", ".profile"),
-        (".zshrc", ".zshrc"),
-        (".config/waybar", ".config/waybar"),
-        (".config/sway", ".config/sway"),
-        (".config/hypr", ".config/hypr"),
-        (".config/niri", ".config/niri"),
-        (".config/rofi", ".config/rofi"),
-        (".config/ghostty", ".config/ghostty"),
-        (".config/fastfetch", ".config/fastfetch"),
-        (".config/gtk-3.0", ".config/gtk-3.0"),
-        (".config/gtk-4.0", ".config/gtk-4.0"),
-        (".config/environment.d", ".config/environment.d"),
-        (".config/mako", ".config/mako"),
-        (".config/xdg-desktop-portal", ".config/xdg-desktop-portal"),
-        (
-            "sysScripts/genoa-settings/data/idle-inhibit.zsh",
-            ".config/genoa/idle-inhibit.zsh",
-        ),
-        (
-            "sysScripts/genoa-settings/data/io.github.genoa.Settings.desktop",
-            ".local/share/applications/io.github.genoa.Settings.desktop",
-        ),
-    ];
-
-    for (src, dest) in links {
+    for (src, dest) in FRESH_INSTALL_LINKS {
         let src_path = repo_root.join(src);
         let dest_path = home.join(dest);
         create_symlink(&src_path, &dest_path)?;
@@ -1870,6 +1872,13 @@ url = https://location.services.mozilla.com/v1/geolocate
         let updated = update_waybar_lock_command(original).expect("no update");
         assert!(updated.contains("/usr/local/bin/genoa-lock --suspend-after-lock"));
         assert!(!updated.contains("hyprlock"));
+    }
+
+    #[test]
+    fn fresh_install_links_exclude_the_retired_hyprland_config() {
+        assert!(FRESH_INSTALL_LINKS.iter().all(
+            |(source, destination)| *source != ".config/hypr" && *destination != ".config/hypr"
+        ));
     }
 
     #[test]

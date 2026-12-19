@@ -117,14 +117,17 @@ pub fn prepare_lts_uki(sys: &impl CmdExecutor) -> Result<Option<LtsUki>, std::io
         println!("   ℹ️  bootctl is unavailable; installed LTS without changing the boot default.");
         return Ok(None);
     }
-    if sys.run_cmd("bootctl", &["is-installed"]).is_err() {
+    // bootctl consults the ESP's backing block device.  On a normal system
+    // that check can require root even when the ESP is mounted, so an
+    // unprivileged probe would mistake an installed systemd-boot for GRUB.
+    if sys.run_cmd("sudo", &["bootctl", "is-installed"]).is_err() {
         println!(
             "   ℹ️  systemd-boot is not installed; installed LTS without changing the boot default."
         );
         return Ok(None);
     }
 
-    let boot_path = match sys.command_output("bootctl", &["--print-boot-path"]) {
+    let boot_path = match sys.command_output("sudo", &["bootctl", "--print-boot-path"]) {
         Ok(output) => PathBuf::from(output.trim()),
         Err(_) => {
             println!(
@@ -176,7 +179,7 @@ pub fn finalize_lts_uki(sys: &impl CmdExecutor, uki: &LtsUki) -> Result<(), std:
         install_sbctl_update_hook(sys)?;
     }
 
-    let entries = sys.command_output("bootctl", &["list"])?;
+    let entries = sys.command_output("sudo", &["bootctl", "list"])?;
     if !entries.contains(&uki.entry_id) {
         return Err(std::io::Error::other(format!(
             "LTS UKI was built but bootctl did not discover entry '{}'",
@@ -218,7 +221,7 @@ fn current_lts_uki(sys: &impl CmdExecutor) -> Result<Option<LtsUki>, std::io::Er
     if !sys.command_exists("bootctl") {
         return Ok(None);
     }
-    let Ok(boot_path) = sys.command_output("bootctl", &["--print-boot-path"]) else {
+    let Ok(boot_path) = sys.command_output("sudo", &["bootctl", "--print-boot-path"]) else {
         return Ok(None);
     };
     let path = PathBuf::from(boot_path.trim())
@@ -237,7 +240,7 @@ fn secure_boot_enabled(sys: &impl CmdExecutor) -> Result<bool, std::io::Error> {
     if !sys.command_exists("bootctl") {
         return Ok(false);
     }
-    let status = sys.command_output("bootctl", &["status"])?;
+    let status = sys.command_output("sudo", &["bootctl", "status"])?;
     Ok(status.lines().any(|line| {
         let normalized = line.trim().to_ascii_lowercase();
         normalized.starts_with("secure boot:") && normalized.contains("enabled")
@@ -329,7 +332,7 @@ mod tests {
             "ALL_kver=\"/boot/vmlinuz-linux-lts\"\ndefault_image=\"/boot/initramfs-linux-lts.img\"\n"
                 .to_string(),
         );
-        mock_output(&env, "bootctl", &["--print-boot-path"], "/boot\n");
+        mock_output(&env, "sudo", &["bootctl", "--print-boot-path"], "/boot\n");
 
         let uki = prepare_lts_uki(&env).unwrap().expect("BLS UKI expected");
 
@@ -342,6 +345,14 @@ mod tests {
                 |preset| preset.contains("default_uki=\"/boot/EFI/Linux/genoa-linux-lts.efi\"")
             )
         );
+        assert!(env.cmd_log.borrow().iter().any(|entry| {
+            entry.0 == "sudo"
+                && entry.1
+                    == ["bootctl", "is-installed"]
+                        .iter()
+                        .map(|arg| arg.to_string())
+                        .collect::<Vec<_>>()
+        }));
         assert!(env.cmd_log.borrow().iter().any(|entry| {
             entry.0 == "sudo"
                 && entry.1
@@ -365,11 +376,16 @@ mod tests {
     fn selects_lts_only_after_bootctl_discovers_it() {
         let mut env = MockEnv::default();
         env.available_commands.insert("bootctl".to_string());
-        mock_output(&env, "bootctl", &["status"], "Secure Boot: disabled\n");
         mock_output(
             &env,
-            "bootctl",
-            &["list"],
+            "sudo",
+            &["bootctl", "status"],
+            "Secure Boot: disabled\n",
+        );
+        mock_output(
+            &env,
+            "sudo",
+            &["bootctl", "list"],
             "type: uki\nid: genoa-linux-lts.efi\n",
         );
         let uki = LtsUki {
@@ -394,8 +410,18 @@ mod tests {
         let mut env = MockEnv::default();
         env.available_commands.insert("bootctl".to_string());
         env.available_commands.insert("sbctl".to_string());
-        mock_output(&env, "bootctl", &["status"], "Secure Boot: enabled\n");
-        mock_output(&env, "bootctl", &["list"], "id: genoa-linux-lts.efi\n");
+        mock_output(
+            &env,
+            "sudo",
+            &["bootctl", "status"],
+            "Secure Boot: enabled\n",
+        );
+        mock_output(
+            &env,
+            "sudo",
+            &["bootctl", "list"],
+            "id: genoa-linux-lts.efi\n",
+        );
         let uki = LtsUki {
             path: PathBuf::from("/boot/EFI/Linux/genoa-linux-lts.efi"),
             entry_id: "genoa-linux-lts.efi".to_string(),

@@ -550,24 +550,6 @@ fn main() {
             None
         };
 
-        println!(
-            "\n{}",
-            "⚔️  Resolving Audio Conflicts (Removing jack2)...".yellow()
-        );
-
-        if Command::new("which")
-            .arg("jackd")
-            .status()
-            .is_ok_and(|s| s.success())
-        {
-            println!("   👉 Detected 'jackd' in PATH. Removing 'jack2' to prevent conflicts...");
-            let _ = Command::new("sudo")
-                .args(["pacman", "-Rdd", "--noconfirm", "jack2"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-
         // GPU Drivers Checkpoint & Exit Logic
         let state_file = home.join(".cache/rust_installer_drivers_done");
 
