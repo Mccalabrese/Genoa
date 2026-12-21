@@ -6,5 +6,4 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
-regex = "1.12.2"
 swayipc = "4.0.0"

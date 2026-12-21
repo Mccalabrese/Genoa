@@ -314,8 +314,7 @@ mod tests {
             .join(LOCK_FILE_NAME);
         let mut readiness = Vec::new();
         std::fs::File::open(&lock_path)?.read_to_end(&mut readiness)?;
-        assert!(readiness.is_empty());
-
+        assert_eq!(readiness, [] as [u8; 0]);
         std::fs::write(&lock_path, LOCK_READY)?;
         assert!(!InstanceGuard::active_session_is_locked_in(
             temporary.path()
