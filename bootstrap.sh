@@ -36,13 +36,20 @@ NC='\033[0m' # No Color
 NEW_REPO_NAME="Genoa"
 LEGACY_REPO_NAME="rust-wayland-power"
 NEW_REPO_URL="https://github.com/Mccalabrese/Genoa.git"
-LEGACY_REPO_URL="https://github.com/Mccalabrese/rust-wayland-power.git"
 
-echo -e "${BLUE}🔵 [Stage 1] Bootstrapping Environment...${NC}"
+# Release assets are rendered from this file with the placeholder replaced by
+# the signed tag they belong to. An untagged source copy is an explicit
+# development route: it may build current source only after confirmation.
+GENOA_RELEASE_TAG="__GENOA_RELEASE_TAG__"
+if [[ "$GENOA_RELEASE_TAG" == *RELEASE_TAG* ]]; then
+  GENOA_RELEASE_TAG=""
+elif [[ ! "$GENOA_RELEASE_TAG" =~ ^genoa-v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
+  echo -e "${RED}❌ Invalid embedded Genoa release tag.${NC}"
+  exit 1
+fi
 
-# 1. Security Check: Root Privileges
-# We MUST NOT run as root because 'makepkg' (used later for AUR) strictly forbids it
-# to prevent arbitrary code execution risks during build.
+# We MUST NOT run as root because 'makepkg' (used later for AUR) strictly
+# forbids it to prevent arbitrary code execution risks during build.
 if [ "$EUID" -eq 0 ]; then
   echo -e "${RED}❌ Do not run this script as root!${NC}"
   echo "   The installer requires standard user permissions to build packages."
@@ -50,7 +57,88 @@ if [ "$EUID" -eq 0 ]; then
   exit 1
 fi
 
-# 2. Pre-Flight Check: Connectivity
+confirm_source_choice() {
+  local message="$1"
+  local answer
+
+  echo -e "${RED}⚠️  ${message}${NC}"
+  echo "   This route may compile and run Genoa source that is not the stamped release."
+  read -r -p "Type yes to continue: " answer
+  if [ "$answer" != "yes" ]; then
+    echo "   Cancelled."
+    exit 1
+  fi
+}
+
+checkout_matches_release() {
+  local checkout="$1"
+  local expected actual status
+
+  command -v git >/dev/null 2>&1 || return 1
+  expected="$(git -C "$checkout" rev-parse --verify --quiet "${GENOA_RELEASE_TAG}^{commit}" 2>/dev/null)" || return 1
+  actual="$(git -C "$checkout" rev-parse --verify --quiet HEAD 2>/dev/null)" || return 1
+  status="$(git -C "$checkout" status --porcelain 2>/dev/null)" || return 1
+  [ "$expected" = "$actual" ] && [ -z "$status" ]
+}
+
+checkout_is_clean_release_tag() {
+  local checkout="$1"
+  local tag status
+
+  command -v git >/dev/null 2>&1 || return 1
+  tag="$(git -C "$checkout" describe --exact-match --match 'genoa-v*' HEAD 2>/dev/null)" || return 1
+  [[ "$tag" =~ ^genoa-v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || return 1
+  status="$(git -C "$checkout" status --porcelain 2>/dev/null)" || return 1
+  [ -z "$status" ]
+}
+
+find_existing_checkout() {
+  if [ -f "sysScripts/install-wizard/Cargo.toml" ]; then
+    REPO_ROOT="$PWD"
+    return 0
+  fi
+
+  if [ -d "$NEW_REPO_NAME" ]; then
+    REPO_ROOT="$PWD/$NEW_REPO_NAME"
+    return 0
+  fi
+
+  if [ -d "$LEGACY_REPO_NAME" ]; then
+    REPO_ROOT="$PWD/$LEGACY_REPO_NAME"
+    return 0
+  fi
+
+  return 1
+}
+
+
+REPO_ROOT=""
+if find_existing_checkout; then
+  if [ ! -f "$REPO_ROOT/sysScripts/install-wizard/Cargo.toml" ]; then
+    echo -e "${RED}❌ Existing Genoa directory does not contain the installer source.${NC}"
+    echo "   Refusing to run an incomplete or unrelated checkout."
+    exit 1
+  fi
+
+  if [ -z "$GENOA_RELEASE_TAG" ]; then
+    # Unstamped bootstrap: recognize an exact, clean release checkout.
+    if ! checkout_is_clean_release_tag "$REPO_ROOT"; then
+      confirm_source_choice "Using an unpinned Genoa development checkout."
+    fi
+  else
+    # Stamped bootstrap: require the checkout to match its embedded release.
+    if ! checkout_matches_release "$REPO_ROOT"; then
+      confirm_source_choice "Existing checkout does not exactly match release ${GENOA_RELEASE_TAG}."
+    fi
+  fi
+
+elif [ -z "$GENOA_RELEASE_TAG" ]; then
+  confirm_source_choice "Downloading and running Genoa's current development branch."
+fi
+
+echo -e "${BLUE}🔵 [Stage 1] Bootstrapping Environment...${NC}"
+
+# 1. Pre-Flight Check: Connectivity
 echo -e "${BLUE}Checking network connectivity...${NC}"
 if ! ping -c 1 archlinux.org &>/dev/null; then
   echo -e "${RED}⚠️  No internet connection detected.${NC}"
@@ -58,60 +146,40 @@ if ! ping -c 1 archlinux.org &>/dev/null; then
   exit 1
 fi
 
-# 3. State Synchronization
+# 2. State Synchronization
 # We run a full system upgrade (-Syu) to ensure the local package database
 # matches the binaries we are about to install.
 echo -e "${BLUE}Synchronizing package databases...${NC}"
 sudo pacman -Syu --noconfirm archlinux-keyring pacman-mirrorlist
 
-# 4. Repository Discovery
-# Determines if we are running from inside the cloned repo,
-# or if it exists in the current folder (Resume Mode),
-# or if we need to fetch it.
-
-if [ -f "sysScripts/install-wizard/Cargo.toml" ]; then
-  echo "✅ Running from inside repository."
-  REPO_ROOT="$PWD"
-elif [ -d "$NEW_REPO_NAME" ]; then
-  echo -e "${GREEN}📂 Found existing repository. Resuming installation...${NC}"
-  cd "$NEW_REPO_NAME"
-  REPO_ROOT="$PWD"
-elif [ -d "$LEGACY_REPO_NAME" ]; then
-  echo -e "${GREEN}📂 Found existing repository. Resuming installation...${NC}"
-  cd "$LEGACY_REPO_NAME"
-  REPO_ROOT="$PWD"
+# 3. Repository Discovery
+# A release asset gets an exact tag for a fresh clone. The unpinned source
+# route is deliberately for maintainers and testers who confirmed it above.
+if [ -n "$REPO_ROOT" ]; then
+  echo -e "${GREEN}📂 Using existing Genoa checkout: ${REPO_ROOT}${NC}"
 else
-  if [ -d ".git" ]; then
-    # We are in a generic git repo (unlikely but possible)
-    REPO_ROOT="$PWD"
-  else
-    echo -e "${GREEN}Cloning repository...${NC}"
-    # Install git only if missing
-    if ! command -v git &>/dev/null; then
-      sudo pacman -S --needed --noconfirm git
-    fi
-
-    # Clone the repo (prefer the new canonical location, then fallback)
-    if git clone "$NEW_REPO_URL" "$NEW_REPO_NAME"; then
-      cd "$NEW_REPO_NAME"
-      REPO_ROOT="$PWD"
-    else
-      echo -e "${BLUE}Primary repository clone failed. Trying legacy URL...${NC}"
-      git clone "$LEGACY_REPO_URL" "$LEGACY_REPO_NAME"
-      cd "$LEGACY_REPO_NAME"
-      REPO_ROOT="$PWD"
-    fi
+  if ! command -v git >/dev/null 2>&1; then
+    sudo pacman -S --needed --noconfirm git
   fi
+
+  if [ -n "$GENOA_RELEASE_TAG" ]; then
+    echo -e "${GREEN}Cloning Genoa release ${GENOA_RELEASE_TAG}...${NC}"
+    git clone --depth 1 --branch "$GENOA_RELEASE_TAG" -- "$NEW_REPO_URL" "$NEW_REPO_NAME"
+  else
+    echo -e "${GREEN}Cloning Genoa development branch...${NC}"
+    git clone -- "$NEW_REPO_URL" "$NEW_REPO_NAME"
+  fi
+  REPO_ROOT="$PWD/$NEW_REPO_NAME"
 fi
 
-# 5. Toolchain Provisioning
+# 4. Toolchain Provisioning
 # Installs the compiler infrastructure required to build the Rust wizard.
 echo -e "${BLUE}Provisioning build toolchain...${NC}"
 # base-devel: Required for compiling C dependencies (gcc, make, sudo, etc.)
 # rustup: The Rust toolchain installer (preferred over system 'rust' package for flexibility)
 sudo pacman -S --needed --noconfirm base-devel rustup git pkgconf wget curl ca-certificates
 
-# 6. Rust Environment Setup
+# 5. Rust Environment Setup
 # We cannot rely on 'command -v cargo' because pacman installs empty shims.
 # We must explicitly force rustup to install the stable toolchain.
 echo -e "${GREEN}Ensuring Rust stable toolchain is active...${NC}"
@@ -120,7 +188,7 @@ rustup default stable
 # Ensure cargo binaries are in PATH for this session
 export PATH="$HOME/.cargo/bin:$PATH"
 
-# 7. Handover to Rust
+# 6. Handover to Rust
 echo -e "${BLUE}🔵 [Stage 2] Launching Install Wizard...${NC}"
 echo -e "Compiling installer binary..."
 
@@ -137,13 +205,9 @@ cd "$REPO_ROOT/sysScripts/install-wizard"
 # The Rust binary handles the complex logic, hardware detection, and UI.
 # export REPO_ROOT="$REPO_ROOT"
 # cargo run --release
-REPO_ROOT="$REPO_ROOT" cargo run --release
+REPO_ROOT="$REPO_ROOT" cargo run --release --locked
 
-# If Rust exits with 0, we are done.
-if [ $? -eq 0 ]; then
-  echo -e "${GREEN}✅ Bootstrap complete! Rebooting is recommended.${NC}"
-  exit 0
-else
-  echo -e "${RED}❌ Installer exited with errors.${NC}"
-  exit 1
-fi
+
+echo -e "${GREEN}✅ Bootstrap complete! Rebooting is recommended.${NC}"
+exit 0
+
