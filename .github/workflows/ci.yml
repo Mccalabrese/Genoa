@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  shell:
+    name: Shell & Repo Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Bash syntax
+        run: |
+          bash -n bootstrap.sh sidebar-toggle scripts/*.sh tests/test-bootstrap.sh
+
+      - name: Run ShellCheck
+        run: |
+          shellcheck -x bootstrap.sh sidebar-toggle scripts/*.sh tests/test-bootstrap.sh
+
+      - name: Run Bash & GPG test suite
+        run: ./tests/test-bootstrap.sh
+
+  rust:
+    name: Rust Crates (Arch Linux)
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/archlinux/archlinux:base-devel
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_DIR: /tmp/genoa-ci-target
+      CARGO_HOME: /root/.cargo
+    steps:
+      - name: Install Arch build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            git \
+            rustup \
+            pkgconf \
+            openssl \
+            pam \
+            gtk4 \
+            gtk4-layer-shell \
+            libadwaita \
+            wayland \
+            wayland-protocols \
+            libxkbcommon \
+            dbus \
+            sqlite
+          rustup default stable
+          rustup component add rustfmt clippy
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Cargo registry and shared target dir
+        uses: actions/cache@v4
+        with:
+          path: |
+            /root/.cargo/registry/index
+            /root/.cargo/registry/cache
+            /root/.cargo/git/db
+            /tmp/genoa-ci-target
+          key: arch-rust-${{ hashFiles('sysScripts/**/Cargo.lock') }}
+          restore-keys: |
+            arch-rust-
+
+      - name: Check Rust formatting across all crates
+        run: |
+          set -euo pipefail
+          for manifest in sysScripts/*/Cargo.toml; do
+            dir="$(dirname "$manifest")"
+            echo "::group::cargo fmt --check ($dir)"
+            (cd "$dir" && cargo fmt -- --check)
+            echo "::endgroup::"
+          done
+
+      - name: Run Clippy across all crates
+        run: |
+          set -euo pipefail
+          for manifest in sysScripts/*/Cargo.toml; do
+            dir="$(dirname "$manifest")"
+            echo "::group::cargo clippy ($dir)"
+            (cd "$dir" && cargo clippy --all-targets --locked -- -D warnings)
+            echo "::endgroup::"
+          done
+
+      - name: Run Rust unit tests across all crates
+        run: |
+          set -euo pipefail
+          for manifest in sysScripts/*/Cargo.toml; do
+            dir="$(dirname "$manifest")"
+            echo "::group::cargo test ($dir)"
+            (cd "$dir" && cargo test --locked)
+            echo "::endgroup::"
+          done
