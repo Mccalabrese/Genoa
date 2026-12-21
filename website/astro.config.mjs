@@ -1,0 +1,37 @@
+// website/astro.config.mjs
+import { defineConfig } from 'astro/config';
+import starlight from '@astrojs/starlight';
+import mermaid from 'astro-mermaid';
+import starlightLlmsTxt from 'starlight-llms-txt';
+
+export default defineConfig({
+  site: 'https://mccalabrese.github.io',
+  base: '/Genoa',
+  integrations: [
+    mermaid({ autoTheme: true }),
+    starlight({
+      title: 'Genoa',
+      description:
+        'Lean, security-conscious Rust tooling for a maintainable Arch Linux desktop.',
+      social: [
+        { icon: 'github', label: 'GitHub', href: 'https://github.com/Mccalabrese/Genoa' },
+      ],
+      plugins: [starlightLlmsTxt()],
+      sidebar: [
+        { label: 'About Genoa', slug: 'about' },
+        {
+          label: 'Getting Started',
+          items: [{ autogenerate: { directory: 'start' } }],
+        },
+        {
+          label: 'Technical Reference',
+          items: [{ autogenerate: { directory: 'reference' } }],
+        },
+        {
+          label: 'Contributing',
+          items: [{ autogenerate: { directory: 'contributing' } }],
+        },
+      ],
+    }),
+  ],
+});
