@@ -1,0 +1,93 @@
+import AppShowcase from '../../components/AppShowcase.astro';
+
+---
+title: Genoa
+description: Security, privacy, ownership of your Arch Linux, and efficiency — modular Rust tooling for a maintainable Wayland desktop.
+template: splash
+hero:
+  tagline: Security, privacy, ownership of your Arch Linux, and efficiency. Modular Rust tooling that configures a maintainable Wayland desktop without turning your system into a black box.
+  image:
+    file: ../../assets/logo.svg
+    alt: Genoa Arch Linux desktop running Niri
+actions:
+    - text: Install on Arch
+      link: /Genoa/start/install/
+      icon: right-arrow
+    - text: New to Arch? Start Here
+      link: /Genoa/start/new-to-arch/
+      variant: secondary
+---
+
+import { Card, CardGrid, LinkCard, Tabs, TabItem } from '@astrojs/starlight/components';
+
+## Choose Your Path
+
+<CardGrid>
+  <LinkCard
+    title="Brand New to Arch Linux"
+    description="Step-by-step from downloading and verifying the Arch ISO through archinstall, Wi-Fi setup, and your first Genoa boot."
+    href="/Genoa/start/new-to-arch/"
+  />
+  <LinkCard
+    title="Install on an Existing Arch Base"
+    description="Already have a clean Arch system? Jump straight to the GPG-verified release install and bootstrap workflow."
+    href="/Genoa/start/install/"
+  />
+  <LinkCard
+    title="For Developers & Contributors"
+    description="Clickable 19-crate architecture map, starter-friendly crates, local CI checks, and our AI contribution policy."
+    href="/Genoa/contributing/"
+  />
+  <LinkCard
+    title="About Genoa"
+    description="Why Genoa exists, our priorities, and the strict line between what Genoa manages and what stays yours."
+    href="/Genoa/about/"
+  />
+</CardGrid>
+
+## Built Around Four Priorities
+
+<CardGrid>
+  <Card title="Security" icon="approve-check-circle">
+    GPG-signed release tags, locked Rust builds, and explicit privilege boundaries for PAM and Polkit helpers.
+  </Card>
+  <Card title="Privacy" icon="seti:lock">
+    Zero telemetry, local-first tools, and fully auditable source across every shell script and Rust crate.
+  </Card>
+  <Card title="Ownership" icon="setting">
+    Modular components you can inspect, replace, or remove without fighting an opaque meta-distro.
+  </Card>
+  <Card title="Efficiency" icon="rocket">
+    Native Rust binaries with low idle overhead, Wayland-first integration, and hybrid GPU D3cold power management.
+  </Card>
+</CardGrid>
+
+## Desktop Environments
+
+<Tabs>
+  <TabItem label="Niri">
+    ![Genoa desktop running Niri](/Genoa/screenshots/niri.png)
+  </TabItem>
+  <TabItem label="Sway">
+    ![Genoa desktop running Sway](/Genoa/screenshots/sway.png)
+  </TabItem>
+  <TabItem label="GNOME">
+    ![Genoa desktop running GNOME](/Genoa/screenshots/gnome.png)
+  </TabItem>
+</Tabs>
+
+## Native Rust Suite
+
+Genoa ships small, single-purpose Rust binaries instead of tangled shell scripts. Click a tool to preview it and jump straight to its crate:
+
+<AppShowcase />
+
+## Support Genoa
+
+<Card title="Keep Genoa Independent & Open Source" icon="heart">
+  Genoa is free, open-source software with zero telemetry, no tracking, and no commercial upsells. Donations help cover testing hardware, domain/infrastructure costs, and maintenance time.
+
+  - **Bitcoin / Self-Hosted Donations:**
+  `bc1qvanmtuwn3jd5wurlj3wc9j7ddcwcwwzhjj6ndx`
+
+</Card>
