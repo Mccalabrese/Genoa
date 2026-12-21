@@ -583,8 +583,8 @@ mod tests {
         let packages = optional_packages();
         assert_eq!(packages.len(), 7);
         for (index, package) in packages.iter().enumerate() {
-            assert!(!package.id.is_empty());
-            assert!(!package.package_name.is_empty());
+            assert_ne!(package.id, "");
+            assert_ne!(package.package_name, "");
             assert!(
                 packages[..index]
                     .iter()

@@ -2,7 +2,8 @@
   <img src="logo.svg" width="200" height="200" alt="Genoa logo">
 </p>
 
-<h1 align="center">Genoa — Lean, security-conscious tooling for a maintainable Arch Linux desktop</h1>
+<h1 align="center">Genoa</h1>
+<h2 align="center">Lean, security-conscious tooling for a maintainable Arch Linux desktop</h2>
 
 <p align="center">
   <strong>Niri · Sway · GNOME · Wayland · Rust</strong>
@@ -87,19 +88,114 @@ steps.
 
 ## Installation
 
-Start from a basic, networked Arch Linux installation. The bootstrap script
-installs the build prerequisites, clones Genoa to `~/Genoa`, and opens the
-interactive installer:
+Start from a basic, networked Arch Linux installation. The quick installer
+downloads the bootstrap asset from Genoa's current stable GitHub Release. It
+installs the build prerequisites, clones that release to `~/Genoa`, and opens
+the interactive installer:
 
 ```bash
 cd ~
-curl -LO https://raw.githubusercontent.com/Mccalabrese/Genoa/main/bootstrap.sh
+curl --fail --location --remote-name \
+  https://github.com/Mccalabrese/Genoa/releases/latest/download/bootstrap.sh
 chmod +x bootstrap.sh
 ./bootstrap.sh
 ```
 
 The installer may install graphics drivers and request a reboot. Re-run the
 same bootstrap command afterward to continue.
+
+This is the convenient installation path, not a cryptographic verification
+step. It follows the stable release selected by GitHub; release candidates use
+their explicit tag asset URL instead. For an RC, use
+`https://github.com/Mccalabrese/Genoa/releases/download/genoa-vX.Y.Z-rcN/bootstrap.sh`.
+
+### Verified installation
+
+Genoa's signed `genoa-v*` tags authenticate the entire source tree that will
+be compiled and run. Install `git` and `gnupg`, choose the exact release tag,
+and verify it before running the matching local script.
+
+To begin the install on the first pass, run the following command:
+
+```bash
+(
+    set -e
+    # Select the exact release before running.
+    TAG="genoa-vX.Y.Z"
+    REPO_URL="https://github.com/Mccalabrese/Genoa.git"
+    EXPECTED_FINGERPRINT="744CD469098D940E32A519F44E957FACF379B7A8"
+    if [[ ! "$TAG" =~ ^genoa-v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
+        echo "Invalid Genoa release tag: $TAG" >&2
+        exit 1
+    fi
+    sudo pacman -S --needed git gnupg
+    git ls-remote --exit-code --tags "$REPO_URL" "refs/tags/$TAG" >/dev/null
+    cd ~
+    git clone --no-checkout "$REPO_URL" Genoa
+    cd Genoa
+    REF="refs/tags/$TAG"
+    (
+        set -e -o pipefail
+        GNUPGHOME="$(mktemp -d)"
+        trap 'rm -rf -- "$GNUPGHOME"' EXIT
+        export GNUPGHOME
+        chmod 700 "$GNUPGHOME"
+        git show "$REF:genoa-pubkey.asc" | \
+            gpg --batch --no-autostart --import
+        KEYRING_KEYS="$(gpg --batch --no-autostart \
+            --with-colons --list-keys)"
+        if ! printf '%s\n' "$KEYRING_KEYS" | awk -F: \
+            -v expected="$EXPECTED_FINGERPRINT" '
+            $1 == "pub" {
+                pub_count++
+                awaiting_primary_fpr = 1
+                next
+            }
+            $1 == "sub" {
+                awaiting_primary_fpr = 0
+                next
+            }
+            $1 == "fpr" && awaiting_primary_fpr {
+                primary_fpr = $10
+                awaiting_primary_fpr = 0
+            }
+            END {
+                exit !(pub_count == 1 && primary_fpr == expected)
+            }
+        '; then
+            echo "Genoa release-key fingerprint mismatch; refusing to continue." >&2
+            exit 1
+        fi
+        echo "Genoa release key verified."
+        if ! VERIFIED_TAG="$(git -c gpg.minTrustLevel=undefined \
+            verify-tag --format='%(tag)' "$REF")"; then
+            echo "Release signature verification failed; refusing to continue." >&2
+            exit 1
+        fi
+        if [[ "$VERIFIED_TAG" != "$TAG" ]]; then
+            echo "Signed tag name mismatch; refusing to continue." >&2
+            exit 1
+        fi
+        echo "Genoa release signature and tag name verified."
+    )
+    git switch --detach "$REF"
+    echo "Starting verified Genoa installation..."
+    ./bootstrap.sh
+)
+```
+
+After any reboots during the installation, resume to complete the installation with a simple:
+
+```bash
+cd ~/Genoa
+./bootstrap.sh
+```
+
+The hard check above requires the fingerprint to be exactly
+`744C D469 098D 940E 32A5 19F4 4E95 7FAC F379 B7A8`. Verification is only
+meaningful if you compare that fingerprint with a value obtained independently
+of the GitHub repository—for example, directly from a maintainer or a signed
+project announcement.
 
 The installer is intentionally conservative about existing user files. It
 backs up known files before replacing them, leaves an existing Neovim setup
@@ -145,6 +241,7 @@ the exact boundary.
 - [Hardware support and GPU behavior](docs/HARDWARE.md)
 - [Updates, packages, and firmware](docs/UPDATES.md)
 - [Manual installation guide](docs/MANUAL_INSTALL.md)
+- [Release publishing guide](docs/RELEASING.md)
 - [NVIDIA hybrid power management](docs/POWER_MANAGEMENT.md)
 - [Sidebar guide](docs/SIDEBAR.md)
 - [Required config changes](docs/CONFIG_CHANGES.md)

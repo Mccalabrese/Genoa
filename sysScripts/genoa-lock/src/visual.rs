@@ -891,7 +891,7 @@ mod tests {
 
         assert_eq!(frame.len(), 64 * 64 * 4);
         let (pixels, remainder) = frame.as_chunks::<4>();
-        assert!(remainder.is_empty());
+        assert_eq!(remainder, [] as [u8; 0]);
         assert!(pixels.iter().all(|pixel| pixel[3] == 255));
         Ok(())
     }

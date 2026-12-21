@@ -36,7 +36,7 @@ trap 'rm -f "$block_file" "$out_file"' EXIT
 
 {
   echo '```bash'
-  echo 'sudo pacman -S --needed --noconfirm \'
+  echo "sudo pacman -S --needed --noconfirm \\"
 
   i=0
   total=${#packages[@]}

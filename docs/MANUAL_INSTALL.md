@@ -9,11 +9,13 @@ stale.
 ## Normal installation
 
 Start from a basic, networked Arch Linux installation and run this as a normal
-user, not root:
+user, not root. This downloads the bootstrap asset from Genoa's current stable
+GitHub Release, which then clones that exact release tag:
 
 ```bash
 cd ~
-curl -LO https://raw.githubusercontent.com/Mccalabrese/Genoa/main/bootstrap.sh
+curl --fail --location --remote-name \
+  https://github.com/Mccalabrese/Genoa/releases/latest/download/bootstrap.sh
 chmod +x bootstrap.sh
 ./bootstrap.sh
 ```
@@ -23,9 +25,102 @@ prerequisites, clones Genoa to `~/Genoa` when needed, and builds the
 interactive installer. The installer uses `sudo` only for the actions that
 need it.
 
-Graphics changes can require a reboot. When the installer asks for one, reboot
-and run the same bootstrap command again to continue; do not try to manually
-reproduce a partial driver migration.
+This is the convenient path and does not independently verify Genoa's signing
+key. For a release candidate, use its explicit tag asset URL instead, for
+example
+`https://github.com/Mccalabrese/Genoa/releases/download/genoa-vX.Y.Z-rcN/bootstrap.sh`.
+
+Graphics changes can require a reboot. If the installer asks for one during a
+normal installation, reboot and re-run `cd ~ && ./bootstrap.sh` to continue;
+do not try to manually reproduce a partial driver migration.
+
+## Verified installation
+
+For a cryptographic verification of the full source snapshot, use a signed
+`genoa-v*` tag rather than verifying only the standalone bootstrap script.
+
+To begin the install on the first pass:
+
+```bash
+(
+    set -e
+    # Select the exact release before running.
+    TAG="genoa-vX.Y.Z"
+    REPO_URL="https://github.com/Mccalabrese/Genoa.git"
+    EXPECTED_FINGERPRINT="744CD469098D940E32A519F44E957FACF379B7A8"
+    if [[ ! "$TAG" =~ ^genoa-v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
+        echo "Invalid Genoa release tag: $TAG" >&2
+        exit 1
+    fi
+    sudo pacman -S --needed git gnupg
+    git ls-remote --exit-code --tags "$REPO_URL" "refs/tags/$TAG" >/dev/null
+    cd ~
+    git clone --no-checkout "$REPO_URL" Genoa
+    cd Genoa
+    REF="refs/tags/$TAG"
+    (
+        set -e -o pipefail
+        GNUPGHOME="$(mktemp -d)"
+        trap 'rm -rf -- "$GNUPGHOME"' EXIT
+        export GNUPGHOME
+        chmod 700 "$GNUPGHOME"
+        git show "$REF:genoa-pubkey.asc" | \
+            gpg --batch --no-autostart --import
+        KEYRING_KEYS="$(gpg --batch --no-autostart \
+            --with-colons --list-keys)"
+        if ! printf '%s\n' "$KEYRING_KEYS" | awk -F: \
+            -v expected="$EXPECTED_FINGERPRINT" '
+            $1 == "pub" {
+                pub_count++
+                awaiting_primary_fpr = 1
+                next
+            }
+            $1 == "sub" {
+                awaiting_primary_fpr = 0
+                next
+            }
+            $1 == "fpr" && awaiting_primary_fpr {
+                primary_fpr = $10
+                awaiting_primary_fpr = 0
+            }
+            END {
+                exit !(pub_count == 1 && primary_fpr == expected)
+            }
+        '; then
+            echo "Genoa release-key fingerprint mismatch; refusing to continue." >&2
+            exit 1
+        fi
+        echo "Genoa release key verified."
+        if ! VERIFIED_TAG="$(git -c gpg.minTrustLevel=undefined \
+            verify-tag --format='%(tag)' "$REF")"; then
+            echo "Release signature verification failed; refusing to continue." >&2
+            exit 1
+        fi
+        if [[ "$VERIFIED_TAG" != "$TAG" ]]; then
+            echo "Signed tag name mismatch; refusing to continue." >&2
+            exit 1
+        fi
+        echo "Genoa release signature and tag name verified."
+    )
+    git switch --detach "$REF"
+    echo "Starting verified Genoa installation..."
+    ./bootstrap.sh
+)
+```
+
+After any reboot during a verified installation, resume from the verified
+checkout instead of re-cloning:
+
+```bash
+cd ~/Genoa
+./bootstrap.sh
+```
+
+The hard check above requires the fingerprint to be exactly
+`744C D469 098D 940E 32A5 19F4 4E95 7FAC F379 B7A8`. Obtain the fingerprint
+from a source independent of the GitHub repository, such as a maintainer or a
+signed project announcement, before treating the verification as a trust
+decision.
 
 ## Building the installer from an existing checkout
 
@@ -36,7 +131,7 @@ it from a normal user session:
 cd ~/Genoa
 sudo pacman -Syu --needed base-devel rustup git pkgconf wget curl ca-certificates
 rustup default stable
-REPO_ROOT="$PWD" cargo run --release --manifest-path sysScripts/install-wizard/Cargo.toml
+REPO_ROOT="$PWD" cargo run --release --locked --manifest-path sysScripts/install-wizard/Cargo.toml
 ```
 
 The installer is the source of truth for the base package set, hardware
