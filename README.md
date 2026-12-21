@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="logo.svg" width="200" height="200" alt="Genoa logo">
+  <img src="https://raw.githubusercontent.com/Mccalabrese/Genoa/main/logo.svg" width="200" height="200" alt="Genoa logo">
 </p>
 
 <h1 align="center">Genoa</h1>
@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License"></a>
+  <a href="https://github.com/Mccalabrese/Genoa/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License"></a>
   <a href="https://archlinux.org/"><img src="https://img.shields.io/badge/Arch%20Linux-1793D1?logo=arch-linux&logoColor=white" alt="Arch Linux"></a>
   <a href="https://wayland.freedesktop.org/"><img src="https://img.shields.io/badge/Wayland-34BE5B?logo=wayland&logoColor=white" alt="Wayland"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-000000?logo=rust&logoColor=white" alt="Rust"></a>

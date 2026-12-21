@@ -86,6 +86,7 @@ const apps = [
         role="tab"
         class:list={['app-tab', { 'is-active': i === 0 }]}
         aria-selected={i === 0 ? 'true' : 'false'}
+        tabindex={i === 0 ? 0 : -1}
         aria-controls={`app-panel-${app.id}`}
         id={`app-tab-${app.id}`}
         data-tab-index={i}
@@ -128,17 +129,49 @@ const apps = [
     const tabs = root.querySelectorAll<HTMLButtonElement>('[data-tab-index]');
     const panels = root.querySelectorAll<HTMLElement>('[data-panel-index]');
 
+    const activateTab = (idx: string, moveFocus = false) => {
+      tabs.forEach((tab) => {
+        const active = tab.dataset.tabIndex === idx;
+        tab.classList.toggle('is-active', active);
+        tab.setAttribute('aria-selected', String(active));
+        tab.tabIndex = active ? 0 : -1;
+        if (active && moveFocus) tab.focus();
+      });
+      panels.forEach((panel) => {
+        panel.hidden = panel.dataset.panelIndex !== idx;
+      });
+    };
+
     tabs.forEach((tab) => {
       tab.addEventListener('click', () => {
-        const idx = tab.dataset.tabIndex;
-        tabs.forEach((t) => {
-          const active = t.dataset.tabIndex === idx;
-          t.classList.toggle('is-active', active);
-          t.setAttribute('aria-selected', String(active));
-        });
-        panels.forEach((p) => {
-          p.hidden = p.dataset.panelIndex !== idx;
-        });
+        activateTab(tab.dataset.tabIndex ?? '0');
+      });
+
+      tab.addEventListener('keydown', (event) => {
+        const currentIndex = Number(tab.dataset.tabIndex);
+        let nextIndex = currentIndex;
+
+        switch (event.key) {
+          case 'ArrowRight':
+          case 'ArrowDown':
+            nextIndex = (currentIndex + 1) % tabs.length;
+            break;
+          case 'ArrowLeft':
+          case 'ArrowUp':
+            nextIndex = (currentIndex - 1 + tabs.length) % tabs.length;
+            break;
+          case 'Home':
+            nextIndex = 0;
+            break;
+          case 'End':
+            nextIndex = tabs.length - 1;
+            break;
+          default:
+            return;
+        }
+
+        event.preventDefault();
+        activateTab(String(nextIndex), true);
       });
     });
   }
