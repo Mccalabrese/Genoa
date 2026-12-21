@@ -90,30 +90,28 @@ echo "==> 2. bootstrap.sh unit tests"
 # shellcheck source=/dev/null
 source "$ROOT_DIR/bootstrap.sh"
 
-# Test tag placeholder & regex resolution
-assert_ok "unstamped placeholder resolves to empty" bash -c '
-  source "$1"
-  GENOA_RELEASE_TAG="__GENOA_RELEASE_TAG__"
-  resolve_release_tag && [[ -z "$GENOA_RELEASE_TAG" ]]
-' _ "$ROOT_DIR/bootstrap.sh"
+# shellcheck disable=SC2329
+test_resolve_tag() {
+  local GENOA_RELEASE_TAG="$1"
+  local expected="${2-}"
 
-assert_ok "valid stable tag resolves" bash -c '
-  source "$1"
-  GENOA_RELEASE_TAG="genoa-v1.2.3"
-  resolve_release_tag && [[ "$GENOA_RELEASE_TAG" == "genoa-v1.2.3" ]]
-' _ "$ROOT_DIR/bootstrap.sh"
+  resolve_release_tag 2>/dev/null || return 1
+  if [[ $# -ge 2 ]]; then
+    [[ "$GENOA_RELEASE_TAG" == "$expected" ]]
+  fi
+}
 
-assert_ok "valid RC tag resolves" bash -c '
-  source "$1"
-  GENOA_RELEASE_TAG="genoa-v1.2.3-rc2"
-  resolve_release_tag
-' _ "$ROOT_DIR/bootstrap.sh"
+assert_ok "unstamped placeholder resolves to empty" \
+  test_resolve_tag "__GENOA_RELEASE_TAG__" ""
 
-assert_fail "rejects non-RC prerelease suffix" bash -c '
-  source "$1"
-  GENOA_RELEASE_TAG="genoa-v1.2.3-beta1"
-  resolve_release_tag 2>/dev/null
-' _ "$ROOT_DIR/bootstrap.sh"
+assert_ok "valid stable tag resolves" \
+  test_resolve_tag "genoa-v1.2.3" "genoa-v1.2.3"
+
+assert_ok "valid RC tag resolves" \
+  test_resolve_tag "genoa-v1.2.3-rc2"
+
+assert_fail "rejects non-RC prerelease suffix" \
+  test_resolve_tag "genoa-v1.2.3-beta1"
 
 # Test checkout_is_clean_release_tag & checkout_matches_release
 REPO_A="$TMP_ROOT/repo-a"
@@ -224,14 +222,25 @@ GNUPGHOME="$TEST_GNUPG" git -C "$REPO_GPG" tag -s -u "$PRIMARY_FPR" genoa-v2.0.0
 # Render from a different working directory using a relative output path
 OUT_DIR="$TMP_ROOT/out"
 mkdir -p "$OUT_DIR"
-assert_ok "renders valid signed tag via relative output path" bash -c '
-  cd "$1"
-  "$2/scripts/render-release-bootstrap.sh" genoa-v2.0.0 ./bootstrap.sh >/dev/null
-' _ "$OUT_DIR" "$REPO_GPG"
+# shellcheck disable=SC2329
+render_relative_bootstrap() {
+  (
+    cd "$OUT_DIR" || exit 1
+    "$REPO_GPG/scripts/render-release-bootstrap.sh" genoa-v2.0.0 ./bootstrap.sh >/dev/null
+  )
+}
 
-assert_ok "rendered bootstrap embeds exact tag and removes placeholder" bash -c '
-  grep -qF "GENOA_RELEASE_TAG=\"genoa-v2.0.0\"" "$1" && ! grep -qF "__GENOA_RELEASE_TAG__" "$1"
-' _ "$OUT_DIR/bootstrap.sh"
+# shellcheck disable=SC2329
+rendered_bootstrap_has_exact_tag() {
+  grep -qF 'GENOA_RELEASE_TAG="genoa-v2.0.0"' "$OUT_DIR/bootstrap.sh" \
+    && ! grep -qF '__GENOA_RELEASE_TAG__' "$OUT_DIR/bootstrap.sh"
+}
+
+assert_ok "renders valid signed tag via relative output path" \
+  render_relative_bootstrap
+
+assert_ok "rendered bootstrap embeds exact tag and removes placeholder" \
+  rendered_bootstrap_has_exact_tag
 
 assert_fail "refuses to overwrite existing output file" \
   "$REPO_GPG/scripts/render-release-bootstrap.sh" genoa-v2.0.0 "$OUT_DIR/bootstrap.sh" 2>/dev/null
