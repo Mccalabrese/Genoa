@@ -13,6 +13,7 @@ export default defineConfig({
       title: 'Genoa',
       description:
         'Lean, security-conscious Rust tooling for a maintainable Arch Linux desktop.',
+      customCss: ['./src/styles/custom.css'],
       social: [
         { icon: 'github', label: 'GitHub', href: 'https://github.com/Mccalabrese/Genoa' },
       ],
