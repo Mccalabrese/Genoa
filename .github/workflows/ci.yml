@@ -57,9 +57,21 @@ jobs:
             wayland-protocols \
             libxkbcommon \
             dbus \
-            sqlite
+            sqlite \
+            curl
           rustup default stable
           rustup component add rustfmt clippy
+      
+      - name: Install Clepsydre Arch package
+        run: |
+          set -euo pipefail
+          PKG_URL="https://github.com/Mccalabrese/Genoa/releases/download/v0.2.0/clepsydre-git-r.head-2-x86_64.pkg.tar.zst"
+          PKG_SHA256="3676fbf63c049f0989486ac586c803907682d2cd5f7141c93ce5a81e2d4fec4f"
+          PKG_FILE="/tmp/clepsydre-git-r.head-2-x86_64.pkg.tar.zst"
+          curl --fail --location --silent --show-error --output "$PKG_FILE" "$PKG_URL"
+          printf '%s  %s\n' "$PKG_SHA256" "$PKG_FILE" | sha256sum -c -
+          pacman -U --noconfirm "$PKG_FILE"
+          rm -f -- "$PKG_FILE"
 
       - name: Checkout repository
         uses: actions/checkout@v4
