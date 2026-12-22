@@ -32,9 +32,11 @@ tags.
 ## Create the quick-install asset
 
 After the tag exists locally, render its standalone bootstrap asset. The
-renderer reads `bootstrap.sh` from the tag itself, embeds that exact tag name,
-verifies the tag against Genoa's pinned release fingerprint, and refuses to
-overwrite an existing output file:
+renderer reads `bootstrap.sh` from the tag itself, embeds that exact tag name
+and the tag's peeled 40-character commit SHA, verifies the tag against Genoa's
+pinned release fingerprint, and refuses to overwrite an existing output file.
+The SHA is derived automatically during rendering; maintainers do not enter it
+by hand:
 
 ```bash
 mkdir -p /tmp/genoa-release
@@ -55,8 +57,10 @@ asset must be produced only after its signed tag exists.
 ## Verification model
 
 The quick asset is intentionally convenient, not independently verified. It
-checks out the exact tag it embeds, so it cannot silently fall through to
-whatever is currently on `main`.
+fetches only the embedded `refs/tags/<tag>`, checks that the tag resolves to
+the embedded commit SHA, and checks out that commit. This prevents a moved tag
+or same-named branch from silently selecting different source, while the
+bootstrap asset itself still has no independent signature verification.
 
 The verified installation path imports `genoa-pubkey.asc`, checks the published
 fingerprint through an independent channel, and uses `git verify-tag` before

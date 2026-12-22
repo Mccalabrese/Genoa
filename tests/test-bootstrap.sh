@@ -102,25 +102,34 @@ assert_ok "entry-point and helper scripts are executable (100755)" check_scripts
 # shellcheck disable=SC2329
 test_resolve_tag() {
   local GENOA_RELEASE_TAG="$1"
-  local expected="${2-}"
+  local GENOA_RELEASE_COMMIT="$2"
+  local expected_tag="${3-}"
+  local expected_commit="${4-}"
 
-  resolve_release_tag 2>/dev/null || return 1
-  if [[ $# -ge 2 ]]; then
-    [[ "$GENOA_RELEASE_TAG" == "$expected" ]]
+  resolve_release_metadata 2>/dev/null || return 1
+  if [[ $# -ge 3 ]]; then
+    [[ "$GENOA_RELEASE_TAG" == "$expected_tag" && "$GENOA_RELEASE_COMMIT" == "$expected_commit" ]]
   fi
 }
 
 assert_ok "unstamped placeholder resolves to empty" \
-  test_resolve_tag "__GENOA_RELEASE_TAG__" ""
+  test_resolve_metadata "__GENOA_RELEASE_TAG__" "__GENOA_RELEASE_COMMIT__" "" ""
 
 assert_ok "valid stable tag resolves" \
-  test_resolve_tag "genoa-v1.2.3" "genoa-v1.2.3"
+  test_resolve_metadata "genoa-v1.2.3" "0123456789abcdef0123456789abcdef01234567" \
+    "genoa-v1.2.3" "0123456789abcdef0123456789abcdef01234567"
 
 assert_ok "valid RC tag resolves" \
-  test_resolve_tag "genoa-v1.2.3-rc2"
+  test_resolve_metadata "genoa-v1.2.3-rc2" "0123456789abcdef0123456789abcdef01234567"
 
 assert_fail "rejects non-RC prerelease suffix" \
-  test_resolve_tag "genoa-v1.2.3-beta1"
+  test_resolve_metadata "genoa-v1.2.3-beta1" "0123456789abcdef0123456789abcdef01234567"
+
+assert_fail "rejects half-stamped release metadata" \
+  test_resolve_metadata "genoa-v1.2.3" "__GENOA_RELEASE_COMMIT__"
+
+assert_fail "rejects invalid release commit" \
+  test_resolve_metadata "genoa-v1.2.3" "not-a-commit"
 
 # Test checkout_is_clean_release_tag & checkout_matches_release
 REPO_A="$TMP_ROOT/repo-a"
@@ -132,6 +141,7 @@ assert_ok "clean annotated release tag passes" \
 
 # shellcheck disable=SC2034
 GENOA_RELEASE_TAG="genoa-v1.0.0"
+GENOA_RELEASE_COMMIT="$(git -C "$REPO_A" rev-parse HEAD)"
 assert_ok "stamped release matches clean tagged checkout" \
   checkout_matches_release "$REPO_A"
 
@@ -151,6 +161,46 @@ assert_fail "commit ahead of tag fails checkout_is_clean_release_tag" \
   checkout_is_clean_release_tag "$REPO_A"
 assert_fail "commit ahead of tag fails checkout_matches_release" \
   checkout_matches_release "$REPO_A"
+
+# A local tag cannot spoof a checkout at a different commit.
+git -C "$REPO_A" tag -f genoa-v1.0.0 HEAD >/dev/null
+assert_fail "local tag cannot spoof stamped commit" \
+  checkout_matches_release "$REPO_A"
+
+# Test the staged release clone against a local origin, including mismatch cleanup.
+REPO_PIN_SOURCE="$TMP_ROOT/repo-pin-source"
+make_git_repo "$REPO_PIN_SOURCE"
+git -C "$REPO_PIN_SOURCE" tag -a genoa-v3.0.0 -m "release 3.0.0"
+GENOA_RELEASE_TAG="genoa-v3.0.0"
+GENOA_RELEASE_COMMIT="$(git -C "$REPO_PIN_SOURCE" rev-parse HEAD)"
+# shellcheck disable=SC2034 # clone_pinned_release reads this sourced-script global.
+NEW_REPO_URL="$REPO_PIN_SOURCE"
+CLONE_PARENT="$TMP_ROOT/clone-tests"
+mkdir -p "$CLONE_PARENT"
+ORIGINAL_PWD="$PWD"
+cd "$CLONE_PARENT"
+
+test_clone_commit_matches() {
+  [ -d "Genoa-matching/sysScripts/install-wizard" ] \
+    && [ "$(git -C Genoa-matching rev-parse HEAD)" = "$GENOA_RELEASE_COMMIT" ]
+}
+
+test_failed_clone_cleans_staging() {
+  [ ! -e "Genoa-mismatch" ] \
+    && [ -z "$(find . -maxdepth 1 -type d -name '.genoa-bootstrap.*' -print -quit)" ]
+}
+
+assert_ok "staged clone accepts matching pinned tag" \
+  clone_pinned_release "Genoa-matching"
+assert_ok "matching staged clone checks out pinned commit" \
+  test_clone_commit_matches
+
+GENOA_RELEASE_COMMIT="0000000000000000000000000000000000000000"
+assert_fail "staged clone rejects mismatched tag commit" \
+  clone_pinned_release "Genoa-mismatch"
+assert_ok "mismatched staged clone cleans up staging directory" \
+  test_failed_clone_cleans_staging
+cd "$ORIGINAL_PWD"
 
 # Lightweight (unsigned) tag must fail checkout_is_clean_release_tag
 git -C "$REPO_A" tag genoa-v1.0.1
@@ -242,7 +292,8 @@ render_relative_bootstrap() {
 # shellcheck disable=SC2329
 rendered_bootstrap_has_exact_tag() {
   grep -qF 'GENOA_RELEASE_TAG="genoa-v2.0.0"' "$OUT_DIR/bootstrap.sh" \
-    && ! grep -qF '__GENOA_RELEASE_TAG__' "$OUT_DIR/bootstrap.sh"
+    && grep -qE 'GENOA_RELEASE_COMMIT="[0-9a-f]{40}"' "$OUT_DIR/bootstrap.sh" \
+    && ! grep -qE '__GENOA_RELEASE_(TAG|COMMIT)__' "$OUT_DIR/bootstrap.sh"
 }
 
 assert_ok "renders valid signed tag via relative output path" \
