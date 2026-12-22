@@ -91,6 +91,15 @@ echo "==> 2. bootstrap.sh unit tests"
 source "$ROOT_DIR/bootstrap.sh"
 
 # shellcheck disable=SC2329
+check_scripts_executable() {
+  local f
+  for f in bootstrap.sh sidebar-toggle scripts/*.sh tests/test-bootstrap.sh; do
+    [[ -x "$ROOT_DIR/$f" ]] || { echo "Not executable: $f" >&2; return 1; }
+  done
+}
+assert_ok "entry-point and helper scripts are executable (100755)" check_scripts_executable
+
+# shellcheck disable=SC2329
 test_resolve_metadata() {
   local GENOA_RELEASE_TAG="$1"
   local GENOA_RELEASE_COMMIT="$2"
