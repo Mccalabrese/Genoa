@@ -95,14 +95,12 @@ struct LegacyLuksRoot<'a> {
 }
 
 /// Configures essential system services and settings, including mkinitcpio sanitation, enabling
-/// geoclue/bluetooth/bolt, enabling Pacman cache cleanup, and
+/// bluetooth, enabling Pacman cache cleanup, and
 /// configuring logind. This function is idempotent and can be safely run multiple times
 /// without causing issues.
 pub fn configure_system(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::io::Error> {
     sanitize_mkinitcpio(sys)?;
-    sys.run_cmd("sudo", &["systemctl", "enable", "geoclue.service"])?;
     sys.run_cmd("sudo", &["systemctl", "enable", "bluetooth.service"])?;
-    sys.run_cmd("sudo", &["systemctl", "enable", "bolt.service"])?;
     // Prevent Pacman from eating the entire hard drive over time
     println!("   🧹 Enabling automated Pacman cache cleanup...");
     sys.run_cmd("sudo", &["systemctl", "enable", "--now", "paccache.timer"])?;
