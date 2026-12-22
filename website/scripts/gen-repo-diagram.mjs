@@ -123,7 +123,7 @@ function escapeMermaid(text) {
 }
 
 function escapeMdCell(text) {
-  return text.replace(/\|/g, '\\|');
+  return text.replace(/\\/g, '\\\\').replace(/\|/g, '\\|');
 }
 
 // 1. Discover and classify every crate in sysScripts/
