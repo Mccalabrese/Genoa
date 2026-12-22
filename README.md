@@ -91,7 +91,11 @@ steps.
 Start from a basic, networked Arch Linux installation. The quick installer
 downloads the bootstrap asset from Genoa's current stable GitHub Release. It
 installs the build prerequisites, clones that release to `~/Genoa`, and opens
-the interactive installer:
+the interactive installer. The generated bootstrap asset embeds the release
+tag's peeled commit SHA and checks it after fetching the tag, so no commit hash
+needs to be supplied during installation. On a fresh install, it stages the
+checkout and verifies the SHA before checking out source. If `~/Genoa` already
+exists at a different commit, bootstrap asks before using it:
 
 ```bash
 cd ~
@@ -104,9 +108,11 @@ chmod +x bootstrap.sh
 The installer may install graphics drivers and request a reboot. Re-run the
 same bootstrap command afterward to continue.
 
-This is the convenient installation path, not a cryptographic verification
-step. It follows the stable release selected by GitHub; release candidates use
-their explicit tag asset URL instead. For an RC, use
+This is the convenient installation path, not an independent cryptographic
+verification step for the downloaded bootstrap asset. It follows the stable
+release selected by GitHub and checks the fetched source against the commit
+embedded in that asset; release candidates use their explicit tag asset URL
+instead. For an RC, use
 `https://github.com/Mccalabrese/Genoa/releases/download/genoa-vX.Y.Z-rcN/bootstrap.sh`.
 
 ### Verified installation
