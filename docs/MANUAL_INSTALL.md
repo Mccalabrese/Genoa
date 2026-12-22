@@ -10,6 +10,8 @@ For hardware-specific background, read [Hardware support](HARDWARE.md) and [Powe
 
 Use the [verified installation instructions](INSTALL.md#verified-installation) to select and verify a signed Genoa release tag. Continue from the checked-out release as your normal user:
 
+For the separate quick-install asset, the release renderer automatically embeds the signed tag's peeled commit SHA and bootstrap verifies the fetched source against it. No one needs to copy a commit hash into an install command.
+
 ```bash
 cd ~/Genoa
 ```

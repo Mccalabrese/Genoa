@@ -10,7 +10,13 @@ stale.
 
 Start from a basic, networked Arch Linux installation and run this as a normal
 user, not root. This downloads the bootstrap asset from Genoa's current stable
-GitHub Release, which then clones that exact release tag:
+GitHub Release. The generated bootstrap asset embeds both the release tag and
+its peeled 40-character commit SHA. It fetches the tag from `refs/tags/`, checks
+that it resolves to the embedded commit, and only then checks out the source.
+The release process fills in the SHA automatically; installers do not need to
+look it up or paste it. On a fresh install, bootstrap verifies the SHA in a
+staging checkout before checking out source. If `~/Genoa` already exists and
+does not match the embedded commit, bootstrap asks before using that checkout:
 
 ```bash
 cd ~
@@ -25,8 +31,10 @@ prerequisites, clones Genoa to `~/Genoa` when needed, and builds the
 interactive installer. The installer uses `sudo` only for the actions that
 need it.
 
-This is the convenient path and does not independently verify Genoa's signing
-key. For a release candidate, use its explicit tag asset URL instead, for
+This is the convenient path and does not independently verify the downloaded
+bootstrap asset's signing key. The embedded commit check detects a tag that
+now resolves to a different commit, but it does not authenticate the asset
+itself. For a release candidate, use its explicit tag asset URL instead, for
 example
 `https://github.com/Mccalabrese/Genoa/releases/download/genoa-vX.Y.Z-rcN/bootstrap.sh`.
 

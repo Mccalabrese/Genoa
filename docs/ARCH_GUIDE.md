@@ -91,6 +91,8 @@ After installation and reboot, you should arrive at the basic Sway desktop. Pres
 
 Paste the following block into the terminal. Before running it, replace `genoa-vX.Y.Z` with the Genoa release tag you want to install, in the form shown by the validation rule in the script. The script checks the tag, verifies the release signing key and tag signature, and then starts `bootstrap.sh` from the verified checkout.
 
+The quick-install release asset also embeds the signed tag's peeled commit SHA automatically and verifies that fetched source against it. No commit hash is entered by hand; the signed-tag procedure below independently verifies the source tree.
+
 ```bash
 set -e
 TAG="genoa-vX.Y.Z"
