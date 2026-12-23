@@ -1,0 +1,99 @@
+---
+import DocsHeader from '@astrojs/starlight/components/Header.astro';
+import Search from '@astrojs/starlight/components/Search.astro';
+import SiteTitle from '@astrojs/starlight/components/SiteTitle.astro';
+import { Icon } from '@astrojs/starlight/components';
+import { Menu, X } from '@lucide/astro';
+
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const links = [
+  ['Desktops', '#desktops'],
+  ['Tools', '#tools'],
+  ['Docs', '#docs'],
+  ['Contribute', `${base}/contributing/`],
+];
+---
+
+{Astro.locals.starlightRoute.entry.data.hero ? (
+  <div class="home-nav wrap">
+    <SiteTitle />
+    <nav aria-label="Main navigation" id="home-links">
+      {links.map(([text, href]) => <a href={href}>{text}</a>)}
+    </nav>
+    <div class="utilities">
+      <Search />
+      <a href="https://github.com/Mccalabrese/Genoa" aria-label="Genoa on GitHub">
+        <Icon name="github" size="1.35rem" /> <span>GitHub</span>
+      </a>
+      <button type="button" aria-label="Navigation" aria-controls="home-links" aria-expanded="false">
+        <Menu /><X />
+      </button>
+    </div>
+  </div>
+) : <DocsHeader />}
+
+<script>
+  const toggle = document.querySelector<HTMLButtonElement>('[aria-controls="home-links"]');
+  const nav = document.getElementById('home-links');
+  if (toggle && nav) {
+    const close = () => toggle.setAttribute('aria-expanded', 'false');
+    toggle.addEventListener('click', () => {
+      if (toggle.getAttribute('aria-expanded') === 'true') return close();
+      toggle.setAttribute('aria-expanded', 'true');
+      nav.querySelector('a')?.focus();
+    });
+    nav.addEventListener('click', close);
+    document.addEventListener('click', (event) => {
+      if (event.target instanceof Node && !nav.contains(event.target) && !toggle.contains(event.target)) close();
+    });
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && toggle.getAttribute('aria-expanded') === 'true') {
+        close();
+        toggle.focus();
+      }
+    });
+  }
+</script>
+
+<style>
+  .home-nav, nav, .utilities, a, button {
+    display: flex;
+    align-items: center;
+  }
+  .home-nav {
+    height: 100%;
+    justify-content: space-between;
+    gap: 2rem;
+    color: var(--paper);
+    font-size: .94rem;
+    font-weight: 600;
+  }
+  nav { gap: clamp(1.5rem, 3vw, 3rem); }
+  a { text-decoration: none; color: inherit; gap: .6rem; }
+  a:hover { color: var(--orange); }
+  .utilities { gap: 1.35rem; }
+  .utilities > a { border-left: 1px solid #ffffff36; padding-left: 1.35rem; }
+  .utilities :global(button[data-open-modal]) {
+    width: auto; height: auto; padding: .3rem; color: var(--paper); background: none; border: none;
+  }
+  .utilities :global(button[data-open-modal] svg) { font-size: 1.28rem; }
+  .utilities :global(button[data-open-modal] :is(kbd, span)) { display: none; }
+  button { display: none; border: 0; padding: .4rem; background: none; color: inherit; }
+  @media (max-width: 48rem) {
+    .home-nav { gap: .5rem; }
+    nav {
+      display: none;
+      position: absolute;
+      inset: 100% 0 auto;
+      padding: 1.5rem;
+      background: var(--night);
+      flex-direction: column;
+      box-shadow: 0 1rem 2rem #0004;
+    }
+    .home-nav:has([aria-expanded=true]) nav, button { display: flex; }
+    .utilities { gap: clamp(.35rem, 2vw, .85rem); }
+    .utilities > a { border: none; padding: .35rem; }
+    a span, button[aria-expanded=false] :global(svg:last-child),
+    button[aria-expanded=true] :global(svg:first-child) { display: none; }
+  }
+</style>

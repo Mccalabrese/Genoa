@@ -8,6 +8,7 @@
     "dev": "astro dev",
     "prebuild": "npm run sync",
     "build": "astro build",
+    "postbuild": "node scripts/check-site.mjs",
     "preview": "astro preview",
     "astro": "astro"
   },
@@ -16,10 +17,14 @@
   },
   "dependencies": {
     "@astrojs/starlight": "^0.43.3",
+    "@fontsource-variable/fraunces": "^5.3.2",
+    "@fontsource-variable/manrope": "^5.3.2",
+    "@lucide/astro": "^1.95.0",
     "astro": "^7.3.6",
     "astro-mermaid": "^2.2.2",
     "mermaid": "^12.4.1",
     "sharp": "^0.35.3",
+    "smol-toml": "^1.9.1",
     "starlight-llms-txt": "^0.12.0"
   }
 }

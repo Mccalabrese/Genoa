@@ -11,6 +11,11 @@ export default defineConfig({
     mermaid({ autoTheme: true }),
     starlight({
       title: 'Genoa',
+      logo: { src: './src/assets/logo.svg', alt: '' },
+      components: {
+        Header: './src/components/Header.astro',
+        Hero: './src/components/Hero.astro',
+      },
       description:
         'Lean, security-conscious Rust tooling for a maintainable Arch Linux desktop.',
       customCss: ['./src/styles/custom.css'],
@@ -19,6 +24,7 @@ export default defineConfig({
       ],
       plugins: [starlightLlmsTxt()],
       sidebar: [
+        { label: 'Home', link: '/' },
         { label: 'About Genoa', slug: 'about' },
         {
           label: 'Getting Started',

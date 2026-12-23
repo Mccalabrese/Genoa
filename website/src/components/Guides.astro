@@ -1,0 +1,56 @@
+---
+import { ArrowRight, ArrowUpRight, BookOpen, Cpu, RefreshCw, Terminal, GitPullRequest, Laptop } from '@lucide/astro';
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const guides = [
+  ['New to Arch Linux', 'start/new-to-arch', BookOpen],
+  ['Install Genoa', 'start/install', Laptop],
+  ['Manual installation', 'reference/manual-install', Terminal],
+  ['Hardware and graphics', 'reference/hardware', Cpu],
+  ['Updates and releases', 'reference/updates', RefreshCw],
+  ['Contribute to Genoa', 'contributing', GitPullRequest],
+] as const;
+---
+
+<div class="guides">
+  <section id="docs" class="wrap section">
+    <div>
+      <p class="eyebrow">Documentation</p>
+      <h2>Getting started</h2>
+      <p>Genoa starts with a working Arch installation. Check the hardware guide before making changes to a machine you rely on.</p>
+    </div>
+    <div class="links">
+      {guides.map(([text, slug, Icon]) => (
+        <a href={`${base}/${slug}/`}><Icon size={21} />{text}<ArrowRight size={18} /></a>
+      ))}
+    </div>
+  </section>
+  <footer class="wrap">
+    <span>Genoa</span>
+    <a href={`${base}/about/`}>About</a>
+    <a href={`${base}/about/#support-the-project`}>Support the project</a>
+    <a href="https://github.com/Mccalabrese/Genoa">GitHub <ArrowUpRight size={16} /></a>
+  </footer>
+</div>
+
+<style>
+  .guides { background: var(--night); color: var(--paper); }
+  section { display: grid; grid-template-columns: 1fr 1.2fr; gap: 9%; }
+  .guides .eyebrow { color: var(--orange); }
+  h2 + p { margin-top: 1.2rem; color: #bdcbcd; max-width: 26rem; line-height: 1.7; }
+  a { display: flex; align-items: center; gap: .4rem; text-decoration: none; }
+  a:hover { color: var(--orange); }
+  .links a { padding-block: 1rem; gap: 1rem; font-weight: 620; border-bottom: 1px solid #ffffff2b; }
+  .links a:first-child { border-top: 1px solid #ffffff2b; }
+  .links a :global(svg:first-child) { color: var(--orange); }
+  .links a :global(svg:last-child) { margin-left: auto; }
+  footer {
+    display: flex; align-items: center; gap: 2rem; padding: 2rem 0; border-top: 1px solid #ffffff2b;
+    font-size: .9rem; flex-wrap: wrap;
+  }
+  span { margin-right: auto; font: 530 1.7rem var(--display); letter-spacing: -.04em; }
+  @media (max-width: 48rem) {
+    section { grid-template-columns: 1fr; gap: 2rem; }
+    footer { gap: 1rem; }
+    span { width: 100%; }
+  }
+</style>

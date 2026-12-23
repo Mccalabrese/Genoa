@@ -9,6 +9,9 @@ on:
       - 'docs/**'
       - 'screenshots/**'
       - 'sysScripts/*/Cargo.toml'
+      - 'sysScripts/*/src/main.rs'
+      - 'sysScripts/*/src/bin/**'
+      - 'sysScripts/*/*.service'
       - '.github/workflows/deploy-site.yml'
   workflow_dispatch:
 
@@ -25,6 +28,16 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      - name: Check Pages publishing source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          source_type=$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq .build_type)
+          if [ "$source_type" != workflow ]; then
+            echo "::error::Set Settings > Pages > Build and deployment > Source to GitHub Actions. Branch publishing can replace Astro with the repository README."
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v7
 
