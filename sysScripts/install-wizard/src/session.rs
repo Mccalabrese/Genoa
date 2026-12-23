@@ -170,6 +170,9 @@ pub fn configure_quiet_boot(sys: &impl CmdExecutor) -> Result<(), std::io::Error
         if modified || !active_kernel_has_quiet_parameter(sys) {
             println!("   🏗️  Rebuilding boot image with the updated command line...");
             if let Err(build_error) = crate::kernel::rebuild_all(sys) {
+                if build_error.recovery == crate::kernel::RecoveryState::RecoveryFailed {
+                    return Err(build_error.into());
+                }
                 // If the running kernel already has "quiet", leaving the edit
                 // in place would hide a failed rebuild on the next pass.
                 if modified {

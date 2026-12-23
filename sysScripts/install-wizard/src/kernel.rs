@@ -340,21 +340,7 @@ mod tests {
 
     fn mock_image(env: &MockEnv, image: &str, kind: &str) {
         let (dir, file) = image.rsplit_once('/').unwrap();
-        mock_output(
-            env,
-            "sudo",
-            &[
-                "/usr/bin/find",
-                dir,
-                "-maxdepth",
-                "1",
-                "-iname",
-                file,
-                "-printf",
-                "%y",
-            ],
-            kind,
-        );
+        mock_output(env, "sudo", &rollback::image_query(dir, file), kind);
         mock_output(
             env,
             "sudo",
@@ -863,6 +849,34 @@ mod tests {
     }
 
     #[test]
+    fn quiet_boot_stops_writing_after_image_recovery_fails() {
+        let env = secure_env();
+        let path = "/boot/EFI/Linux/zen.efi";
+        let backup = "/var/tmp/genoa-zen.efi.1234567890";
+        mock_uki(&env, "linux-zen", path);
+        env.mock_files
+            .borrow_mut()
+            .insert("/etc/kernel/cmdline".into(), "rw\n".into());
+        mock_output(&env, "sudo", &["sbctl", "verify", "--json", path], "[]");
+        env.failing_commands.borrow_mut().insert((
+            "sudo".into(),
+            ["/usr/bin/cp", "-T", "--", backup, path]
+                .map(String::from)
+                .into(),
+        ));
+        let error = crate::session::configure_quiet_boot(&env).unwrap_err();
+        assert!(error.to_string().contains(backup));
+        assert_eq!(
+            env.mock_files.borrow()["/etc/kernel/cmdline"],
+            "rw quiet loglevel=3\n"
+        );
+        assert_eq!(
+            env.cmd_log.borrow().last().unwrap().1,
+            ["/usr/bin/cp", "-T", "--", backup, path]
+        );
+    }
+
+    #[test]
     fn migration_retries_only_unprotected_builds() {
         let original = "HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block filesystems fsck)\n";
         let path = "/boot/EFI/Linux/zen.efi";
@@ -972,21 +986,7 @@ mod tests {
             let image = "/boot/EFI/Linux/main.efi";
             mock_uki(&env, "linux", image);
             mock_output(&env, "sudo", &["bootctl", "kernel-identify", image], "pe\n");
-            mock_output(
-                &env,
-                "sudo",
-                &[
-                    "/usr/bin/find",
-                    "/boot/EFI/Linux",
-                    "-maxdepth",
-                    "1",
-                    "-iname",
-                    "main.efi",
-                    "-printf",
-                    "%y",
-                ],
-                kind,
-            );
+            mock_image(&env, image, kind);
             let error = rebuild_all(&env).unwrap_err().to_string();
             assert!(error.contains(if kind.is_empty() {
                 "did not produce"

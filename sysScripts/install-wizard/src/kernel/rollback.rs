@@ -4,25 +4,30 @@ use super::{RebuildError, RecoveryState, boot_paths};
 use crate::traits::CmdExecutor;
 use std::io::{Error, Result};
 
+// Match exact names on native filesystems. A FAT mount can hold the
+// conventional initramfs too, so the file extension cannot decide this.
+pub(super) fn image_query<'a>(directory: &'a str, name: &'a str) -> Vec<&'a str> {
+    let mut query = vec![
+        "/usr/bin/find",
+        directory,
+        "-mindepth",
+        "1",
+        "-maxdepth",
+        "1",
+    ];
+    query.extend(["(", "-name", name, "-o", "-iname", name]);
+    query.extend(["(", "-fstype", "vfat", "-o", "-fstype", "exfat", ")", ")"]);
+    query.extend(["-printf", "%y"]);
+    query
+}
+
 // The ESP may be inaccessible to the desktop user. A successful find with
 // empty output means a new image, while a failed lookup must stop the build.
 pub(super) fn existing_image(sys: &impl CmdExecutor, path: &str) -> Result<bool> {
     let (directory, name) = path
         .rsplit_once('/')
         .ok_or_else(|| Error::other("Invalid boot image path"))?;
-    let kind = sys.command_output(
-        "sudo",
-        &[
-            "/usr/bin/find",
-            directory,
-            "-maxdepth",
-            "1",
-            "-iname",
-            name,
-            "-printf",
-            "%y",
-        ],
-    )?;
+    let kind = sys.command_output("sudo", &image_query(directory, name))?;
     match kind.as_str() {
         "f" => Ok(true),
         "" => Ok(false),
@@ -139,4 +144,30 @@ pub(super) fn with_backups<'a>(
             )),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn case_only_sibling_is_not_the_image_on_a_native_filesystem() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("initramfs-linux.img");
+        let sibling = dir.path().join("Initramfs-linux.img");
+        std::fs::write(&sibling, "unrelated").unwrap();
+        let query = image_query(dir.path().to_str().unwrap(), "initramfs-linux.img");
+        let probe = || {
+            let output = std::process::Command::new(query[0])
+                .args(&query[1..])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            output.stdout
+        };
+        assert!(probe().is_empty());
+        std::fs::write(&path, "image").unwrap();
+        assert_eq!(probe(), b"f");
+        assert_eq!(std::fs::read(sibling).unwrap(), b"unrelated");
+    }
 }
