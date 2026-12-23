@@ -5,7 +5,9 @@
 //! select matching NVIDIA modules instead of silently changing kernel tracks.
 
 mod boot_paths;
+mod hooks;
 mod rollback;
+pub use hooks::retire_signing_hook;
 mod secure_boot;
 
 use std::path::{Path, PathBuf};
@@ -17,7 +19,6 @@ const POLICY_PATH: &str = "/etc/genoa/kernel-policy";
 const LTS_PRESET_PATH: &str = "/etc/mkinitcpio.d/linux-lts.preset";
 const LTS_PRESET_NAME: &str = "linux-lts";
 const LTS_UKI_FILE_NAME: &str = "genoa-linux-lts.efi";
-const SBCTL_HOOK_PATH: &str = "/etc/pacman.d/hooks/99-genoa-sign-uki.hook";
 
 // Keep a fully usable mainline fallback. This matters especially for DKMS
 // drivers, which need headers for every kernel users might select at boot.
@@ -199,53 +200,7 @@ fn rebuild(sys: &impl CmdExecutor, scope: Rebuild<'_>) -> std::io::Result<()> {
     if !images.values().any(|kind| *kind == secure_boot::Image::Uki) {
         return build();
     }
-    secure_boot::rebuild_signed(sys, &images, build)?;
-    install_sbctl_update_hook(sys)
-}
-
-fn install_sbctl_update_hook(sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
-    const TRIGGER: &str = "[Trigger]
-Operation = Install
-Operation = Upgrade
-Type = Package
-";
-    const PACKAGES: &str = "Target = mkinitcpio
-Target = nvidia-open
-Target = nvidia-open-lts
-Target = nvidia-580xx-dkms
-
-";
-    const KERNELS: &str = "[Trigger]
-Operation = Install
-Operation = Upgrade
-Type = Path
-Target = usr/lib/modules/*/vmlinuz
-
-";
-    const ACTION: &str = "[Action]
-Description = Re-signing Genoa Unified Kernel Images for Secure Boot...
-When = PostTransaction
-Exec = /usr/bin/sbctl sign-all
-";
-    let path = Path::new(SBCTL_HOOK_PATH);
-    let hook = format!("{TRIGGER}{PACKAGES}{KERNELS}{ACTION}");
-    if sys.path_exists(path) || sys.is_symlink(path) {
-        if crate::helpers::regular_file_matches(sys, path, &hook)? {
-            return Ok(());
-        }
-        // Only upgrade the exact hook shipped by earlier Genoa releases.
-        let old = format!("{TRIGGER}Target = linux\nTarget = linux-lts\n{PACKAGES}{ACTION}");
-        if !crate::helpers::regular_file_matches(sys, path, &old)? {
-            eprintln!(
-                "   ⚠️  Preserving custom {SBCTL_HOOK_PATH}. Check signing after package updates."
-            );
-            return Ok(());
-        }
-    } else if !sys.path_is_dir(Path::new("/etc/pacman.d/hooks")) {
-        sys.create_root_dir_all(Path::new("/etc/pacman.d/hooks"))?;
-    }
-    sys.install_string_to_root_file(path, &hook, "644")?;
-    Ok(())
+    secure_boot::rebuild_signed(sys, &images, build)
 }
 
 fn set_default_uki(preset: &str, uki_path: &Path) -> Result<String, std::io::Error> {
@@ -531,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn secure_boot_signs_the_uki_and_installs_a_resigning_hook() {
+    fn secure_boot_signs_only_the_selected_preset() {
         let env = secure_env();
         mock_uki(&env, "linux-lts", "/boot/EFI/Linux/genoa-linux-lts.efi");
         mock_uki(&env, "linux", "/boot/EFI/Linux/arch-linux.efi");
@@ -566,12 +521,6 @@ mod tests {
             args.iter()
                 .any(|arg| arg == "/boot/EFI/Linux/arch-linux.efi")
         }));
-        assert!(
-            env.mock_files
-                .borrow()
-                .get(SBCTL_HOOK_PATH)
-                .is_some_and(|hook| hook.contains("Target = nvidia-open-lts"))
-        );
     }
 
     #[test]
@@ -598,26 +547,6 @@ mod tests {
                 .iter()
                 .any(|(_, args)| args.contains(&"set-default".into()))
         );
-    }
-
-    #[test]
-    fn signing_hook_upgrades_stock_definitions_and_preserves_local_edits() {
-        let env = MockEnv::default();
-        let old = "[Trigger]\nOperation = Install\nOperation = Upgrade\nType = Package\nTarget = linux\nTarget = linux-lts\nTarget = mkinitcpio\nTarget = nvidia-open\nTarget = nvidia-open-lts\nTarget = nvidia-580xx-dkms\n\n[Action]\nDescription = Re-signing Genoa Unified Kernel Images for Secure Boot...\nWhen = PostTransaction\nExec = /usr/bin/sbctl sign-all\n";
-        let custom = format!("{old}# Local policy\n");
-        env.mock_files
-            .borrow_mut()
-            .insert(SBCTL_HOOK_PATH.into(), custom.clone());
-        install_sbctl_update_hook(&env).unwrap();
-        assert_eq!(env.mock_files.borrow()[SBCTL_HOOK_PATH], custom);
-        env.mock_files
-            .borrow_mut()
-            .insert(SBCTL_HOOK_PATH.into(), old.into());
-        install_sbctl_update_hook(&env).unwrap();
-        assert!(env.mock_files.borrow()[SBCTL_HOOK_PATH].contains("usr/lib/modules/*/vmlinuz"));
-        let commands = env.cmd_log.borrow().len();
-        install_sbctl_update_hook(&env).unwrap();
-        assert_eq!(env.cmd_log.borrow().len(), commands);
     }
 
     #[test]
@@ -663,7 +592,6 @@ mod tests {
                 .any(|(_, args)| args.contains(&"set-default".into()))
         );
         assert_eq!(read_kernel_flavor(&env), Some(KernelFlavor::Mainline));
-        assert!(env.mock_files.borrow()[SBCTL_HOOK_PATH].contains("usr/lib/modules/*/vmlinuz"));
     }
 
     #[test]

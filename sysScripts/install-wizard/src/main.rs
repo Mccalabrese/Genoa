@@ -719,6 +719,9 @@ fn main() {
         eprintln!("   ❌ Failed to configure quiet boot: {}", e);
         std::process::exit(1);
     }
+    if let Err(error) = kernel::retire_signing_hook(&live_sys) {
+        eprintln!("   ⚠️  Could not retire Genoa's previous signing hook: {error}");
+    }
     println!("   ✅ Boot configuration ready.");
 
     // 2. Re-compile Rust Apps (Ensures updates to your tools are applied)

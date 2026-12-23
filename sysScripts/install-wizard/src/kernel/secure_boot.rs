@@ -219,6 +219,11 @@ fn check_signer(sys: &impl CmdExecutor) -> Result<()> {
             "Secure Boot requires bootctl to identify rebuilt UKIs.",
         ));
     }
+    if !super::hooks::post_hook_available(sys) {
+        eprintln!(
+            "   ⚠️  The packaged sbctl post-hook is missing or overridden. Check your signing setup before future kernel updates. Genoa verifies this build only."
+        );
+    }
     let state = sys.command_output("sudo", &["sbctl", "setup", "--print-state", "--json"])?;
     if serde_json::from_str::<Value>(&state)?["installed"] != true {
         return Err(Error::other(

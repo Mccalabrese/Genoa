@@ -82,7 +82,7 @@ For UKIs, configure `sbctl` and ensure `bootctl` is available before starting. T
 
 For Secure Boot builds with UKIs, the wizard backs up existing UKIs and accompanying initramfs images under `/var/tmp/genoa-<filename>.<random>`, rebuilds, checks each UKI type, then signs and verifies each UKI with `sbctl` without adding database entries. Conventional images must be `.img` files directly in `/boot` or a discovered boot partition root. On a build, signing or verification error it attempts to restore the previous images and remove newly created outputs. A power loss can interrupt recovery. **If the rebuild fails, verify the boot images before rebooting.** If restoration fails, the error includes the retained backup path.
 
-For later package transactions, Genoa's Pacman hook runs `sbctl sign-all` for registered files. The wizard preserves custom edits to that hook. Manual builds and Pacman transactions run outside the wizard's backup and verification steps.
+Arch's sbctl package supplies a mkinitcpio post-hook for newly built images and a Pacman hook for registered files. The wizard removes a stock `99-genoa-sign-uki.hook` only when both packaged hooks are present and unmasked. It preserves local edits and overrides. If you manage your own signing hooks, verify that they cover future rebuilds. The wizard does not enroll new paths in sbctl's database. Manual builds and Pacman transactions run outside the wizard's backup and verification steps.
 
 ## 4. Install graphics drivers for the detected hardware
 
