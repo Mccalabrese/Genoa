@@ -182,25 +182,63 @@ enum Rebuild<'a> {
     Lts(&'a LtsUki),
 }
 
-pub fn rebuild_all(sys: &impl CmdExecutor) -> std::io::Result<()> {
+/// Only a conventional build without snapshots can require a second pass.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RecoveryState {
+    Unmodified,
+    Restored,
+    RebuildRequired,
+    RecoveryFailed,
+}
+
+#[derive(Debug)]
+pub struct RebuildError {
+    pub recovery: RecoveryState,
+    error: std::io::Error,
+}
+
+impl RebuildError {
+    fn preflight(error: std::io::Error) -> Self {
+        Self {
+            recovery: RecoveryState::Unmodified,
+            error,
+        }
+    }
+}
+
+impl std::fmt::Display for RebuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl From<RebuildError> for std::io::Error {
+    fn from(failure: RebuildError) -> Self {
+        failure.error
+    }
+}
+
+pub fn rebuild_all(sys: &impl CmdExecutor) -> Result<(), RebuildError> {
     rebuild(sys, Rebuild::All)
 }
 
-fn rebuild(sys: &impl CmdExecutor, scope: Rebuild<'_>) -> std::io::Result<()> {
+fn rebuild(sys: &impl CmdExecutor, scope: Rebuild<'_>) -> Result<(), RebuildError> {
     let args: &[&str] = match scope {
         Rebuild::All => &["mkinitcpio", "-P"],
         Rebuild::Lts(_) => &["mkinitcpio", "-p", LTS_PRESET_NAME],
     };
     let build = || sys.run_cmd("sudo", args);
-    if !secure_boot::enabled(sys)? {
-        return build();
+    // Do not parse shell presets on BIOS or Secure Boot-off systems.
+    if secure_boot::enabled(sys).map_err(RebuildError::preflight)? {
+        let images = secure_boot::targets(sys, &scope).map_err(RebuildError::preflight)?;
+        if images.values().any(|kind| *kind == secure_boot::Image::Uki) {
+            return secure_boot::rebuild_signed(sys, &images, build);
+        }
     }
-
-    let images = secure_boot::targets(sys, &scope)?;
-    if !images.values().any(|kind| *kind == secure_boot::Image::Uki) {
-        return build();
-    }
-    secure_boot::rebuild_signed(sys, &images, build)
+    build().map_err(|error| RebuildError {
+        recovery: RecoveryState::RebuildRequired,
+        error,
+    })
 }
 
 fn set_default_uki(preset: &str, uki_path: &Path) -> Result<String, std::io::Error> {
@@ -738,6 +776,7 @@ mod tests {
             Ok(())
         })
         .unwrap_err();
+        assert_eq!(error.recovery, RecoveryState::Restored);
         assert!(error.to_string().contains(second));
         let log = env.cmd_log.borrow();
         for path in [first, second] {
@@ -778,6 +817,88 @@ mod tests {
                 .any(|(_, args)| args == &["/usr/bin/rm", "--", path]);
             assert_eq!(removed, kind == "f");
             assert_eq!(error.to_string().contains("Check new output"), kind == "l");
+        }
+    }
+
+    #[test]
+    fn migration_retries_only_unprotected_builds() {
+        let original = "HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block filesystems fsck)\n";
+        let path = "/boot/EFI/Linux/zen.efi";
+        for (preflight, restore_fails) in [(true, false), (false, false), (false, true)] {
+            let mut env = secure_env();
+            mock_uki(&env, "linux-zen", path);
+            env.available_commands.insert("mkinitcpio".into());
+            env.mock_files
+                .borrow_mut()
+                .insert("/etc/mkinitcpio.conf".into(), original.into());
+            for hook in ["systemd", "sd-vconsole"] {
+                mock_output(&env, "mkinitcpio", &["-H", hook], "available");
+            }
+            if preflight {
+                env.available_commands.remove("sbctl");
+            }
+            mock_output(&env, "sudo", &["sbctl", "verify", "--json", path], "[]");
+            if restore_fails {
+                env.failing_commands.borrow_mut().insert((
+                    "sudo".into(),
+                    [
+                        "/usr/bin/cp",
+                        "-T",
+                        "--",
+                        "/var/tmp/genoa-zen.efi.1234567890",
+                        path,
+                    ]
+                    .map(String::from)
+                    .into(),
+                ));
+            }
+            let error = crate::session::migrate_mkinitcpio_to_systemd_initramfs(&env)
+                .unwrap_err()
+                .to_string();
+            let count = env
+                .cmd_log
+                .borrow()
+                .iter()
+                .filter(|(_, args)| args == &["mkinitcpio", "-P"])
+                .count();
+            assert_eq!(count, usize::from(!preflight), "{error}");
+            if restore_fails {
+                assert!(error.contains("Automatic recovery stopped"));
+                assert!(error.contains("/var/tmp/genoa-zen.efi.1234567890"));
+                assert_ne!(env.mock_files.borrow()["/etc/mkinitcpio.conf"], original);
+            } else {
+                assert_eq!(env.mock_files.borrow()["/etc/mkinitcpio.conf"], original);
+                assert!(error.contains(if preflight {
+                    "sbctl is unavailable"
+                } else {
+                    "Previous boot images restored"
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn conventional_build_failure_needs_recovery_without_parsing_shell_on_bios() {
+        for firmware in [None, Some("0"), Some("1")] {
+            let env = MockEnv::default();
+            if let Some(value) = firmware {
+                mock_firmware(&env, value);
+            }
+            let preset = if firmware == Some("1") {
+                "ALL_kver=/boot/vmlinuz-linux\nPRESETS=(default)\ndefault_image=/boot/initramfs-linux.img\n"
+            } else {
+                "source /etc/custom-presets.sh\n"
+            };
+            env.mock_files
+                .borrow_mut()
+                .insert(LTS_PRESET_PATH.into(), preset.into());
+            env.failing_commands
+                .borrow_mut()
+                .insert(("sudo".into(), vec!["mkinitcpio".into(), "-P".into()]));
+            assert_eq!(
+                rebuild_all(&env).unwrap_err().recovery,
+                RecoveryState::RebuildRequired
+            );
         }
     }
 

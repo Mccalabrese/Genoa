@@ -1,6 +1,6 @@
 //! Snapshot only the exact outputs of the selected presets. Never unlink a
 //! file that was present before the build or follow a replacement symlink.
-use super::boot_paths;
+use super::{RebuildError, RecoveryState, boot_paths};
 use crate::traits::CmdExecutor;
 use std::io::{Error, Result};
 
@@ -98,7 +98,7 @@ pub(super) fn with_backups<'a>(
     sys: &impl CmdExecutor,
     paths: impl Iterator<Item = &'a String>,
     build_and_verify: impl FnOnce() -> Result<()>,
-) -> Result<()> {
+) -> std::result::Result<(), RebuildError> {
     let mut snapshots = Vec::new();
     for path in paths {
         match PreviousImage::capture(sys, path) {
@@ -107,7 +107,7 @@ pub(super) fn with_backups<'a>(
                 for (_, previous) in snapshots {
                     previous.discard(sys);
                 }
-                return Err(error);
+                return Err(RebuildError::preflight(error));
             }
         }
     }
@@ -126,8 +126,17 @@ pub(super) fn with_backups<'a>(
         }
         previous.discard(sys);
     }
-    result.map_err(|error| Error::other(format!(
-        "Secure Boot rebuild failed. Do not reboot until the boot images are verified. {error} {}",
-        failures.join(" ")
-    )))
+    result.map_err(|error| {
+        let (recovery, message) = if failures.is_empty() {
+            (RecoveryState::Restored, "Previous boot images restored.".to_owned())
+        } else {
+            (RecoveryState::RecoveryFailed, failures.join(" "))
+        };
+        RebuildError {
+            recovery,
+            error: Error::other(format!(
+                "Secure Boot rebuild failed: {error}. {message} Do not reboot until the boot images are verified."
+            )),
+        }
+    })
 }

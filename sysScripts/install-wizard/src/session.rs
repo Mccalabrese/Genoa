@@ -180,7 +180,7 @@ pub fn configure_quiet_boot(sys: &impl CmdExecutor) -> Result<(), std::io::Error
                             ))
                         })?;
                 }
-                return Err(build_error);
+                return Err(build_error.into());
             }
         }
         return Ok(());
@@ -464,38 +464,69 @@ pub fn migrate_mkinitcpio_to_systemd_initramfs(
             }
 
             if let Err(build_error) = crate::kernel::rebuild_all(sys) {
-                let restore_result = sys.install_string_to_root_file(config_path, &contents, "644");
-                let restore_command_line_result = luks_command_line.as_ref().map(|migration| {
-                    sys.install_string_to_root_file(
-                        Path::new(KERNEL_CMDLINE_PATH),
-                        &migration.original,
-                        "644",
-                    )
-                });
-                return Err(match restore_result {
-                    Ok(_) if restore_command_line_result.is_none_or(|result| result.is_ok()) => {
-                        match crate::kernel::rebuild_all(sys) {
-                            Ok(()) => std::io::Error::other(format!(
-                                "the systemd initramfs build failed; the original configuration, kernel command line, and initramfs were restored: {build_error}"
-                            )),
-                            Err(recovery_error) => std::io::Error::other(format!(
-                                "the systemd initramfs build failed ({build_error}); the original configuration was restored, but rebuilding the original initramfs also failed: {recovery_error}"
-                            )),
-                        }
-                    }
-                    Ok(_) => std::io::Error::other(format!(
-                        "the systemd initramfs build failed ({build_error}); /etc/mkinitcpio.conf was restored, but restoring /etc/kernel/cmdline also failed"
-                    )),
-                    Err(restore_error) => std::io::Error::other(format!(
-                        "the systemd initramfs build failed ({build_error}) and restoring /etc/mkinitcpio.conf also failed: {restore_error}"
-                    )),
-                });
+                return Err(recover_hook_migration(
+                    sys,
+                    &contents,
+                    luks_command_line.as_ref(),
+                    build_error,
+                ));
             }
 
             println!("   ✅ Systemd initramfs ready.");
             Ok(())
         }
     }
+}
+
+fn recover_hook_migration(
+    sys: &impl CmdExecutor,
+    original: &str,
+    luks: Option<&LuksCommandLineMigration>,
+    failure: crate::kernel::RebuildError,
+) -> std::io::Error {
+    use crate::kernel::RecoveryState;
+    use std::io::Error;
+
+    if failure.recovery == RecoveryState::RecoveryFailed {
+        let mut backups = MKINITCPIO_MIGRATION_BACKUP_PATH.to_owned();
+        if luks.is_some() {
+            backups.push_str(&format!(" and {LUKS_CMDLINE_MIGRATION_BACKUP_PATH}"));
+        }
+        return Error::other(format!(
+            "{failure} Automatic recovery stopped. Original configuration saved at {backups}."
+        ));
+    }
+
+    let mut errors = Vec::new();
+    for (path, contents) in [
+        (MKINITCPIO_CONFIG_PATH, Some(original)),
+        (
+            KERNEL_CMDLINE_PATH,
+            luks.map(|migration| migration.original.as_str()),
+        ),
+    ] {
+        if let Some(contents) = contents
+            && let Err(error) = sys.install_string_to_root_file(Path::new(path), contents, "644")
+        {
+            errors.push(format!("Could not restore {path}: {error}"));
+        }
+    }
+    if !errors.is_empty() {
+        return Error::other(format!(
+            "{failure}. {} Do not reboot until repaired.",
+            errors.join(" ")
+        ));
+    }
+    if failure.recovery == RecoveryState::RebuildRequired
+        && let Err(retry) = crate::kernel::rebuild_all(sys)
+    {
+        return Error::other(format!(
+            "The migration failed ({failure}). Original configuration restored, but rebuilding the original initramfs failed: {retry}. Do not reboot until repaired."
+        ));
+    }
+    Error::other(format!(
+        "The migration failed ({failure}). Original configuration restored."
+    ))
 }
 
 /// Only migrate when every generated image is known to read the main config.

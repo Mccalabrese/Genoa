@@ -2,7 +2,7 @@
 //! Never source a preset, scan the ESP for files to sign, or infer an image
 //! name from the running kernel. Only active outputs of this build qualify.
 
-use super::{LTS_PRESET_PATH, Rebuild, boot_paths, rollback};
+use super::{LTS_PRESET_PATH, Rebuild, RebuildError, boot_paths, rollback};
 use crate::traits::CmdExecutor;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -262,8 +262,8 @@ pub(super) fn rebuild_signed(
     sys: &impl CmdExecutor,
     images: &Outputs,
     build: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    check_signer(sys)?;
+) -> std::result::Result<(), RebuildError> {
+    check_signer(sys).map_err(RebuildError::preflight)?;
     rollback::with_backups(sys, images.keys(), || {
         build()?;
         for (image, kind) in images {
