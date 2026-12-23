@@ -118,18 +118,23 @@ pub struct LtsUki {
 pub fn prepare_lts_uki(sys: &impl CmdExecutor) -> Result<Option<LtsUki>, std::io::Error> {
     install_pacman_packages(sys, LTS_KERNEL_PACKAGES)?;
 
-    if !sys.command_exists("bootctl") {
+    if !sys.command_exists("/usr/bin/bootctl") {
         println!("   ℹ️  bootctl is unavailable; installed LTS without changing the boot default.");
         return Ok(None);
     }
     // bootctl consults the ESP's backing block device.  On a normal system
     // that check can require root even when the ESP is mounted, so an
     // unprivileged probe would mistake an installed systemd-boot for GRUB.
-    if sys.run_cmd("sudo", &["bootctl", "is-installed"]).is_err() {
+    let Some(installed) = sys.bootctl_probe("is-installed")? else {
         println!(
             "   ℹ️  systemd-boot is not installed; installed LTS without changing the boot default."
         );
         return Ok(None);
+    };
+    if installed.trim() != "yes" {
+        return Err(std::io::Error::other(
+            "Unexpected bootctl is-installed response",
+        ));
     }
 
     let Some(boot_path) = boot_paths::preferred(sys)? else {
@@ -146,7 +151,9 @@ pub fn prepare_lts_uki(sys: &impl CmdExecutor) -> Result<Option<LtsUki>, std::io
     let preset_path = Path::new(LTS_PRESET_PATH);
     let preset = sys.read_file_to_string(preset_path)?;
     let updated_preset = set_default_uki(&preset, &uki_path)?;
-    sys.create_root_dir_all(Path::new(&directory))?;
+    // The mount controls ownership and permissions on a FAT ESP. Leave
+    // existing directory permissions alone on native filesystems too.
+    sys.run_cmd("sudo", &["/usr/bin/mkdir", "-p", "--", &directory])?;
     boot_paths::check_directory(sys, &directory, false)?;
     sys.install_string_to_root_file(preset_path, &updated_preset, "644")?;
 
@@ -285,6 +292,7 @@ mod tests {
     }
 
     fn mock_boot_path(env: &MockEnv, option: &str, root: &str) {
+        mock_output(env, "sudo", &["bootctl", "is-installed"], "yes\n");
         mock_output(env, "sudo", &["bootctl", option], root);
         let directory = format!("{root}/EFI/Linux");
         for mode in ["-e", "-m"] {
@@ -303,7 +311,7 @@ mod tests {
         mock_boot_path(&env, "--print-boot-path", "/boot");
         mock_boot_path(&env, "--print-esp-path", "/efi");
         env.available_commands
-            .extend(["bootctl".into(), "sbctl".into()]);
+            .extend(["/usr/bin/bootctl".into(), "sbctl".into()]);
         mock_output(
             &env,
             "sudo",
@@ -399,7 +407,8 @@ mod tests {
     #[test]
     fn prepares_lts_uki_at_the_discovered_boot_path() {
         let mut env = MockEnv::default();
-        env.available_commands.insert("bootctl".to_string());
+        env.available_commands
+            .insert("/usr/bin/bootctl".to_string());
         env.mock_files.borrow_mut().insert(
             LTS_PRESET_PATH.to_string(),
             "ALL_kver=\"/boot/vmlinuz-linux-lts\"\ndefault_image=\"/boot/initramfs-linux-lts.img\"\n"
@@ -409,6 +418,16 @@ mod tests {
 
         let uki = prepare_lts_uki(&env).unwrap().expect("BLS UKI expected");
 
+        assert!(
+            env.cmd_log
+                .borrow()
+                .iter()
+                .any(|(_, args)| args == &["/usr/bin/mkdir", "-p", "--", "/boot/EFI/Linux"])
+        );
+        assert!(!env.cmd_log.borrow().iter().any(|(_, args)| {
+            args.iter()
+                .any(|arg| arg.ends_with("chown") || arg.ends_with("chmod"))
+        }));
         assert_eq!(
             uki.path,
             PathBuf::from("/boot/EFI/Linux/genoa-linux-lts.efi")
@@ -418,14 +437,6 @@ mod tests {
                 |preset| preset.contains("default_uki=\"/boot/EFI/Linux/genoa-linux-lts.efi\"")
             )
         );
-        assert!(env.cmd_log.borrow().iter().any(|entry| {
-            entry.0 == "sudo"
-                && entry.1
-                    == ["bootctl", "is-installed"]
-                        .iter()
-                        .map(|arg| arg.to_string())
-                        .collect::<Vec<_>>()
-        }));
         assert!(env.cmd_log.borrow().iter().any(|entry| {
             entry.0 == "sudo"
                 && entry.1
@@ -443,6 +454,36 @@ mod tests {
                     .map(|arg| arg.to_string())
                     .collect::<Vec<_>>()
         }));
+    }
+
+    #[test]
+    fn failed_bootctl_probes_never_silently_skip_lts_setup() {
+        for option in ["is-installed", "--print-boot-path"] {
+            let env = secure_env();
+            env.failing_commands
+                .borrow_mut()
+                .insert(("sudo".into(), vec!["bootctl".into(), option.into()]));
+            assert_eq!(
+                prepare_lts_uki(&env).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+        let env = secure_env();
+        env.command_outputs
+            .borrow_mut()
+            .retain(|(_, args), _| args != &["bootctl", "--print-boot-path"]);
+        assert!(prepare_lts_uki(&env).unwrap().is_none());
+    }
+
+    #[test]
+    fn missing_bootctl_stops_uki_preflight_before_discovery() {
+        let mut env = secure_env();
+        mock_uki(&env, "linux", "/boot/EFI/Linux/main.efi");
+        env.available_commands.remove("/usr/bin/bootctl");
+        let error = rebuild_all(&env).unwrap_err();
+        assert!(error.to_string().contains("requires /usr/bin/bootctl"));
+        assert_eq!(error.recovery, RecoveryState::Unmodified);
+        assert!(env.cmd_log.borrow().is_empty());
     }
 
     #[test]
@@ -498,7 +539,8 @@ mod tests {
     #[test]
     fn selects_lts_only_after_bootctl_discovers_it() {
         let mut env = MockEnv::default();
-        env.available_commands.insert("bootctl".to_string());
+        env.available_commands
+            .insert("/usr/bin/bootctl".to_string());
         mock_firmware(&env, "0");
         mock_output(
             &env,

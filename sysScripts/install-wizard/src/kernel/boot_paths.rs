@@ -8,7 +8,7 @@ pub(super) fn preferred(sys: &impl CmdExecutor) -> Result<Option<String>> {
 }
 
 fn discover(sys: &impl CmdExecutor, option: &str) -> Result<Option<String>> {
-    let Ok(output) = sys.command_output("sudo", &["bootctl", option]) else {
+    let Some(output) = sys.bootctl_probe(option)? else {
         return Ok(None);
     };
     let root = output.trim_end_matches('\n');
@@ -20,6 +20,11 @@ fn discover(sys: &impl CmdExecutor, option: &str) -> Result<Option<String>> {
 }
 
 pub(super) fn roots(sys: &impl CmdExecutor) -> Result<Vec<String>> {
+    if !sys.command_exists("/usr/bin/bootctl") {
+        return Err(Error::other(
+            "Secure Boot requires /usr/bin/bootctl to locate UKIs. No images rebuilt.",
+        ));
+    }
     let boot = preferred(sys)?;
     let esp = discover(sys, "--print-esp-path")?;
     let roots: Vec<_> = boot.into_iter().chain(esp).collect();

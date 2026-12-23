@@ -1,6 +1,8 @@
 pub trait CmdExecutor {
     fn run_cmd(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error>;
     fn command_output(&self, cmd: &str, args: &[&str]) -> Result<String, std::io::Error>;
+    /// A negative bootctl discovery result is distinct from a failed probe.
+    fn bootctl_probe(&self, option: &str) -> std::io::Result<Option<String>>;
     fn run_cmd_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error>;
     fn run_cmd_silently_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error>;
     fn run_cmd_in_dir(

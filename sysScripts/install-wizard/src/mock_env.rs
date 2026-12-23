@@ -47,6 +47,13 @@ impl CmdExecutor for MockEnv {
                 )
             })
     }
+    fn bootctl_probe(&self, option: &str) -> std::io::Result<Option<String>> {
+        let key = ("sudo".into(), vec!["bootctl".into(), option.into()]);
+        if self.failing_commands.borrow().contains(&key) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(self.command_outputs.borrow().get(&key).cloned())
+    }
     fn run_cmd_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error> {
         self.cmd_log.borrow_mut().push((
             cmd.to_string(),

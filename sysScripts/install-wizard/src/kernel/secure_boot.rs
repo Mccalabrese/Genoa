@@ -214,11 +214,6 @@ fn check_signer(sys: &impl CmdExecutor) -> Result<()> {
             "Secure Boot is enabled but sbctl is unavailable. No UKIs rebuilt.",
         ));
     }
-    if !sys.command_exists("bootctl") {
-        return Err(Error::other(
-            "Secure Boot requires bootctl to identify rebuilt UKIs.",
-        ));
-    }
     if !super::hooks::post_hook_available(sys) {
         eprintln!(
             "   ⚠️  The packaged sbctl post-hook is missing or overridden. Check your signing setup before future kernel updates. Genoa verifies this build only."
@@ -276,4 +271,19 @@ pub(super) fn rebuild_signed(
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_unset_uki_uses_the_legacy_efi_image() {
+        let preset = "PRESETS=(default)\nALL_kver=/boot/vmlinuz-linux\ndefault_efi_image=/boot/EFI/Linux/legacy.efi\n";
+        let legacy = preset_images(preset).unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].0, "/boot/EFI/Linux/legacy.efi");
+        let disabled = format!("{preset}default_uki=\"\"\n");
+        assert!(preset_images(&disabled).unwrap().is_empty());
+    }
 }

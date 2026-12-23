@@ -37,6 +37,13 @@ impl CmdExecutor for LiveEnv {
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
+    fn bootctl_probe(&self, option: &str) -> std::io::Result<Option<String>> {
+        let output = Command::new("/usr/bin/sudo")
+            .args(["/usr/bin/bootctl", option])
+            .env("LC_ALL", "C")
+            .output()?;
+        bootctl_result(option, output.status.code(), &output.stdout, &output.stderr)
+    }
     fn run_cmd_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), Error> {
         let _ = Command::new(cmd).args(args).status();
         Ok(())
@@ -281,6 +288,34 @@ impl CmdExecutor for LiveEnv {
     }
 }
 
+// sudo and bootctl can both exit 1. Only accept explicit negative replies.
+// A changed or localized diagnostic must fail closed rather than hide an error.
+fn bootctl_result(
+    option: &str,
+    status: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> std::io::Result<Option<String>> {
+    if status == Some(0) {
+        return String::from_utf8(stdout.to_vec())
+            .map(Some)
+            .map_err(|e| Error::new(ErrorKind::InvalidData, e));
+    }
+    let diagnostic = String::from_utf8_lossy(stderr);
+    if status == Some(1)
+        && ((option == "is-installed" && stdout.trim_ascii() == b"no")
+            || diagnostic
+                .lines()
+                .any(|line| line.starts_with("Couldn't find EFI system partition.")))
+    {
+        return Ok(None);
+    }
+    Err(Error::other(format!(
+        "sudo bootctl {option} failed: {}",
+        diagnostic.trim()
+    )))
+}
+
 fn is_executable(path: &Path) -> bool {
     let Ok(metadata) = metadata(path) else {
         return false;
@@ -319,6 +354,26 @@ mod tests {
         let mut perms = fs::metadata(path).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    fn bootctl_exit_one_is_not_sufficient_evidence_of_absence() {
+        assert!(
+            bootctl_result("is-installed", Some(1), b"no\n", b"")
+                .unwrap()
+                .is_none()
+        );
+        let absent = b"Couldn't find EFI system partition. It is recommended to mount it to /boot/ or /efi/.";
+        assert!(
+            bootctl_result("--print-boot-path", Some(1), b"", absent)
+                .unwrap()
+                .is_none()
+        );
+        for option in ["is-installed", "--print-boot-path", "--print-esp-path"] {
+            for diagnostic in ["sudo: authentication failed", "Permission denied", ""] {
+                assert!(bootctl_result(option, Some(1), b"", diagnostic.as_bytes()).is_err());
+            }
+        }
     }
 
     #[test]
