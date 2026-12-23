@@ -1,5 +1,5 @@
 //! Retire only unmodified Genoa hooks when both packaged hooks are available.
-use crate::traits::CmdExecutor;
+use crate::{helpers::regular_file_matches, traits::CmdExecutor};
 use std::io::Result;
 use std::path::Path;
 
@@ -32,7 +32,8 @@ fn pacman_hook_available(sys: &impl CmdExecutor) -> bool {
     !dirs.trim().is_empty()
         && dirs.lines().all(|dir| {
             let dir = Path::new(dir);
-            dir.is_absolute() && !override_exists(sys, &dir.join("zz-sbctl.hook"))
+            let hook = dir.join("zz-sbctl.hook");
+            dir.is_absolute() && (hook == Path::new(PACMAN) || !override_exists(sys, &hook))
         })
 }
 
@@ -68,14 +69,8 @@ Exec = /usr/bin/sbctl sign-all
 
 pub fn retire_signing_hook(sys: &impl CmdExecutor) -> Result<()> {
     let path = Path::new(SBCTL_HOOK_PATH);
-    if !sys.is_regular_file(path)? {
-        return Ok(());
-    }
-    let hooks = stock_hooks();
-    let Ok(current) = sys.read_file_to_string(path) else {
-        return Ok(());
-    };
-    if !hooks.contains(&current) {
+    let [legacy, current] = stock_hooks();
+    if !regular_file_matches(sys, path, &legacy)? && !regular_file_matches(sys, path, &current)? {
         return Ok(());
     }
     if !post_hook_available(sys) || !pacman_hook_available(sys) {
@@ -98,7 +93,7 @@ mod tests {
         env.available_commands.insert(POST.into());
         env.command_outputs.borrow_mut().insert(
             ("/usr/bin/pacman-conf".into(), vec!["HookDir".into()]),
-            "/etc/pacman.d/hooks/\n/custom/hooks/\n".into(),
+            "/usr/share/libalpm/hooks/\n/etc/pacman.d/hooks/\n/custom/hooks/\n".into(),
         );
         let mut files = env.mock_files.borrow_mut();
         files.insert(SBCTL_HOOK_PATH.into(), stock_hooks()[0].clone());
@@ -120,12 +115,24 @@ mod tests {
             assert_eq!(env.mock_files.borrow()[SBCTL_HOOK_PATH], custom);
             env.mock_files
                 .borrow_mut()
-                .insert(SBCTL_HOOK_PATH.into(), content);
+                .insert(SBCTL_HOOK_PATH.into(), format!("\n{content}\n"));
             retire_signing_hook(&env).unwrap();
             retire_signing_hook(&env).unwrap();
             assert!(!env.path_exists(Path::new(SBCTL_HOOK_PATH)));
             assert_eq!(env.cmd_log.borrow().len(), 1);
         }
+    }
+
+    #[test]
+    fn unreadable_genoa_hook_reports_the_error_and_is_preserved() {
+        let mut env = fixture();
+        env.unreadable_files.insert(SBCTL_HOOK_PATH.into());
+        assert_eq!(
+            retire_signing_hook(&env).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(env.path_exists(Path::new(SBCTL_HOOK_PATH)));
+        assert!(env.cmd_log.borrow().is_empty());
     }
 
     #[test]

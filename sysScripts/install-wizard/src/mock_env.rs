@@ -7,6 +7,7 @@ use std::collections::HashSet;
 pub struct MockEnv {
     pub env_vars: std::collections::HashMap<String, String>,
     pub available_commands: HashSet<String>,
+    pub unreadable_files: HashSet<String>,
     pub installed_packages: HashSet<String>,
     pub failing_commands: RefCell<HashSet<(String, Vec<String>)>>,
     pub cmd_log: RefCell<Vec<(String, Vec<String>)>>,
@@ -80,6 +81,9 @@ impl CmdExecutor for MockEnv {
     }
     fn read_file_to_string(&self, path: &std::path::Path) -> Result<String, std::io::Error> {
         let path_str = path.to_str().unwrap();
+        if self.unreadable_files.contains(path_str) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
         if let Some(content) = self.mock_files.borrow().get(path_str) {
             Ok(content.clone())
         } else {
