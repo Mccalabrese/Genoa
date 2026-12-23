@@ -4,6 +4,7 @@
 //! choice is written to `/etc/genoa/kernel-policy`, so later installer passes
 //! select matching NVIDIA modules instead of silently changing kernel tracks.
 
+mod boot_paths;
 mod secure_boot;
 
 use std::path::{Path, PathBuf};
@@ -129,30 +130,22 @@ pub fn prepare_lts_uki(sys: &impl CmdExecutor) -> Result<Option<LtsUki>, std::io
         return Ok(None);
     }
 
-    let boot_path = match sys.command_output("sudo", &["bootctl", "--print-boot-path"]) {
-        Ok(output) => PathBuf::from(output.trim()),
-        Err(_) => {
-            println!(
-                "   ℹ️  No BLS boot partition found; installed LTS without changing the boot default."
-            );
-            return Ok(None);
-        }
+    let Some(boot_path) = boot_paths::preferred(sys)? else {
+        println!(
+            "   ℹ️  No BLS boot partition found; installed LTS without changing the boot default."
+        );
+        return Ok(None);
     };
-    if !boot_path.is_absolute() || boot_path.as_os_str().is_empty() {
-        return Err(std::io::Error::other(
-            "bootctl returned an invalid boot partition path",
-        ));
-    }
-
-    let uki_path = boot_path.join("EFI/Linux").join(LTS_UKI_FILE_NAME);
+    let directory = format!("{boot_path}/EFI/Linux");
+    let output = format!("{directory}/{LTS_UKI_FILE_NAME}");
+    boot_paths::validate_uki(&output, &[boot_path])?;
+    boot_paths::check_directory(sys, &directory, true)?;
+    let uki_path = PathBuf::from(output);
     let preset_path = Path::new(LTS_PRESET_PATH);
     let preset = sys.read_file_to_string(preset_path)?;
     let updated_preset = set_default_uki(&preset, &uki_path)?;
-    sys.create_root_dir_all(
-        uki_path
-            .parent()
-            .ok_or_else(|| std::io::Error::other("LTS UKI has no parent directory"))?,
-    )?;
+    sys.create_root_dir_all(Path::new(&directory))?;
+    boot_paths::check_directory(sys, &directory, false)?;
     sys.install_string_to_root_file(preset_path, &updated_preset, "644")?;
 
     Ok(Some(LtsUki {
@@ -297,9 +290,24 @@ mod tests {
         );
     }
 
+    fn mock_boot_path(env: &MockEnv, option: &str, root: &str) {
+        mock_output(env, "sudo", &["bootctl", option], root);
+        let directory = format!("{root}/EFI/Linux");
+        for mode in ["-e", "-m"] {
+            mock_output(
+                env,
+                "sudo",
+                &["/usr/bin/realpath", mode, "--", &directory],
+                &directory,
+            );
+        }
+    }
+
     fn secure_env() -> MockEnv {
         let mut env = MockEnv::default();
         mock_firmware(&env, "1");
+        mock_boot_path(&env, "--print-boot-path", "/boot");
+        mock_boot_path(&env, "--print-esp-path", "/efi");
         env.available_commands
             .extend(["bootctl".into(), "sbctl".into()]);
         mock_output(
@@ -399,7 +407,7 @@ mod tests {
             "ALL_kver=\"/boot/vmlinuz-linux-lts\"\ndefault_image=\"/boot/initramfs-linux-lts.img\"\n"
                 .to_string(),
         );
-        mock_output(&env, "sudo", &["bootctl", "--print-boot-path"], "/boot\n");
+        mock_boot_path(&env, "--print-boot-path", "/boot");
 
         let uki = prepare_lts_uki(&env).unwrap().expect("BLS UKI expected");
 
@@ -437,6 +445,56 @@ mod tests {
                     .map(|arg| arg.to_string())
                     .collect::<Vec<_>>()
         }));
+    }
+
+    #[test]
+    fn separate_and_custom_mounts_are_discovered_without_guessing() {
+        let env = secure_env();
+        mock_boot_path(&env, "--print-boot-path", "/xbootldr");
+        mock_boot_path(&env, "--print-esp-path", "/esp");
+        mock_uki(&env, "linux", "/esp/EFI/Linux/main.efi");
+        mock_uki(&env, "linux-zen", "/xbootldr/EFI/Linux/zen.efi");
+        rebuild_all(&env).unwrap();
+        mock_uki(&env, "linux-lts", "/boot/EFI/Linux/stale.efi");
+        assert!(rebuild_all(&env).is_err());
+    }
+
+    #[test]
+    fn esp_alone_is_sufficient_but_unknown_mounts_are_rejected() {
+        let env = secure_env();
+        mock_uki(&env, "linux", "/efi/EFI/Linux/direct.efi");
+        env.command_outputs
+            .borrow_mut()
+            .retain(|(_, args), _| args != &["bootctl", "--print-boot-path"]);
+        rebuild_all(&env).unwrap();
+        env.command_outputs
+            .borrow_mut()
+            .retain(|(_, args), _| args != &["bootctl", "--print-esp-path"]);
+        assert!(rebuild_all(&env).is_err());
+    }
+
+    #[test]
+    fn symlinked_parent_prevents_preset_edits_and_rebuilds() {
+        let env = secure_env();
+        mock_uki(&env, "linux-lts", "/boot/EFI/Linux/current.efi");
+        let original = env.mock_files.borrow()[LTS_PRESET_PATH].clone();
+        for mode in ["-m", "-e"] {
+            mock_output(
+                &env,
+                "sudo",
+                &["/usr/bin/realpath", mode, "--", "/boot/EFI/Linux"],
+                "/other/location",
+            );
+        }
+        assert!(prepare_lts_uki(&env).is_err());
+        assert_eq!(env.mock_files.borrow()[LTS_PRESET_PATH], original);
+        assert!(rebuild_all(&env).is_err());
+        assert!(
+            !env.cmd_log
+                .borrow()
+                .iter()
+                .any(|(_, args)| args[0] == "mkinitcpio")
+        );
     }
 
     #[test]

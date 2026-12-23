@@ -2,7 +2,7 @@
 //! Never source a preset, scan the ESP for files to sign, or infer an image
 //! name from the running kernel. Only active outputs of this build qualify.
 
-use super::{LTS_PRESET_PATH, Rebuild};
+use super::{LTS_PRESET_PATH, Rebuild, boot_paths};
 use crate::traits::CmdExecutor;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -77,6 +77,17 @@ pub(super) fn targets(sys: &impl CmdExecutor, scope: &Rebuild<'_>) -> Result<BTr
             "The active LTS preset does not produce the requested boot entry.",
         ));
     }
+    if !images.is_empty() {
+        let roots = boot_paths::roots(sys)?;
+        let mut checked = BTreeSet::new();
+        for path in &images {
+            boot_paths::validate_uki(path, &roots)?;
+            let (directory, _) = path.rsplit_once('/').unwrap();
+            if checked.insert(directory) {
+                boot_paths::check_directory(sys, directory, false)?;
+            }
+        }
+    }
     Ok(images)
 }
 
@@ -149,9 +160,6 @@ fn preset_images(preset: &str) -> Option<Vec<&str>> {
             .or_else(|| field("efi_image"))
             .filter(|s| !s.is_empty())
         {
-            if !valid_uki_path(path) {
-                return None;
-            }
             images.push(path);
         }
     }
@@ -178,20 +186,6 @@ fn supported_options(options: &str) -> bool {
 
 fn identifier(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-fn valid_uki_path(path: &str) -> bool {
-    let Some((directory, file)) = path.rsplit_once('/') else {
-        return false;
-    };
-    matches!(
-        directory,
-        "/boot/EFI/Linux" | "/efi/EFI/Linux" | "/boot/efi/EFI/Linux"
-    ) && file.ends_with(".efi")
-        && !file.starts_with('.')
-        && file
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
 }
 
 fn check_signer(sys: &impl CmdExecutor) -> Result<()> {
