@@ -169,7 +169,19 @@ pub fn configure_quiet_boot(sys: &impl CmdExecutor) -> Result<(), std::io::Error
         // confirms the flags are active and this remains a no-op.
         if modified || !active_kernel_has_quiet_parameter(sys) {
             println!("   🏗️  Rebuilding boot image with the updated command line...");
-            sys.run_cmd("sudo", &["mkinitcpio", "-P"])?;
+            if let Err(build_error) = crate::kernel::rebuild_all(sys) {
+                // If the running kernel already has "quiet", leaving the edit
+                // in place would hide a failed rebuild on the next pass.
+                if modified {
+                    sys.install_string_to_root_file(kernel_cmdline_path, &content, "644")
+                        .map_err(|e| {
+                            std::io::Error::other(format!(
+                                "{build_error}. Failed to restore {KERNEL_CMDLINE_PATH}: {e}"
+                            ))
+                        })?;
+                }
+                return Err(build_error);
+            }
         }
         return Ok(());
     }
@@ -451,7 +463,7 @@ pub fn migrate_mkinitcpio_to_systemd_initramfs(
                 )));
             }
 
-            if let Err(build_error) = sys.run_cmd("sudo", &["mkinitcpio", "-P"]) {
+            if let Err(build_error) = crate::kernel::rebuild_all(sys) {
                 let restore_result = sys.install_string_to_root_file(config_path, &contents, "644");
                 let restore_command_line_result = luks_command_line.as_ref().map(|migration| {
                     sys.install_string_to_root_file(
@@ -462,7 +474,7 @@ pub fn migrate_mkinitcpio_to_systemd_initramfs(
                 });
                 return Err(match restore_result {
                     Ok(_) if restore_command_line_result.is_none_or(|result| result.is_ok()) => {
-                        match sys.run_cmd("sudo", &["mkinitcpio", "-P"]) {
+                        match crate::kernel::rebuild_all(sys) {
                             Ok(()) => std::io::Error::other(format!(
                                 "the systemd initramfs build failed; the original configuration, kernel command line, and initramfs were restored: {build_error}"
                             )),
@@ -2068,6 +2080,32 @@ server_names = ['cloudflare']
 
         configure_quiet_boot(&env).expect("quiet boot configuration should be idempotent");
         assert_eq!(env.cmd_log.borrow().len(), 2);
+    }
+
+    #[test]
+    fn failed_quiet_boot_rebuild_retries_even_when_quiet_is_already_active() {
+        let env = MockEnv::default();
+        let original = "root=UUID=example rw quiet\n";
+        for path in ["/etc/kernel/cmdline", "/proc/cmdline"] {
+            env.mock_files
+                .borrow_mut()
+                .insert(path.into(), original.into());
+        }
+        env.failing_commands
+            .borrow_mut()
+            .insert(("sudo".into(), vec!["mkinitcpio".into(), "-P".into()]));
+        assert!(configure_quiet_boot(&env).is_err());
+        assert_eq!(env.mock_files.borrow()["/etc/kernel/cmdline"], original);
+        env.failing_commands.borrow_mut().clear();
+        configure_quiet_boot(&env).unwrap();
+        assert_eq!(
+            env.cmd_log
+                .borrow()
+                .iter()
+                .filter(|(_, args)| args == &["mkinitcpio", "-P"])
+                .count(),
+            2
+        );
     }
 
     #[test]

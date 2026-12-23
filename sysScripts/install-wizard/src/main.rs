@@ -41,7 +41,7 @@ use crate::helpers::{
 };
 use crate::kernel::{
     KernelFlavor, finalize_lts_uki, modern_nvidia_packages, persist_kernel_flavor, prepare_lts_uki,
-    prompt_for_kernel_flavor, read_kernel_flavor, resign_lts_uki_if_needed,
+    prompt_for_kernel_flavor, read_kernel_flavor,
 };
 use crate::live_env::LiveEnv;
 use crate::session::{
@@ -717,12 +717,6 @@ fn main() {
     println!("\n{}", "🔇 Configuring quiet boot...".blue().bold());
     if let Err(e) = configure_quiet_boot(&live_sys) {
         eprintln!("   ❌ Failed to configure quiet boot: {}", e);
-        std::process::exit(1);
-    }
-    if kernel_flavor == KernelFlavor::Lts
-        && let Err(e) = resign_lts_uki_if_needed(&live_sys)
-    {
-        eprintln!("   ❌ Failed to re-sign the LTS boot image: {}", e);
         std::process::exit(1);
     }
     println!("   ✅ Boot configuration ready.");

@@ -245,7 +245,7 @@ pub fn setup_turing_gpu(
         install_legacy_nvidia_aur_packages()?;
     }
     if needs_legacy_driver {
-        sys.run_cmd("sudo", &["mkinitcpio", "-P"])?; // Regenerate initramfs
+        crate::kernel::rebuild_all(sys)?; // Regenerate initramfs
         if sys.path_exists(Path::new("/boot/grub/grub.cfg")) {
             let _ = sys.run_cmd_ignore_err("sudo", &["grub-mkconfig", "-o", "/boot/grub/grub.cfg"]); // Regenerate GRUB config if GRUB is present
         }
@@ -503,7 +503,7 @@ fn rebuild_nvidia_initramfs(sys: &impl CmdExecutor, plan: NvidiaBootPlan) -> std
     }
 
     println!("    🏗️  Rebuilding Initramfs...");
-    sys.run_cmd("sudo", &["mkinitcpio", "-P"])?;
+    crate::kernel::rebuild_all(sys)?;
     if nvidia_rebuild_pending(sys)? {
         sys.remove_root_regular_file(pending)?;
     }

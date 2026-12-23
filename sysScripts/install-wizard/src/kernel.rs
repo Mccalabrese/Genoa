@@ -4,6 +4,8 @@
 //! choice is written to `/etc/genoa/kernel-policy`, so later installer passes
 //! select matching NVIDIA modules instead of silently changing kernel tracks.
 
+mod secure_boot;
+
 use std::path::{Path, PathBuf};
 
 use crate::traits::CmdExecutor;
@@ -162,22 +164,7 @@ pub fn prepare_lts_uki(sys: &impl CmdExecutor) -> Result<Option<LtsUki>, std::io
 /// Builds, signs when necessary, validates, and then selects the LTS UKI.
 pub fn finalize_lts_uki(sys: &impl CmdExecutor, uki: &LtsUki) -> Result<(), std::io::Error> {
     println!("   🏗️  Building the LTS Unified Kernel Image...");
-    sys.run_cmd("sudo", &["mkinitcpio", "-p", LTS_PRESET_NAME])?;
-
-    if secure_boot_enabled(sys)? {
-        if !sys.command_exists("sbctl") {
-            return Err(std::io::Error::other(
-                "Secure Boot is enabled but sbctl is unavailable; refusing to select an unsigned LTS UKI",
-            ));
-        }
-        let uki_path = uki
-            .path
-            .to_str()
-            .ok_or_else(|| std::io::Error::other("LTS UKI path is not valid UTF-8"))?;
-        sys.run_cmd("sudo", &["sbctl", "sign", "--save", uki_path])?;
-        sys.run_cmd("sudo", &["sbctl", "verify"])?;
-        install_sbctl_update_hook(sys)?;
-    }
+    rebuild(sys, Rebuild::Lts(uki))?;
 
     let entries = sys.command_output("sudo", &["bootctl", "list"])?;
     if !entries.contains(&uki.entry_id) {
@@ -193,64 +180,77 @@ pub fn finalize_lts_uki(sys: &impl CmdExecutor, uki: &LtsUki) -> Result<(), std:
     Ok(())
 }
 
-/// Re-sign a rebuilt LTS UKI during later installer passes. The default entry
-/// was already validated on the first pass, so this intentionally does not
-/// alter boot selection again.
-pub fn resign_lts_uki_if_needed(sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
-    let Some(uki) = current_lts_uki(sys)? else {
-        return Ok(());
-    };
-    if secure_boot_enabled(sys)? {
-        if !sys.command_exists("sbctl") {
-            return Err(std::io::Error::other(
-                "Secure Boot is enabled but sbctl is unavailable to re-sign the LTS UKI",
-            ));
-        }
-        let uki_path = uki
-            .path
-            .to_str()
-            .ok_or_else(|| std::io::Error::other("LTS UKI path is not valid UTF-8"))?;
-        sys.run_cmd("sudo", &["sbctl", "sign", "--save", uki_path])?;
-        sys.run_cmd("sudo", &["sbctl", "verify"])?;
-        install_sbctl_update_hook(sys)?;
-    }
-    Ok(())
+/// A normal refresh follows all installed presets, independent of kernel policy.
+/// Only first-time LTS boot entry setup requests a single preset.
+enum Rebuild<'a> {
+    All,
+    Lts(&'a LtsUki),
 }
 
-fn current_lts_uki(sys: &impl CmdExecutor) -> Result<Option<LtsUki>, std::io::Error> {
-    if !sys.command_exists("bootctl") {
-        return Ok(None);
-    }
-    let Ok(boot_path) = sys.command_output("sudo", &["bootctl", "--print-boot-path"]) else {
-        return Ok(None);
-    };
-    let path = PathBuf::from(boot_path.trim())
-        .join("EFI/Linux")
-        .join(LTS_UKI_FILE_NAME);
-    if !sys.path_exists(&path) {
-        return Ok(None);
-    }
-    Ok(Some(LtsUki {
-        path,
-        entry_id: LTS_UKI_FILE_NAME.to_string(),
-    }))
+pub fn rebuild_all(sys: &impl CmdExecutor) -> std::io::Result<()> {
+    rebuild(sys, Rebuild::All)
 }
 
-fn secure_boot_enabled(sys: &impl CmdExecutor) -> Result<bool, std::io::Error> {
-    if !sys.command_exists("bootctl") {
-        return Ok(false);
+fn rebuild(sys: &impl CmdExecutor, scope: Rebuild<'_>) -> std::io::Result<()> {
+    let args: &[&str] = match scope {
+        Rebuild::All => &["mkinitcpio", "-P"],
+        Rebuild::Lts(_) => &["mkinitcpio", "-p", LTS_PRESET_NAME],
+    };
+    let build = || sys.run_cmd("sudo", args);
+    if !secure_boot::enabled(sys)? {
+        return build();
     }
-    let status = sys.command_output("sudo", &["bootctl", "status"])?;
-    Ok(status.lines().any(|line| {
-        let normalized = line.trim().to_ascii_lowercase();
-        normalized.starts_with("secure boot:") && normalized.contains("enabled")
-    }))
+
+    let images = secure_boot::targets(sys, &scope)?;
+    if images.is_empty() {
+        return build();
+    }
+    secure_boot::rebuild_signed(sys, &images, build)?;
+    install_sbctl_update_hook(sys)
 }
 
 fn install_sbctl_update_hook(sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
-    const HOOK: &str = "[Trigger]\nOperation = Install\nOperation = Upgrade\nType = Package\nTarget = linux\nTarget = linux-lts\nTarget = mkinitcpio\nTarget = nvidia-open\nTarget = nvidia-open-lts\nTarget = nvidia-580xx-dkms\n\n[Action]\nDescription = Re-signing Genoa Unified Kernel Images for Secure Boot...\nWhen = PostTransaction\nExec = /usr/bin/sbctl sign-all\n";
-    sys.create_root_dir_all(Path::new("/etc/pacman.d/hooks"))?;
-    sys.install_string_to_root_file(Path::new(SBCTL_HOOK_PATH), HOOK, "644")?;
+    const TRIGGER: &str = "[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+";
+    const PACKAGES: &str = "Target = mkinitcpio
+Target = nvidia-open
+Target = nvidia-open-lts
+Target = nvidia-580xx-dkms
+
+";
+    const KERNELS: &str = "[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = usr/lib/modules/*/vmlinuz
+
+";
+    const ACTION: &str = "[Action]
+Description = Re-signing Genoa Unified Kernel Images for Secure Boot...
+When = PostTransaction
+Exec = /usr/bin/sbctl sign-all
+";
+    let path = Path::new(SBCTL_HOOK_PATH);
+    let hook = format!("{TRIGGER}{PACKAGES}{KERNELS}{ACTION}");
+    if sys.path_exists(path) || sys.is_symlink(path) {
+        if crate::helpers::regular_file_matches(sys, path, &hook)? {
+            return Ok(());
+        }
+        // Only upgrade the exact hook shipped by earlier Genoa releases.
+        let old = format!("{TRIGGER}Target = linux\nTarget = linux-lts\n{PACKAGES}{ACTION}");
+        if !crate::helpers::regular_file_matches(sys, path, &old)? {
+            eprintln!(
+                "   ⚠️  Preserving custom {SBCTL_HOOK_PATH}. Check signing after package updates."
+            );
+            return Ok(());
+        }
+    } else if !sys.path_is_dir(Path::new("/etc/pacman.d/hooks")) {
+        sys.create_root_dir_all(Path::new("/etc/pacman.d/hooks"))?;
+    }
+    sys.install_string_to_root_file(path, &hook, "644")?;
     Ok(())
 }
 
@@ -284,6 +284,73 @@ fn set_default_uki(preset: &str, uki_path: &Path) -> Result<String, std::io::Err
 mod tests {
     use super::*;
     use crate::mock_env::MockEnv;
+
+    fn mock_firmware(env: &MockEnv, value: &str) {
+        env.mock_dirs
+            .borrow_mut()
+            .insert("/sys/firmware/efi".into());
+        mock_output(
+            env,
+            "/usr/bin/od",
+            &["-An", "-tu1", "-j4", secure_boot::SECURE_BOOT_VAR],
+            value,
+        );
+    }
+
+    fn secure_env() -> MockEnv {
+        let mut env = MockEnv::default();
+        mock_firmware(&env, "1");
+        env.available_commands
+            .extend(["bootctl".into(), "sbctl".into()]);
+        mock_output(
+            &env,
+            "sudo",
+            &["sbctl", "setup", "--print-state", "--json"],
+            r#"{"installed":true}"#,
+        );
+        env
+    }
+
+    fn mock_uki(env: &MockEnv, kernel: &str, image: &str) {
+        env.mock_files.borrow_mut().insert(
+            format!("/etc/mkinitcpio.d/{kernel}.preset"),
+            format!(
+                "ALL_kver=/boot/vmlinuz-{kernel}\nPRESETS=('default')\ndefault_uki=\"{image}\"\n"
+            ),
+        );
+        let (dir, file) = image.rsplit_once('/').unwrap();
+        mock_output(
+            env,
+            "sudo",
+            &[
+                "/usr/bin/find",
+                dir,
+                "-maxdepth",
+                "1",
+                "-iname",
+                file,
+                "-printf",
+                "%y",
+            ],
+            "f",
+        );
+        mock_output(
+            env,
+            "sudo",
+            &[
+                "/usr/bin/mktemp",
+                &format!("/var/tmp/genoa-{file}.XXXXXXXXXX"),
+            ],
+            &format!("/var/tmp/genoa-{file}.1234567890\n"),
+        );
+        mock_output(env, "sudo", &["bootctl", "kernel-identify", image], "uki\n");
+        mock_output(
+            env,
+            "sudo",
+            &["sbctl", "verify", "--json", image],
+            &serde_json::json!([{"file_name":image, "is_signed":1}]).to_string(),
+        );
+    }
 
     fn mock_output(env: &MockEnv, command: &str, args: &[&str], output: &str) {
         env.command_outputs.borrow_mut().insert(
@@ -376,12 +443,7 @@ mod tests {
     fn selects_lts_only_after_bootctl_discovers_it() {
         let mut env = MockEnv::default();
         env.available_commands.insert("bootctl".to_string());
-        mock_output(
-            &env,
-            "sudo",
-            &["bootctl", "status"],
-            "Secure Boot: disabled\n",
-        );
+        mock_firmware(&env, "0");
         mock_output(
             &env,
             "sudo",
@@ -407,15 +469,9 @@ mod tests {
 
     #[test]
     fn secure_boot_saves_the_uki_and_installs_a_resigning_hook() {
-        let mut env = MockEnv::default();
-        env.available_commands.insert("bootctl".to_string());
-        env.available_commands.insert("sbctl".to_string());
-        mock_output(
-            &env,
-            "sudo",
-            &["bootctl", "status"],
-            "Secure Boot: enabled\n",
-        );
+        let env = secure_env();
+        mock_uki(&env, "linux-lts", "/boot/EFI/Linux/genoa-linux-lts.efi");
+        mock_uki(&env, "linux", "/boot/EFI/Linux/arch-linux.efi");
         mock_output(
             &env,
             "sudo",
@@ -436,17 +492,312 @@ mod tests {
                         "sbctl",
                         "sign",
                         "--save",
+                        "--output",
+                        "/boot/EFI/Linux/genoa-linux-lts.efi",
                         "/boot/EFI/Linux/genoa-linux-lts.efi",
                     ]
                     .iter()
                     .map(|arg| arg.to_string())
                     .collect::<Vec<_>>()
         }));
+        assert!(!env.cmd_log.borrow().iter().any(|(_, args)| {
+            args.iter()
+                .any(|arg| arg == "/boot/EFI/Linux/arch-linux.efi")
+        }));
         assert!(
             env.mock_files
                 .borrow()
                 .get(SBCTL_HOOK_PATH)
                 .is_some_and(|hook| hook.contains("Target = nvidia-open-lts"))
+        );
+    }
+
+    #[test]
+    fn failed_lts_verification_never_changes_the_boot_default() {
+        let env = secure_env();
+        let path = "/boot/EFI/Linux/genoa-linux-lts.efi";
+        mock_uki(&env, "linux-lts", path);
+        mock_output(&env, "sudo", &["sbctl", "verify", "--json", path], "[]");
+        mock_output(
+            &env,
+            "sudo",
+            &["bootctl", "list"],
+            "id: genoa-linux-lts.efi\n",
+        );
+        let uki = LtsUki {
+            path: path.into(),
+            entry_id: LTS_UKI_FILE_NAME.into(),
+        };
+        let error = finalize_lts_uki(&env, &uki).unwrap_err();
+        assert!(error.to_string().contains("did not verify"));
+        assert!(
+            !env.cmd_log
+                .borrow()
+                .iter()
+                .any(|(_, args)| args.contains(&"set-default".into()))
+        );
+    }
+
+    #[test]
+    fn signing_hook_upgrades_stock_definitions_and_preserves_local_edits() {
+        let env = MockEnv::default();
+        let old = "[Trigger]\nOperation = Install\nOperation = Upgrade\nType = Package\nTarget = linux\nTarget = linux-lts\nTarget = mkinitcpio\nTarget = nvidia-open\nTarget = nvidia-open-lts\nTarget = nvidia-580xx-dkms\n\n[Action]\nDescription = Re-signing Genoa Unified Kernel Images for Secure Boot...\nWhen = PostTransaction\nExec = /usr/bin/sbctl sign-all\n";
+        let custom = format!("{old}# Local policy\n");
+        env.mock_files
+            .borrow_mut()
+            .insert(SBCTL_HOOK_PATH.into(), custom.clone());
+        install_sbctl_update_hook(&env).unwrap();
+        assert_eq!(env.mock_files.borrow()[SBCTL_HOOK_PATH], custom);
+        env.mock_files
+            .borrow_mut()
+            .insert(SBCTL_HOOK_PATH.into(), old.into());
+        install_sbctl_update_hook(&env).unwrap();
+        assert!(env.mock_files.borrow()[SBCTL_HOOK_PATH].contains("usr/lib/modules/*/vmlinuz"));
+        let commands = env.cmd_log.borrow().len();
+        install_sbctl_update_hook(&env).unwrap();
+        assert_eq!(env.cmd_log.borrow().len(), commands);
+    }
+
+    #[test]
+    fn all_presets_signs_active_ukis_across_kernel_flavors_without_changing_the_default() {
+        let env = secure_env();
+        let main = "/boot/EFI/Linux/arch-linux.efi";
+        let lts = "/boot/EFI/Linux/arch-linux-lts.efi";
+        let zen = "/efi/EFI/Linux/gaming.efi";
+        let rescue = "/efi/EFI/Linux/rescue.efi";
+        mock_uki(&env, "linux", main);
+        mock_uki(&env, "linux-lts", lts);
+        mock_uki(&env, "linux-zen", zen);
+        mock_uki(&env, "linux-zen", rescue);
+        let mut files = env.mock_files.borrow_mut();
+        files.insert(POLICY_PATH.into(), "mainline\n".into());
+        files
+            .get_mut("/etc/mkinitcpio.d/linux.preset")
+            .unwrap()
+            .push_str("default_options=\"--splash /usr/share/systemd/bootctl/splash-arch.bmp\"\n");
+        files.get_mut(LTS_PRESET_PATH).unwrap().push_str(
+            "fallback_uki=/boot/EFI/Linux/inactive.efi\n# testing_uki=/boot/EFI/Linux/ignored.efi\n"
+        );
+        files.insert("/etc/mkinitcpio.d/linux-zen.preset".into(), format!(
+            "ALL_kver='/boot/vmlinuz-linux-zen'\nPRESETS=('default' \"fallback\") # two images\ndefault_uki={zen}\nfallback_efi_image='{rescue}'\nfallback_options=\"-S autodetect\"\n"
+        ));
+        drop(files);
+        rebuild_all(&env).unwrap();
+        let log = env.cmd_log.borrow();
+        assert_eq!(
+            log.iter()
+                .filter(|(_, args)| args.starts_with(&["sbctl".into()]))
+                .count(),
+            4
+        );
+        for path in [main, lts, zen, rescue] {
+            assert!(
+                log.iter()
+                    .any(|(_, args)| args == &["sbctl", "sign", "--save", "--output", path, path])
+            );
+        }
+        assert!(
+            !log.iter()
+                .any(|(_, args)| args.contains(&"set-default".into()))
+        );
+        assert_eq!(read_kernel_flavor(&env), Some(KernelFlavor::Mainline));
+        assert!(env.mock_files.borrow()[SBCTL_HOOK_PATH].contains("usr/lib/modules/*/vmlinuz"));
+    }
+
+    #[test]
+    fn bios_disabled_and_image_only_builds_do_not_need_a_signer() {
+        for firmware in [None, Some("0"), Some("1")] {
+            let env = MockEnv::default();
+            if let Some(state) = firmware {
+                mock_firmware(&env, state);
+            }
+            env.mock_files.borrow_mut().insert("/etc/mkinitcpio.d/linux-zen.preset".into(),
+                "PRESETS=(default)\nALL_kver=/boot/vmlinuz-linux-zen\ndefault_image=/boot/initramfs-linux-zen.img\n#default_uki=/efi/EFI/Linux/unused.efi\n".into());
+            rebuild_all(&env).unwrap();
+            assert_eq!(
+                *env.cmd_log.borrow(),
+                [("sudo".into(), vec!["mkinitcpio".into(), "-P".into()])]
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_firmware_missing_signer_or_unconfigured_keys_stop_before_build() {
+        let mut env = secure_env();
+        mock_uki(&env, "linux", "/boot/EFI/Linux/main.efi");
+        mock_firmware(&env, "unexpected");
+        assert!(rebuild_all(&env).is_err());
+        mock_firmware(&env, "1");
+        env.available_commands.remove("sbctl");
+        assert!(rebuild_all(&env).is_err());
+        env.available_commands.insert("sbctl".into());
+        mock_output(
+            &env,
+            "sudo",
+            &["sbctl", "setup", "--print-state", "--json"],
+            r#"{"installed":false}"#,
+        );
+        assert!(rebuild_all(&env).is_err());
+        assert!(env.cmd_log.borrow().is_empty());
+    }
+
+    #[test]
+    fn unsafe_or_computed_targets_stop_before_rebuilding() {
+        for line in [
+            "default_uki=\"/boot/EFI/Linux/$name.efi\"",
+            "default_uki=/boot/EFI/Linux/../other.efi",
+            "default_uki=/tmp/unknown.efi",
+            "default_uki=/boot/EFI/Linux/foo.efi\ndefault_options='-U /tmp/other.efi'",
+            "default_uki=/boot/EFI/Linux/foo.efi\ndefault_options='--help'",
+            "default_uki=/boot/EFI/Linux/foo.efi\ndefault_uki=/boot/EFI/Linux/bar.efi",
+            "source /tmp/other",
+        ] {
+            let env = secure_env();
+            env.mock_files.borrow_mut().insert(
+                LTS_PRESET_PATH.into(),
+                format!("PRESETS=(default)\nALL_kver=/boot/vmlinuz-linux-lts\n{line}\n"),
+            );
+            assert!(rebuild_all(&env).is_err(), "{line}");
+            assert!(env.cmd_log.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn verification_requires_positive_evidence_for_the_exact_output() {
+        let path = "/boot/EFI/Linux/arch-linux.efi";
+        for response in [
+            "not JSON",
+            "[]",
+            "null",
+            r#"[{"file_name":"/boot/EFI/Linux/arch-linux.efi","is_signed":0}]"#,
+            r#"[{"file_name":"/boot/EFI/Linux/arch-linux.efi","is_signed":-1}]"#,
+            r#"[{"file_name":"/boot/EFI/Linux/unrelated.efi","is_signed":1}]"#,
+        ] {
+            let env = secure_env();
+            mock_uki(&env, "linux", path);
+            mock_output(&env, "sudo", &["sbctl", "verify", "--json", path], response);
+            assert!(rebuild_all(&env).is_err(), "{response}");
+            assert!(env.cmd_log.borrow().iter().any(|(_, args)| args
+                == &[
+                    "/usr/bin/cp",
+                    "-T",
+                    "--",
+                    "/var/tmp/genoa-arch-linux.efi.1234567890",
+                    path
+                ]));
+        }
+    }
+
+    #[test]
+    fn signing_failure_restores_all_previous_images_and_keeps_nvidia_pending() {
+        use crate::graphics::{NvidiaArch, apply_nvidia_configs};
+        let env = secure_env();
+        let main = "/boot/EFI/Linux/arch-linux.efi";
+        let zen = "/boot/EFI/Linux/zen.efi";
+        mock_uki(&env, "linux", main);
+        mock_uki(&env, "linux-zen", zen);
+        env.failing_commands.borrow_mut().insert((
+            "sudo".into(),
+            ["sbctl", "sign", "--save", "--output", zen, zen]
+                .map(String::from)
+                .into(),
+        ));
+        let marker = Path::new("/etc/genoa/migrations/nvidia-initramfs.pending");
+        assert!(apply_nvidia_configs(&NvidiaArch::Turing, &env).is_err());
+        assert!(env.path_exists(marker));
+        for path in [main, zen] {
+            assert!(
+                env.cmd_log
+                    .borrow()
+                    .iter()
+                    .any(|(_, args)| args[0] == "/usr/bin/cp" && args.last().unwrap() == path)
+            );
+        }
+        env.failing_commands.borrow_mut().clear();
+        apply_nvidia_configs(&NvidiaArch::Turing, &env).unwrap();
+        assert!(!env.path_exists(marker));
+    }
+
+    #[test]
+    fn failed_backup_stops_before_mkinitcpio() {
+        let env = secure_env();
+        let image = "/boot/EFI/Linux/main.efi";
+        mock_uki(&env, "linux", image);
+        let backup = "/var/tmp/genoa-main.efi.1234567890";
+        env.failing_commands.borrow_mut().insert((
+            "sudo".into(),
+            ["/usr/bin/cp", "-T", "--", image, backup]
+                .map(String::from)
+                .into(),
+        ));
+        assert!(rebuild_all(&env).is_err());
+        let log = env.cmd_log.borrow();
+        assert!(
+            log.iter()
+                .any(|(_, args)| args == &["/usr/bin/rm", "--", backup])
+        );
+        assert!(!log.iter().any(|(_, args)| args[0] == "mkinitcpio"));
+    }
+
+    #[test]
+    fn missing_or_non_uki_output_is_never_signed() {
+        for kind in ["", "f"] {
+            let env = secure_env();
+            let image = "/boot/EFI/Linux/main.efi";
+            mock_uki(&env, "linux", image);
+            mock_output(&env, "sudo", &["bootctl", "kernel-identify", image], "pe\n");
+            mock_output(
+                &env,
+                "sudo",
+                &[
+                    "/usr/bin/find",
+                    "/boot/EFI/Linux",
+                    "-maxdepth",
+                    "1",
+                    "-iname",
+                    "main.efi",
+                    "-printf",
+                    "%y",
+                ],
+                kind,
+            );
+            let error = rebuild_all(&env).unwrap_err().to_string();
+            assert!(error.contains(if kind.is_empty() {
+                "did not produce"
+            } else {
+                "Refusing to sign"
+            }));
+            assert!(
+                !env.cmd_log
+                    .borrow()
+                    .iter()
+                    .any(|(_, args)| args[0] == "sbctl")
+            );
+        }
+    }
+
+    #[test]
+    fn failed_build_keeps_the_backup_if_restore_also_fails() {
+        let env = secure_env();
+        let path = "/boot/EFI/Linux/zen.efi";
+        let backup = "/var/tmp/genoa-zen.efi.1234567890";
+        mock_uki(&env, "linux-zen", path);
+        env.failing_commands.borrow_mut().extend([
+            ("sudo".into(), vec!["mkinitcpio".into(), "-P".into()]),
+            (
+                "sudo".into(),
+                ["/usr/bin/cp", "-T", "--", backup, path]
+                    .map(String::from)
+                    .into(),
+            ),
+        ]);
+        let error = rebuild_all(&env).unwrap_err().to_string();
+        assert!(error.contains(backup));
+        assert!(
+            !env.cmd_log
+                .borrow()
+                .iter()
+                .any(|(_, args)| args[0] == "/usr/bin/rm")
         );
     }
 }

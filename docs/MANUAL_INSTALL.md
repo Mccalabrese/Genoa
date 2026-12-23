@@ -69,10 +69,20 @@ Do not apply that hook conversion blindly. The wizard leaves nonstandard setups 
 
 On a fresh install, the wizard defaults to the LTS kernel. It records the choice in `/etc/genoa/kernel-policy` as `lts` or `mainline`.
 
-- **LTS (default):** Install `linux`, `linux-headers`, `linux-lts`, and `linux-lts-headers`. If systemd-boot and a BLS `$BOOT` partition are detected, the wizard configures a separate `genoa-linux-lts.efi` UKI, builds it, and selects it as the default while keeping mainline available. With Secure Boot enabled, it signs and verifies the UKI with `sbctl` and installs a Pacman hook to sign later kernel images. If systemd-boot or a BLS boot partition is not found, it installs LTS without changing the bootloader default.
+- **LTS (default):** Install `linux`, `linux-headers`, `linux-lts`, and `linux-lts-headers`. If systemd-boot and a BLS `$BOOT` partition are detected, the wizard configures a separate `genoa-linux-lts.efi` UKI, builds it, and selects it as the default while keeping mainline available. If systemd-boot or a BLS boot partition is not found, it installs LTS without changing the bootloader default.
 - **Mainline:** Keep the existing `linux` and `linux-headers` packages and record `mainline` as the policy.
 
 The LTS UKI setup edits `/etc/mkinitcpio.d/linux-lts.preset`, runs `mkinitcpio -p linux-lts`, and, when supported, uses `bootctl` to validate and select the new entry. Read `sysScripts/install-wizard/src/kernel.rs` before reproducing this on a different bootloader.
+
+### 3.3 Secure Boot and unified kernel images
+
+Signing follows the active mkinitcpio presets independently of the kernel selection. When the wizard runs `mkinitcpio -P` with Secure Boot enabled, it checks every active UKI output, including mainline, LTS, Zen and fallback images. The initial `-p linux-lts` build covers only that preset. Routine rebuilds leave the boot default alone.
+
+For UKIs, configure `sbctl` and ensure `bootctl` is available before starting. The wizard reads literal preset assignments without executing them. It accepts UKIs in `/boot/EFI/Linux`, `/efi/EFI/Linux` and `/boot/efi/EFI/Linux`. It stops before rebuilding if it cannot determine the outputs safely, for example with computed paths or unsupported preset options. A preset that produces only a conventional initramfs needs no UKI signature.
+
+The wizard backs up existing UKIs under `/var/tmp/genoa-<filename>.<random>`, rebuilds, checks each image type, then signs and verifies each path with `sbctl`. On a build, signing or verification error it attempts to restore the previous images. A new image has no backup, and a power loss can interrupt recovery. **If the rebuild fails, verify the boot images before rebooting.** If restoration fails, the error includes the retained backup path.
+
+For later package transactions, Genoa's Pacman hook runs `sbctl sign-all` for registered files. The wizard preserves custom edits to that hook. Manual builds and Pacman transactions run outside the wizard's backup and verification steps.
 
 ## 4. Install graphics drivers for the detected hardware
 
@@ -91,7 +101,7 @@ The wizard also preserves existing kernel options while adding missing `nvidia-d
 
 During upgrades, the wizard removes `/etc/modprobe.d/99-nvidia-uvm-blacklist.conf` only if it is a regular file containing just `blacklist nvidia_uvm` apart from surrounding whitespace.
 
-Before changing any of these NVIDIA boot files or removing the old blacklist, the wizard creates an empty `/etc/genoa/migrations/nvidia-initramfs.pending` file. It clears that marker only after `mkinitcpio -P` succeeds. If setup stops partway through, the next NVIDIA configuration pass checks the files again, finishes any remaining changes, and rebuilds even if the files already match. With no changes and no pending marker, it skips the rebuild.
+Before changing any of these NVIDIA boot files or removing the old blacklist, the wizard creates an empty `/etc/genoa/migrations/nvidia-initramfs.pending` file. It clears that marker only after `mkinitcpio -P` and all required UKI signing and verification steps succeed. If setup stops partway through, the next NVIDIA configuration pass checks the files again, finishes any remaining changes, and rebuilds even if the files already match. With no changes and no pending marker, it skips the rebuild.
 
 The wizard creates `/usr/local/bin/sway-hybrid` from the detected iGPU. On one specifically matched Dell Pro Max 16 hardware pair, it also writes the iGPU render-device marker used by the Niri launcher.
 
