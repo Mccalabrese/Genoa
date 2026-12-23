@@ -5,6 +5,7 @@
 //! select matching NVIDIA modules instead of silently changing kernel tracks.
 
 mod boot_paths;
+mod rollback;
 mod secure_boot;
 
 use std::path::{Path, PathBuf};
@@ -195,7 +196,7 @@ fn rebuild(sys: &impl CmdExecutor, scope: Rebuild<'_>) -> std::io::Result<()> {
     }
 
     let images = secure_boot::targets(sys, &scope)?;
-    if images.is_empty() {
+    if !images.values().any(|kind| *kind == secure_boot::Image::Uki) {
         return build();
     }
     secure_boot::rebuild_signed(sys, &images, build)?;
@@ -326,6 +327,17 @@ mod tests {
                 "ALL_kver=/boot/vmlinuz-{kernel}\nPRESETS=('default')\ndefault_uki=\"{image}\"\n"
             ),
         );
+        mock_image(env, image, "f");
+        mock_output(env, "sudo", &["bootctl", "kernel-identify", image], "uki\n");
+        mock_output(
+            env,
+            "sudo",
+            &["sbctl", "verify", "--json", image],
+            &serde_json::json!([{"file_name":image, "is_signed":1}]).to_string(),
+        );
+    }
+
+    fn mock_image(env: &MockEnv, image: &str, kind: &str) {
         let (dir, file) = image.rsplit_once('/').unwrap();
         mock_output(
             env,
@@ -340,7 +352,7 @@ mod tests {
                 "-printf",
                 "%y",
             ],
-            "f",
+            kind,
         );
         mock_output(
             env,
@@ -350,13 +362,6 @@ mod tests {
                 &format!("/var/tmp/genoa-{file}.XXXXXXXXXX"),
             ],
             &format!("/var/tmp/genoa-{file}.1234567890\n"),
-        );
-        mock_output(env, "sudo", &["bootctl", "kernel-identify", image], "uki\n");
-        mock_output(
-            env,
-            "sudo",
-            &["sbctl", "verify", "--json", image],
-            &serde_json::json!([{"file_name":image, "is_signed":1}]).to_string(),
         );
     }
 
@@ -526,7 +531,7 @@ mod tests {
     }
 
     #[test]
-    fn secure_boot_saves_the_uki_and_installs_a_resigning_hook() {
+    fn secure_boot_signs_the_uki_and_installs_a_resigning_hook() {
         let env = secure_env();
         mock_uki(&env, "linux-lts", "/boot/EFI/Linux/genoa-linux-lts.efi");
         mock_uki(&env, "linux", "/boot/EFI/Linux/arch-linux.efi");
@@ -549,7 +554,6 @@ mod tests {
                     == [
                         "sbctl",
                         "sign",
-                        "--save",
                         "--output",
                         "/boot/EFI/Linux/genoa-linux-lts.efi",
                         "/boot/EFI/Linux/genoa-linux-lts.efi",
@@ -651,7 +655,7 @@ mod tests {
         for path in [main, lts, zen, rescue] {
             assert!(
                 log.iter()
-                    .any(|(_, args)| args == &["sbctl", "sign", "--save", "--output", path, path])
+                    .any(|(_, args)| args == &["sbctl", "sign", "--output", path, path])
             );
         }
         assert!(
@@ -756,7 +760,7 @@ mod tests {
         mock_uki(&env, "linux-zen", zen);
         env.failing_commands.borrow_mut().insert((
             "sudo".into(),
-            ["sbctl", "sign", "--save", "--output", zen, zen]
+            ["sbctl", "sign", "--output", zen, zen]
                 .map(String::from)
                 .into(),
         ));
@@ -774,6 +778,79 @@ mod tests {
         env.failing_commands.borrow_mut().clear();
         apply_nvidia_configs(&NvidiaArch::Turing, &env).unwrap();
         assert!(!env.path_exists(marker));
+    }
+
+    #[test]
+    fn hybrid_build_restores_initramfs_and_removes_only_new_outputs() {
+        let env = secure_env();
+        let first = "/boot/EFI/Linux/a.efi";
+        let second = "/boot/EFI/Linux/b.efi";
+        let initramfs = "/boot/initramfs-linux-lts.img";
+        mock_uki(&env, "linux-lts", first);
+        mock_uki(&env, "linux", second);
+        env.mock_files
+            .borrow_mut()
+            .get_mut(LTS_PRESET_PATH)
+            .unwrap()
+            .push_str(&format!("default_image={initramfs}\n"));
+        mock_output(
+            &env,
+            "sudo",
+            &["/usr/bin/realpath", "-e", "--", "/boot"],
+            "/boot",
+        );
+        mock_image(&env, initramfs, "f");
+        mock_image(&env, first, "");
+        mock_image(&env, second, "");
+        mock_output(&env, "sudo", &["sbctl", "verify", "--json", second], "[]");
+        let outputs = secure_boot::targets(&env, &Rebuild::All).unwrap();
+        let error = secure_boot::rebuild_signed(&env, &outputs, || {
+            mock_image(&env, first, "f");
+            mock_image(&env, second, "f");
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains(second));
+        let log = env.cmd_log.borrow();
+        for path in [first, second] {
+            assert!(
+                log.iter()
+                    .any(|(_, args)| args == &["/usr/bin/rm", "--", path])
+            );
+        }
+        assert!(log.iter().any(|(_, args)| args
+            == &[
+                "/usr/bin/cp",
+                "-T",
+                "--",
+                "/var/tmp/genoa-initramfs-linux-lts.img.1234567890",
+                initramfs
+            ]));
+        assert!(!log.iter().any(|(_, args)| args.contains(&"--save".into())
+            || (args[0] == "sbctl" && args.contains(&initramfs.into()))));
+    }
+
+    #[test]
+    fn failed_build_removes_partial_output_but_never_a_replacement_symlink() {
+        for kind in ["f", "l", ""] {
+            let env = secure_env();
+            let path = "/boot/EFI/Linux/new.efi";
+            mock_uki(&env, "linux", path);
+            mock_image(&env, path, "");
+            let outputs = secure_boot::targets(&env, &Rebuild::All).unwrap();
+            let error = secure_boot::rebuild_signed(&env, &outputs, || {
+                mock_image(&env, path, kind);
+                Err(std::io::Error::other("build failed"))
+            })
+            .unwrap_err();
+            let removed = env
+                .cmd_log
+                .borrow()
+                .iter()
+                .any(|(_, args)| args == &["/usr/bin/rm", "--", path]);
+            assert_eq!(removed, kind == "f");
+            assert_eq!(error.to_string().contains("Check new output"), kind == "l");
+        }
     }
 
     #[test]

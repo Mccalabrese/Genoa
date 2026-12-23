@@ -65,3 +65,17 @@ pub(super) fn check_directory(sys: &impl CmdExecutor, dir: &str, may_create: boo
     }
     Ok(())
 }
+
+pub(super) fn validate_initramfs(path: &str, roots: &[String]) -> Result<()> {
+    // /boot may be an ordinary directory when only the ESP is mounted at /efi.
+    if let Some((dir, name)) = path.rsplit_once('/')
+        && (dir == "/boot" || roots.iter().any(|root| root == dir))
+        && safe_name(name)
+        && name.ends_with(".img")
+    {
+        return Ok(());
+    }
+    Err(Error::other(format!(
+        "Cannot safely back up initramfs at {path}"
+    )))
+}

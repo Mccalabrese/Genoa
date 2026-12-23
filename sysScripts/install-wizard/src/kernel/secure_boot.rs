@@ -2,7 +2,7 @@
 //! Never source a preset, scan the ESP for files to sign, or infer an image
 //! name from the running kernel. Only active outputs of this build qualify.
 
-use super::{LTS_PRESET_PATH, Rebuild, boot_paths};
+use super::{LTS_PRESET_PATH, Rebuild, boot_paths, rollback};
 use crate::traits::CmdExecutor;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,7 +36,15 @@ pub(super) fn enabled(sys: &impl CmdExecutor) -> Result<bool> {
     }
 }
 
-pub(super) fn targets(sys: &impl CmdExecutor, scope: &Rebuild<'_>) -> Result<BTreeSet<String>> {
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Image {
+    Uki,
+    Initramfs,
+}
+
+pub(super) type Outputs = BTreeMap<String, Image>;
+
+pub(super) fn targets(sys: &impl CmdExecutor, scope: &Rebuild<'_>) -> Result<Outputs> {
     let paths = match scope {
         Rebuild::Lts(_) => vec![Path::new(LTS_PRESET_PATH).to_owned()],
         Rebuild::All => sys
@@ -51,38 +59,47 @@ pub(super) fn targets(sys: &impl CmdExecutor, scope: &Rebuild<'_>) -> Result<BTr
             "No mkinitcpio presets found. Refusing to guess Secure Boot outputs.",
         ));
     }
-    let mut images = BTreeSet::new();
+    let mut images = Outputs::new();
     for path in paths {
         let preset = sys.read_file_to_string(&path)?;
         let outputs = preset_images(&preset).ok_or_else(|| Error::other(format!(
-            "Cannot safely determine the active UKIs in {}. Review this preset before rebuilding with Secure Boot.",
+            "Cannot safely determine the active images in {}. Review this preset before rebuilding with Secure Boot.",
             path.display()
         )))?;
-        for output in outputs {
+        for (output, kind) in outputs {
             if images
-                .iter()
-                .any(|existing: &String| existing.eq_ignore_ascii_case(output))
+                .keys()
+                .any(|existing| existing.eq_ignore_ascii_case(output))
             {
                 return Err(Error::other(format!(
-                    "Multiple presets write the same UKI: {output}"
+                    "Multiple presets write the same image: {output}"
                 )));
             }
-            images.insert(output.to_owned());
+            images.insert(output.to_owned(), kind);
         }
     }
     if let Rebuild::Lts(uki) = scope
-        && !uki.path.to_str().is_some_and(|path| images.contains(path))
+        && !uki
+            .path
+            .to_str()
+            .is_some_and(|path| images.get(path) == Some(&Image::Uki))
     {
         return Err(Error::other(
             "The active LTS preset does not produce the requested boot entry.",
         ));
     }
-    if !images.is_empty() {
+    // With no UKIs we use the conventional mkinitcpio recovery path.
+    if images.values().any(|kind| *kind == Image::Uki) {
         let roots = boot_paths::roots(sys)?;
         let mut checked = BTreeSet::new();
-        for path in &images {
-            boot_paths::validate_uki(path, &roots)?;
-            let (directory, _) = path.rsplit_once('/').unwrap();
+        for (path, kind) in &images {
+            match kind {
+                Image::Uki => boot_paths::validate_uki(path, &roots)?,
+                Image::Initramfs => boot_paths::validate_initramfs(path, &roots)?,
+            }
+            let (directory, _) = path
+                .rsplit_once('/')
+                .ok_or_else(|| Error::other("Invalid boot image path"))?;
             if checked.insert(directory) {
                 boot_paths::check_directory(sys, directory, false)?;
             }
@@ -108,7 +125,7 @@ fn literal(value: &str) -> Option<&str> {
     (tail.trim().is_empty() || tail.trim_start().starts_with('#')).then_some(word)
 }
 
-fn preset_images(preset: &str) -> Option<Vec<&str>> {
+fn preset_images(preset: &str) -> Option<Vec<(&str, Image)>> {
     let mut fields = BTreeMap::new();
     let mut active = None;
     for line in preset.lines().map(str::trim) {
@@ -160,7 +177,10 @@ fn preset_images(preset: &str) -> Option<Vec<&str>> {
             .or_else(|| field("efi_image"))
             .filter(|s| !s.is_empty())
         {
-            images.push(path);
+            images.push((path, Image::Uki));
+        }
+        if let Some(path) = field("image").filter(|s| !s.is_empty()) {
+            images.push((path, Image::Initramfs));
         }
     }
     Some(images)
@@ -217,10 +237,7 @@ fn sign_and_verify(sys: &impl CmdExecutor, image: &str) -> Result<()> {
     }
     // An existing sbctl database entry can redirect signing to a different
     // file. Keep the destination inside the set we backed up and will verify.
-    sys.run_cmd(
-        "sudo",
-        &["sbctl", "sign", "--save", "--output", image, image],
-    )?;
+    sys.run_cmd("sudo", &["sbctl", "sign", "--output", image, image])?;
     // sbctl 0.18 can exit successfully even for unsigned or missing images.
     let report = sys.command_output("sudo", &["sbctl", "verify", "--json", image])?;
     let files: Vec<Value> = serde_json::from_str(&report).map_err(|e| {
@@ -236,102 +253,22 @@ fn sign_and_verify(sys: &impl CmdExecutor, image: &str) -> Result<()> {
     Ok(())
 }
 
-// The ESP may be inaccessible to the desktop user. A successful find with
-// empty output means a new image, while a failed lookup must stop the build.
-fn existing_image(sys: &impl CmdExecutor, path: &str) -> Result<bool> {
-    let (directory, name) = path
-        .rsplit_once('/')
-        .ok_or_else(|| Error::other("Invalid UKI path"))?;
-    let kind = sys.command_output(
-        "sudo",
-        &[
-            "/usr/bin/find",
-            directory,
-            "-maxdepth",
-            "1",
-            "-iname",
-            name,
-            "-printf",
-            "%y",
-        ],
-    )?;
-    match kind.as_str() {
-        "f" => Ok(true),
-        "" => Ok(false),
-        _ => Err(Error::other(format!("Expected a regular UKI at {path}"))),
-    }
-}
-
-fn backup_image(sys: &impl CmdExecutor, image: &str) -> Result<String> {
-    // A root-owned 0600 copy off the ESP leaves room for mkinitcpio to build.
-    let (_, name) = image
-        .rsplit_once('/')
-        .ok_or_else(|| Error::other("Invalid UKI path"))?;
-    let prefix = format!("/var/tmp/genoa-{name}.");
-    let output =
-        sys.command_output("sudo", &["/usr/bin/mktemp", &format!("{prefix}XXXXXXXXXX")])?;
-    let backup = output.trim();
-    let suffix = backup.strip_prefix(&prefix).unwrap_or("");
-    if suffix.len() != 10 || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return Err(Error::other("Unexpected UKI backup path from mktemp"));
-    }
-    if let Err(error) = sys.run_cmd("sudo", &["/usr/bin/cp", "-T", "--", image, backup]) {
-        discard_backup(sys, backup);
-        return Err(error);
-    }
-    Ok(backup.to_owned())
-}
-
-fn discard_backup(sys: &impl CmdExecutor, backup: &str) {
-    if let Err(error) = sys.run_cmd("sudo", &["/usr/bin/rm", "--", backup]) {
-        eprintln!("   ⚠️  Could not remove UKI backup {backup}: {error}");
-    }
-}
-
 pub(super) fn rebuild_signed(
     sys: &impl CmdExecutor,
-    images: &BTreeSet<String>,
+    images: &Outputs,
     build: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     check_signer(sys)?;
-    let mut backups = Vec::new();
-    let mut started = false;
-    let result = (|| {
-        for image in images {
-            if existing_image(sys, image)? {
-                backups.push((image.as_str(), backup_image(sys, image)?));
-            }
-        }
-
-        started = true;
+    rollback::with_backups(sys, images.keys(), || {
         build()?;
-        for image in images {
-            if !existing_image(sys, image)? {
+        for (image, kind) in images {
+            if !rollback::existing_image(sys, image)? {
                 return Err(Error::other(format!("mkinitcpio did not produce {image}")));
             }
-            sign_and_verify(sys, image)?;
+            if *kind == Image::Uki {
+                sign_and_verify(sys, image)?;
+            }
         }
         Ok(())
-    })();
-
-    // A failed -P can still have replaced some presets. Restore all existing
-    // UKIs, including any whose signature had already been verified.
-    let mut restore_errors = Vec::new();
-    for (image, backup) in backups {
-        if started
-            && result.is_err()
-            && let Err(error) = sys.run_cmd("sudo", &["/usr/bin/cp", "-T", "--", &backup, image])
-        {
-            restore_errors.push(format!("Restore {image} from {backup}: {error}"));
-            continue;
-        }
-        discard_backup(sys, &backup);
-    }
-    if let Err(error) = result {
-        return Err(Error::other(format!(
-            "Secure Boot rebuild failed. Do not reboot until the boot images are verified. {error} {}",
-            restore_errors.join(" ")
-        )));
-    }
-    Ok(())
+    })
 }
