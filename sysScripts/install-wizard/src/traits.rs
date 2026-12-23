@@ -46,4 +46,9 @@ pub trait CmdExecutor {
     fn create_root_dir_all(&self, path: &std::path::Path) -> Result<(), std::io::Error>;
     fn list_dir_file_names(&self, path: &std::path::Path) -> Result<Vec<String>, std::io::Error>;
     fn is_symlink(&self, path: &std::path::Path) -> bool;
+    /// Check the directory entry itself, without following a final symlink.
+    fn is_regular_file(&self, path: &std::path::Path) -> std::io::Result<bool>;
+    /// Remove a regular file at an absolute path. Return false only if absent.
+    /// Reject symlinks (including dangling ones), directories and special files.
+    fn remove_root_regular_file(&self, path: &std::path::Path) -> std::io::Result<bool>;
 }

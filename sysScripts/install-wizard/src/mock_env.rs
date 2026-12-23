@@ -220,20 +220,20 @@ impl CmdExecutor for MockEnv {
         {
             return Ok(false);
         }
-        self.cmd_log.borrow_mut().push((
-            "sudo".to_string(),
-            vec![
-                "install".to_string(),
-                "-m".to_string(),
-                mode.to_string(),
-                "-o".to_string(),
-                "root".to_string(),
-                "-g".to_string(),
-                "root".to_string(),
-                "/tmp/mock_file".to_string(),
-                path_str.to_string(),
+        self.run_cmd(
+            "sudo",
+            &[
+                "install",
+                "-m",
+                mode,
+                "-o",
+                "root",
+                "-g",
+                "root",
+                "/tmp/mock_file",
+                path_str,
             ],
-        ));
+        )?;
         self.mock_files
             .borrow_mut()
             .insert(path_str.to_string(), content.to_string());
@@ -292,5 +292,70 @@ impl CmdExecutor for MockEnv {
         path.to_str()
             .map(|p| self.symlink_paths.borrow().contains_key(p))
             .unwrap_or(false)
+    }
+    fn is_regular_file(&self, path: &std::path::Path) -> std::io::Result<bool> {
+        Ok(!self.is_symlink(path)
+            && path
+                .to_str()
+                .is_some_and(|p| self.mock_files.borrow().contains_key(p)))
+    }
+    fn remove_root_regular_file(&self, path: &std::path::Path) -> std::io::Result<bool> {
+        if !path.is_absolute() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Root file path must be absolute: {}", path.display()),
+            ));
+        }
+        let path_str = path.to_str().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Path contains invalid UTF-8",
+            )
+        })?;
+        if self.is_symlink(path) || self.path_is_dir(path) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Refusing to remove non-regular file: {}", path.display()),
+            ));
+        }
+        if !self.mock_files.borrow().contains_key(path_str) {
+            return Ok(false);
+        }
+        self.run_cmd("sudo", &["/usr/bin/rm", "--", path_str])?;
+        self.mock_files.borrow_mut().remove(path_str);
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn removal_only_reports_absence_for_missing_files() {
+        let env = MockEnv::default();
+        env.mock_files
+            .borrow_mut()
+            .insert("/file".into(), "test".into());
+        env.create_dir_all(Path::new("/dir")).unwrap();
+        env.symlink_paths
+            .borrow_mut()
+            .insert("/link".into(), "/file".into());
+
+        for path in ["relative", "/dir", "/link"] {
+            let error = env.remove_root_regular_file(Path::new(path)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        assert!(env.cmd_log.borrow().is_empty());
+
+        let file = Path::new("/file");
+        assert!(env.remove_root_regular_file(file).unwrap());
+        assert!(!env.remove_root_regular_file(file).unwrap());
+        let dangling = env
+            .remove_root_regular_file(Path::new("/link"))
+            .unwrap_err();
+        assert_eq!(dangling.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(env.cmd_log.borrow().len(), 1);
     }
 }

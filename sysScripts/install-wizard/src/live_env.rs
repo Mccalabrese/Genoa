@@ -248,6 +248,37 @@ impl CmdExecutor for LiveEnv {
     fn is_symlink(&self, path: &Path) -> bool {
         path.is_symlink()
     }
+    fn is_regular_file(&self, path: &Path) -> std::io::Result<bool> {
+        match symlink_metadata(path) {
+            Ok(metadata) => Ok(metadata.is_file()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+    fn remove_root_regular_file(&self, path: &Path) -> Result<bool, Error> {
+        if !path.is_absolute() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!("Root file path must be absolute: {}", path.display()),
+            ));
+        }
+        match symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("Refusing to remove non-regular file: {}", path.display()),
+                ));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "Path contains invalid UTF-8"))?;
+        self.run_cmd("sudo", &["/usr/bin/rm", "--", path_str])?;
+        Ok(true)
+    }
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -320,6 +351,37 @@ mod tests {
 
         make_executable(&cmd_path);
         assert!(env.command_exists(cmd));
+    }
+
+    #[test]
+    fn cleanup_excludes_symlinks_and_special_files() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("file");
+        let link = dir.path().join("link");
+        let dangling = dir.path().join("dangling");
+        let missing = dir.path().join("missing");
+        let fifo = dir.path().join("fifo");
+        fs::write(&file, "test").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+        assert!(
+            Command::new("/usr/bin/mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        assert!(LiveEnv.is_regular_file(&file).unwrap());
+        assert!(!LiveEnv.is_regular_file(&missing).unwrap());
+        assert!(!LiveEnv.remove_root_regular_file(&missing).unwrap());
+        for path in [dir.path(), &link, &dangling, &fifo] {
+            assert!(!LiveEnv.is_regular_file(path).unwrap());
+            let error = LiveEnv.remove_root_regular_file(path).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert!(fs::symlink_metadata(path).is_ok());
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), "test");
     }
 
     #[test]
