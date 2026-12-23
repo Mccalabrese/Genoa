@@ -1,49 +1,29 @@
-# Starlight Starter Kit: Basics
+# Genoa website
 
-[![Built with Starlight](https://astro.badg.es/v2/built-with-starlight/tiny.svg)](https://starlight.astro.build)
+Astro and Starlight publish the site at [mccalabrese.github.io/Genoa/](https://mccalabrese.github.io/Genoa/).
 
-```
-npm create astro@latest -- --template starlight
-```
+## Local development
 
-> 🧑‍🚀 **Seasoned astronaut?** Delete this file. Have fun!
+Run these commands from `website/` with a current Node.js LTS installation.
 
-## 🚀 Project Structure
-
-Inside of your Astro + Starlight project, you'll see the following folders and files:
-
-```
-.
-├── public/
-├── src/
-│   ├── assets/
-│   ├── content/
-│   │   └── docs/
-│   └── content.config.ts
-├── astro.config.mjs
-├── package.json
-└── tsconfig.json
+```sh
+npm ci
+npm run build
+npm run preview
 ```
 
-Starlight looks for `.md` or `.mdx` files in the `src/content/docs/` directory. Each file is exposed as a route based on its file name.
+Open the preview URL with `/Genoa/` appended. For live editing, run `npm run dev -- --background`. Use `npm run astro -- dev stop` to stop the development server.
 
-Images can be added to `src/assets/` and embedded in Markdown with a relative link.
+## Editing the site
 
-Static assets, like favicons, can be placed in the `public/` directory.
+- The homepage is `src/content/docs/index.mdx`. It uses the splash header, harbor illustration, desktop gallery, tools, and guides in `src/components/`.
+- The project README generates `/Genoa/about/`. Edit the repository README, the Markdown files in `docs/`, and the originals under `screenshots/`. Running `npm run sync` refreshes the generated files.
+- The tool directory reads the manifests, binary targets, and service files in `sysScripts/` during the build. Set a friendly name, icon, and summary in `src/tools.ts`. New crates appear even without an entry.
+- Add a tool screenshot as `screenshots/<directory-name>.png` at the repository root. The drawer checks that name first, then a configured legacy filename, then executable names such as `genoa-packages.png`. A camera marks each tool with a screenshot. The desktop gallery uses `niri.png`, `sway.png`, and `gnome.png`.
+- The production build checks the landing page, tool coverage, and local page and asset links. Run `npm run postbuild` to repeat these checks against the current build.
 
-## 🧞 Commands
+## Publishing
 
-All commands are run from the root of the project, from a terminal:
+In [Settings → Pages](https://github.com/Mccalabrese/Genoa/settings/pages), set **Build and deployment → Source** to **GitHub Actions**. Branch publishing can overwrite the Astro site with the root README on any push to main.
 
-| Command                   | Action                                           |
-| :------------------------ | :----------------------------------------------- |
-| `npm install`             | Installs dependencies                            |
-| `npm run dev`             | Starts local dev server at `localhost:4321`      |
-| `npm run build`           | Build your production site to `./dist/`          |
-| `npm run preview`         | Preview your build locally, before deploying     |
-| `npm run astro ...`       | Run CLI commands like `astro add`, `astro check` |
-| `npm run astro -- --help` | Get help using the Astro CLI                     |
-
-## 👀 Want to learn more?
-
-Check out [Starlight’s docs](https://starlight.astro.build/), read [the Astro documentation](https://docs.astro.build), or jump into the [Astro Discord server](https://astro.build/chat).
+[Deploy Website](https://github.com/Mccalabrese/Genoa/actions/workflows/deploy-site.yml) checks the publishing source and deploys the built site when website inputs change on main. After changing the Pages setting, run the workflow on main or merge the website PR. Verify that the project root shows the desktop gallery and that About contains the README.

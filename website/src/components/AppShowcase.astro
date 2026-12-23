@@ -1,282 +1,131 @@
 ---
-const REPO = 'https://github.com/Mccalabrese/Genoa/tree/main/sysScripts';
-const BASE = '/Genoa';
-
-const apps = [
-  {
-    id: 'sidebar',
-    name: 'sidebar',
-    tag: 'GTK4 · EDS',
-    summary: 'Quick-toggle desktop sidebar with system controls and GNOME Calendar / Evolution Data Server sync via Clepsydre.',
-    image: `${BASE}/screenshots/sidebar.png`,
-    alt: 'Genoa GTK4 sidebar showing calendar and controls',
-    href: `${REPO}/sidebar`,
-  },
-  {
-    id: 'clip-manager',
-    name: 'clip-manager',
-    tag: 'Wayland',
-    summary: 'Fast Wayland clipboard history manager built in Rust for instant search and paste recall.',
-    image: `${BASE}/screenshots/clipboard.png`,
-    alt: 'Genoa clipboard manager interface',
-    href: `${REPO}/clip-manager`,
-  },
-  {
-    id: 'cloudflare-toggle',
-    name: 'cloudflare-toggle',
-    tag: 'Polkit · DNS',
-    summary: 'Scoped Polkit helper and toggle for switching encrypted DNS cleanly without leaving a root shell open.',
-    image: `${BASE}/screenshots/DNS.png`,
-    alt: 'Genoa Cloudflare DNS toggle interface',
-    href: `${REPO}/cloudflare-toggle`,
-  },
-  {
-    id: 'kb-launcher',
-    name: 'kb-launcher',
-    tag: 'Keybinds',
-    summary: 'Interactive keybinding cheat sheet and launcher so compositor shortcuts stay discoverable.',
-    image: `${BASE}/screenshots/keyhints.png`,
-    alt: 'Genoa keybinding hints overlay',
-    href: `${REPO}/kb-launcher`,
-  },
-  {
-    id: 'waybar-finance',
-    name: 'waybar-finance',
-    tag: 'Waybar · TUI',
-    summary: 'Lightweight market ticker module for Waybar paired with an expandable terminal UI view.',
-    image: `${BASE}/screenshots/waybar-finance-tui.png`,
-    alt: 'Waybar Finance TUI view',
-    href: `${REPO}/waybar-finance`,
-  },
-  {
-    id: 'waybar-weather',
-    name: 'waybar-weather',
-    tag: 'Waybar',
-    summary: 'Minimal Rust weather status module and tooltip for Waybar.',
-    image: `${BASE}/screenshots/waybar-weather.png`,
-    alt: 'Waybar Weather tooltip',
-    href: `${REPO}/waybar-weather`,
-  },
-  {
-    id: 'emoji-picker',
-    name: 'emoji-picker',
-    tag: 'CLI / UI',
-    summary: 'Low-latency emoji picker designed to stay out of the way on Wayland.',
-    image: `${BASE}/screenshots/emoji.png`,
-    alt: 'Genoa emoji picker',
-    href: `${REPO}/emoji-picker`,
-  },
-  {
-    id: 'radio-menu',
-    name: 'radio-menu',
-    tag: 'Audio',
-    summary: 'Stream internet radio stations directly from a lightweight launcher menu.',
-    image: `${BASE}/screenshots/rofi-radio.png`,
-    alt: 'Genoa radio menu launcher',
-    href: `${REPO}/radio-menu`,
-  },
-];
+import { Search, X, ArrowUpRight, Camera } from '@lucide/astro';
+import { tools } from '../tools';
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const crateCount = tools.filter(tool => tool.kind === 'Rust crate').length;
 ---
 
-<div class="app-showcase not-content" data-app-showcase>
-  <div class="app-sidebar" role="tablist" aria-label="Genoa Rust applications">
-    {apps.map((app, i) => (
-      <button
-        type="button"
-        role="tab"
-        class:list={['app-tab', { 'is-active': i === 0 }]}
-        aria-selected={i === 0 ? 'true' : 'false'}
-        tabindex={i === 0 ? 0 : -1}
-        aria-controls={`app-panel-${app.id}`}
-        id={`app-tab-${app.id}`}
-        data-tab-index={i}
-      >
-        <span class="app-tab-name">{app.name}</span>
-        <span class="app-tab-tag">{app.tag}</span>
-      </button>
-    ))}
-  </div>
-
-  <div class="app-stage">
-    {apps.map((app, i) => (
-      <article
-        role="tabpanel"
-        id={`app-panel-${app.id}`}
-        aria-labelledby={`app-tab-${app.id}`}
-        class="app-panel"
-        hidden={i !== 0}
-        data-panel-index={i}
-      >
-        <div class="app-panel-head">
-          <div>
-            <h3>{app.name}</h3>
-            <p>{app.summary}</p>
-          </div>
-          <a class="app-source-link" href={app.href} target="_blank" rel="noopener noreferrer">
-            Source &rarr;
+<div class="drawer">
+  <section class="wrap section" id="tools">
+    <p class="eyebrow">Inside Genoa</p>
+    <div class="heading">
+      <h2>Desktop tools</h2>
+      <label hidden><Search size={19} />
+        <input type="search" aria-label="Search tools and binaries" placeholder="Search tools and binaries" />
+      </label>
+    </div>
+    <div class="tools">
+      {tools.map(({ title, id, name, files, Icon, href, kind, summary, image }) => (
+        <div class="tool" data-keywords={[name, ...files, kind, summary].join(' ')}>
+          <a href={href} class="tile">
+            <span class="icons">
+              <Icon size={28} strokeWidth={1.6} />
+              {image && <span class="camera" title="Screenshot available"><Camera size={17} /><span class="sr-only">Screenshot available</span></span>}
+            </span>
+            <strong>{title}</strong>
+            <code>{id}</code>
           </a>
+          <dialog aria-labelledby={`title-${id}`}>
+            <form method="dialog"><button aria-label="Close tool"><X size={22} /></button></form>
+            <p class="eyebrow">{kind}</p>
+            <h3 id={`title-${id}`}>{title}</h3>
+            <p>{summary}</p>
+            {image && (
+              <a class="preview" href={`${base}/screenshots/${image}`} target="_blank" rel="noopener" title="Open full-size screenshot">
+                <img src={`${base}/screenshots/${image}`} alt={`Screenshot of ${title}`} loading="lazy" />
+              </a>
+            )}
+            {name && <p class="metadata">Package <code>{name}</code></p>}
+            {files.length > 0 && <div class="files">
+              <strong>{name ? 'Binaries' : 'Service files'}</strong>
+              {files.map(file => <code>{file}</code>)}
+            </div>}
+            <a class="source" href={href}>View source <ArrowUpRight size={18} /></a>
+          </dialog>
         </div>
-        <div class="app-preview">
-          <img src={app.image} alt={app.alt} loading={i === 0 ? 'eager' : 'lazy'} />
-        </div>
-      </article>
-    ))}
-  </div>
+      ))}
+    </div>
+    <p role="status" class="result"></p>
+    <a class="source" href={`${base}/contributing/architecture/`}>
+      Explore all {crateCount} Rust crates on the architecture map <ArrowUpRight size={17} />
+    </a>
+  </section>
 </div>
 
 <script>
-  for (const root of document.querySelectorAll('[data-app-showcase]')) {
-    const tabs = root.querySelectorAll<HTMLButtonElement>('[data-tab-index]');
-    const panels = root.querySelectorAll<HTMLElement>('[data-panel-index]');
+  const tools = document.querySelectorAll<HTMLElement>('.tool');
+  const search = document.querySelector<HTMLInputElement>('#tools input')!;
+  const status = document.querySelector<HTMLElement>('#tools .result')!;
+  search.parentElement!.hidden = false;
+  search.addEventListener('input', () => {
+    const query = search.value.trim().toLowerCase();
+    let matches = 0;
+    for (const tool of tools) {
+      const index = tool.querySelector('.tile')!.textContent + ' ' + tool.dataset.keywords;
+      tool.hidden = !index.toLowerCase().includes(query);
+      if (!tool.hidden) matches++;
+    }
+    status.textContent = !query ? '' : matches ? `${matches} of ${tools.length} tools` : 'No matching tools. Try a package name or a binary.';
+  });
 
-    const activateTab = (idx: string, moveFocus = false) => {
-      tabs.forEach((tab) => {
-        const active = tab.dataset.tabIndex === idx;
-        tab.classList.toggle('is-active', active);
-        tab.setAttribute('aria-selected', String(active));
-        tab.tabIndex = active ? 0 : -1;
-        if (active && moveFocus) tab.focus();
-      });
-      panels.forEach((panel) => {
-        panel.hidden = panel.dataset.panelIndex !== idx;
-      });
-    };
-
-    tabs.forEach((tab) => {
-      tab.addEventListener('click', () => {
-        activateTab(tab.dataset.tabIndex ?? '0');
-      });
-
-      tab.addEventListener('keydown', (event) => {
-        const currentIndex = Number(tab.dataset.tabIndex);
-        let nextIndex = currentIndex;
-
-        switch (event.key) {
-          case 'ArrowRight':
-          case 'ArrowDown':
-            nextIndex = (currentIndex + 1) % tabs.length;
-            break;
-          case 'ArrowLeft':
-          case 'ArrowUp':
-            nextIndex = (currentIndex - 1 + tabs.length) % tabs.length;
-            break;
-          case 'Home':
-            nextIndex = 0;
-            break;
-          case 'End':
-            nextIndex = tabs.length - 1;
-            break;
-          default:
-            return;
-        }
-
-        event.preventDefault();
-        activateTab(String(nextIndex), true);
-      });
+  for (const tool of tools) {
+    const link = tool.querySelector('a')!;
+    const dialog = tool.querySelector('dialog')!;
+    link.setAttribute('aria-haspopup', 'dialog');
+    link.addEventListener('click', (event) => {
+      if (event.ctrlKey || event.metaKey || event.shiftKey) return;
+      event.preventDefault();
+      dialog.showModal();
+    });
+    dialog.addEventListener('click', event => {
+      if (event.target !== dialog) return;
+      const rect = dialog.getBoundingClientRect();
+      if (event.clientX < rect.left || event.clientX > rect.right ||
+          event.clientY < rect.top || event.clientY > rect.bottom) dialog.close();
     });
   }
 </script>
 
 <style>
-  .app-showcase {
-    display: grid;
-    grid-template-columns: 230px minmax(0, 1fr);
-    border: 1px solid var(--sl-color-hairline);
-    border-radius: 0.75rem;
-    overflow: hidden;
-    background: var(--sl-color-bg-nav);
-    margin: 1.5rem 0;
+  .drawer { background: #f0eee4; border-top: 1px solid var(--rule); }
+  .heading, label, .source, .files { display: flex; align-items: center; }
+  .heading { justify-content: space-between; gap: 1.4rem; flex-wrap: wrap; margin-bottom: 2rem; }
+  label { gap: .7rem; padding: .78rem 1rem; background: var(--paper); border-radius: .45rem; border: 1px solid #b6bdb6; width: min(100%, 20rem); }
+  label[hidden] { display: none; }
+  label:focus-within { outline: 2px solid var(--rust); }
+  label input { background: transparent; outline: none; border: none; width: 100%; font-size: .95rem; }
+  .tools { display: grid; grid-template-columns: repeat(5, minmax(0,1fr)); gap: .75rem; }
+  .tile {
+    display: flex; flex-direction: column; align-items: start; height: 100%; text-decoration: none;
+    border-radius: .65rem; border: 1px solid var(--rule); background: var(--paper); padding: 1.4rem;
   }
-  .app-sidebar {
-    display: flex;
-    flex-direction: column;
-    border-right: 1px solid var(--sl-color-hairline);
-    background: var(--sl-color-bg-sidebar);
-    max-height: 520px;
-    overflow-y: auto;
-  }
-  .app-tab {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 0.15rem;
-    padding: 0.75rem 1rem;
-    border: 0;
-    border-bottom: 1px solid var(--sl-color-hairline-light);
-    background: transparent;
-    color: var(--sl-color-text);
-    text-align: left;
-    cursor: pointer;
-    font: inherit;
-  }
-  .app-tab:hover {
-    background: var(--sl-color-gray-6);
-  }
-  .app-tab.is-active {
-    background: var(--sl-color-accent-low);
-    border-left: 3px solid var(--sl-color-accent);
-  }
-  .app-tab-name {
-    font-weight: 600;
-    font-size: 0.92rem;
-  }
-  .app-tab-tag {
-    font-size: 0.75rem;
-    color: var(--sl-color-gray-3);
-  }
-  .app-stage {
-    padding: 1.25rem;
-  }
-  .app-panel-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 1rem;
-    margin-bottom: 1rem;
-  }
-  .app-panel-head h3 {
-    margin: 0 0 0.25rem;
-    font-size: 1.15rem;
-  }
-  .app-panel-head p {
-    margin: 0;
-    color: var(--sl-color-gray-2);
-    font-size: 0.92rem;
-  }
-  .app-source-link {
-    white-space: nowrap;
-    font-size: 0.85rem;
-    font-weight: 600;
-    color: var(--sl-color-text-accent);
-    text-decoration: none;
-  }
-  .app-preview img {
-    width: 100%;
-    max-height: 400px;
-    object-fit: contain;
-    border-radius: 0.5rem;
-    border: 1px solid var(--sl-color-hairline-light);
-    background: var(--sl-color-black);
-  }
-  @media (max-width: 50rem) {
-    .app-showcase {
-      grid-template-columns: 1fr;
-    }
-    .app-sidebar {
-      flex-direction: row;
-      border-right: 0;
-      border-bottom: 1px solid var(--sl-color-hairline);
-      overflow-x: auto;
-      max-height: none;
-    }
-    .app-tab {
-      white-space: nowrap;
-      border-bottom: 0;
-      border-right: 1px solid var(--sl-color-hairline-light);
-    }
-    .app-tab.is-active {
-      border-left: 0;
-      border-bottom: 3px solid var(--sl-color-accent);
-    }
+  .icons { display: flex; width: 100%; align-items: center; justify-content: space-between; color: #17635d; margin-bottom: 1.55rem; }
+  .camera { display: flex; color: #667778; }
+  .tile:hover, .tile:focus-visible { border-color: var(--rust); background: #fff; }
+  .tile:hover :global(svg) { color: var(--rust); }
+  .tile strong { font-size: 1.08rem; letter-spacing: -.025em; }
+  code { font-size: .82rem; color: #506265; overflow-wrap: anywhere; }
+  .source { gap: .45rem; width: fit-content; font-weight: 680; margin-top: 1.7rem; }
+  .source:hover { color: var(--rust); }
+  .result:not(:empty) { margin-top: 1rem; }
+  .tool dialog { width: min(92vw, 35rem); padding: clamp(1.3rem, 4vw, 2.15rem); }
+  .tool dialog:has(.preview) { width: min(92vw, 48rem); }
+  form { float: right; }
+  form button { padding: .3rem; background: transparent; border: 0; }
+  h3 { font: 540 2.1rem/1.1 var(--display); letter-spacing: -.04em; margin-bottom: .9rem; }
+  .preview { display: block; width: fit-content; max-width: 100%; margin: 1.1rem auto; cursor: zoom-in; }
+  .preview img { display: block; max-height: 45dvh; max-width: 100%; margin-inline: auto; border-radius: .3rem; }
+  .metadata, .files { font-size: .88rem; font-weight: 700; }
+  .metadata { margin-top: 1.2rem; }
+  .files { gap: .4rem; flex-wrap: wrap; margin-top: .6rem; }
+  .metadata code, .files code { background: #e4e9df; border-radius: .2rem; padding: .2rem .35rem; font-weight: 400; }
+  @media (max-width: 70rem) { .tools { grid-template-columns: repeat(4, minmax(0,1fr)); } }
+  @media (max-width: 54rem) { .tools { grid-template-columns: repeat(3, minmax(0,1fr)); } }
+  @media (max-width: 40rem) {
+    .tools { grid-template-columns: repeat(2, minmax(0,1fr)); gap: .5rem; }
+    .tile { padding: 1rem .75rem; }
+    .tile strong { font-size: .97rem; }
+    code { font-size: .72rem; }
+    label { width: 100%; }
   }
 </style>

@@ -1,0 +1,108 @@
+---
+import { Columns3, PanelsTopLeft, Grid2x2, Expand, X } from '@lucide/astro';
+import { Image } from 'astro:assets';
+import niri from '../../../screenshots/niri.png';
+import sway from '../../../screenshots/sway.png';
+import gnome from '../../../screenshots/gnome.png';
+
+const sessions = [
+  { name: 'Niri', image: niri, Icon: Columns3, text: 'Scroll through a horizontal strip of tiled windows. Keep your editor, browser, and terminal side by side.' },
+  { name: 'Sway', image: sway, Icon: Grid2x2, text: 'Arrange windows with the keyboard in a tiling workspace configured for battery use.' },
+  { name: 'GNOME', image: gnome, Icon: PanelsTopLeft, text: 'Use a familiar desktop with floating windows, an activities overview, and GNOME’s built-in settings.' },
+];
+---
+
+<section id="desktops" class="wrap section">
+  <div>
+    <p class="eyebrow">Desktop sessions</p>
+    <h2>Three desktops.<br />One install.</h2>
+    <div class="choices" role="group" aria-label="Preview a desktop">
+      {sessions.map(({ name, Icon }, index) => (
+        <label>
+          <input type="radio" name="session" value={name} checked={index === 0} />
+          <Icon size={18} /> {name}
+        </label>
+      ))}
+    </div>
+    {sessions.map(({name, text}) => <p class="caption" data-session={name}>{text}</p>)}
+  </div>
+  <div class="views">
+    {sessions.map(({name, image}, index) => (
+      <a data-session={name} href={image.src} aria-label={`Enlarge ${name} screenshot`}>
+        <Image src={image} alt={`Genoa running ${name}`} widths={[680, 1100, 1600]} sizes="(max-width: 850px) 91vw, 55vw" loading={index === 0 ? 'eager' : 'lazy'} />
+        <span><Expand size={18} /></span>
+      </a>
+    ))}
+  </div>
+  <dialog aria-label="Desktop screenshot">
+    <form method="dialog"><button aria-label="Close screenshot"><X /></button></form>
+    <img alt="" />
+  </dialog>
+</section>
+
+<script>
+  const gallery = document.querySelector('#desktops')!;
+  const dialog = gallery.querySelector('dialog')!;
+  const image = dialog.querySelector('img')!;
+  for (const link of gallery.querySelectorAll<HTMLAnchorElement>('.views a')) {
+    link.addEventListener('click', (event) => {
+      if (event.ctrlKey || event.metaKey || event.shiftKey) return;
+      event.preventDefault();
+      image.alt = link.querySelector('img')!.alt;
+      image.src = link.href;
+      dialog.showModal();
+    });
+  }
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog) dialog.close();
+  });
+</script>
+
+<style>
+  section { display: grid; grid-template-columns: 2fr 3.3fr; align-items: center; gap: 5%; }
+  .choices { display: flex; gap: .45rem; margin: 1.8rem 0 1.2rem; }
+  label {
+    position: relative; display: flex; align-items: center; gap: .5rem;
+    border: 1px solid #b6bdb6; border-radius: .45rem;
+    padding: .62rem 1rem; font-size: .92rem; font-weight: 680; cursor: pointer;
+  }
+  input { opacity: 0; position: absolute; inset: 0; cursor: pointer; width: 100%; height: 100%; }
+  label:has(:focus-visible) { outline: 3px solid #2a97d4; outline-offset: 3px; }
+  label:hover { border-color: var(--ink); }
+  label:has(:checked) { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+  .caption { max-width: 25rem; color: #43585c; line-height: 1.65; min-height: 5em; }
+  [data-session] { display: none; }
+  section:has([value="Niri"]:checked) [data-session="Niri"],
+  section:has([value="Sway"]:checked) [data-session="Sway"],
+  section:has([value="GNOME"]:checked) [data-session="GNOME"] { display: block; }
+  .views {
+    overflow: hidden; border-radius: .8rem; background: #0b1920;
+    border: .45rem solid #12232c; box-shadow: 0 1rem 2.4rem -1rem #10293055;
+  }
+  .views a { position: relative; }
+  .views a:focus-visible { outline-offset: -4px; }
+  .views img { display: block; width: 100%; height: auto; }
+  span, button {
+    position: absolute; top: .85rem; right: .85rem; padding: .62rem; border: 1px solid #ffffff55;
+    display: grid; place-items: center; background: #04131cce; color: white; border-radius: .4rem;
+  }
+  .views a:hover span { background: var(--rust); }
+  dialog img { display: block; max-width: 94vw; max-height: 89dvh; object-fit: contain; }
+  section dialog { background: var(--night); max-width: 96vw; }
+  form button { color: white; }
+  @media (max-width: 62rem) {
+    label { padding: .6rem .75rem; }
+    section { gap: 3%; }
+  }
+  @media (max-width: 53rem) {
+    section { grid-template-columns: 1fr; gap: 1.4rem; }
+    .caption { min-height: 0; max-width: 36rem; }
+    .choices { margin: 1.25rem 0 1rem; flex-wrap: wrap; }
+    label { font-size: .85rem; padding: .58rem .72rem; gap: .4rem; }
+    .views { border-width: .25rem; }
+  }
+  @media (max-width: 23.5rem) {
+    label { padding: .55rem .65rem; }
+    label :global(svg) { display: none; }
+  }
+</style>

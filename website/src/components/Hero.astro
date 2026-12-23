@@ -1,0 +1,96 @@
+---
+import { ArrowRight, ArrowDown } from '@lucide/astro';
+import harbour from '../assets/harbour.webp';
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+---
+
+<section class="harbour">
+  <img src={harbour.src} width={harbour.width} height={harbour.height} alt="" fetchpriority="high" />
+  <div class="wrap">
+    <h1 id="_top" data-page-title>Arch Linux,<br /><em>your way.</em></h1>
+    <p>Genoa sets up Niri, Sway, and GNOME on Wayland. Its Rust tools update your system while keeping your personal dotfiles separate.</p>
+    <div class="actions">
+      <a href={`${base}/start/install/`}>Install Genoa <ArrowRight size={19} /></a>
+      <a href="#tools">Explore tools <ArrowDown size={17} /></a>
+    </div>
+  </div>
+</section>
+
+<style>
+  .harbour {
+    position: relative;
+    isolation: isolate;
+    color: var(--paper);
+    background: #04131c;
+    display: grid;
+    align-items: center;
+    min-height: clamp(34rem, 39vw, 48rem);
+    overflow: hidden;
+  }
+  img {
+    position: absolute;
+    z-index: -1;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: 62% center;
+  }
+  .wrap { padding-block: 4.25rem 5rem; }
+  h1 {
+    font: 510 clamp(4.8rem, 7.3vw, 7.7rem)/.98 var(--display);
+    letter-spacing: -.046em;
+    word-spacing: .055em;
+    color: inherit;
+  }
+  em { color: var(--orange); font-weight: 430; }
+  p {
+    font-size: clamp(1.05rem, 1.27vw, 1.3rem);
+    line-height: 1.62;
+    font-weight: 500;
+    color: #e0e5e3;
+    max-width: min(41%, 29rem);
+    text-wrap: pretty;
+    margin: 1.6rem 0 2.1rem;
+  }
+  .actions, a { display: flex; align-items: center; }
+  .actions { gap: 1rem; flex-wrap: wrap; }
+  a {
+    gap: .85rem; padding: .88rem 1.35rem; border: 1px solid #d3e1de70;
+    border-radius: .5rem; color: inherit; text-decoration: none;
+    font-weight: 750; font-size: .97rem; line-height: 1.4;
+  }
+  a:first-child { background: var(--orange); color: #08151c; border-color: var(--orange); }
+  a:hover { background: var(--paper); color: var(--night); }
+  @media (min-width: 68rem) {
+    img { mask-image: linear-gradient(90deg, transparent 4%, #0004 36%, black 49%); }
+  }
+  @media (min-width: 125rem) {
+    img { object-position: center 51%; max-width: 135rem; left: 50%; transform: translateX(-50%); mask-image: linear-gradient(90deg, transparent, black 44%, black 92%, transparent); }
+  }
+  @media (max-width: 68rem) {
+    img { object-position: 52% center; }
+    .harbour::before {
+      content: ''; position: absolute; z-index: -1; inset: 0;
+      background: linear-gradient(90deg, #04131c 0%, #04131ce0 36%, transparent 62%);
+    }
+    img { z-index: -2; }
+    p { max-width: 47%; }
+  }
+  @media (max-width: 48rem) {
+    .harbour { min-height: 0; display: flex; flex-direction: column-reverse; }
+    .harbour::before { display: none; }
+    .wrap { padding-block: 2.8rem 0; }
+    img {
+      position: relative; height: 62vw; margin-top: -.3rem; object-position: 96% center;
+      mask-image: linear-gradient(transparent, black 22%);
+    }
+    h1 { font-size: min(16vw, 5.2rem); }
+    p { max-width: 30rem; margin: 1.25rem 0 1.6rem; font-size: 1rem; }
+    a { padding: .85rem 1rem; font-size: .9rem; gap: .5rem; }
+    .actions { gap: .7rem; }
+  }
+  @media (max-width: 23.5rem) {
+    a { font-size: .82rem; padding: .8rem .65rem; gap: .25rem; }
+    .actions { gap: .45rem; }
+  }
+</style>
