@@ -89,7 +89,7 @@ enum LegacyLuksDevice<'a> {
 }
 
 struct LegacyLuksRoot<'a> {
-    cryptdevice_index: usize,
+    cryptdevice: std::ops::Range<usize>,
     device: LegacyLuksDevice<'a>,
     mapper: &'a str,
 }
@@ -156,11 +156,16 @@ pub fn configure_quiet_boot(sys: &impl CmdExecutor) -> Result<(), std::io::Error
     let kernel_cmdline_path = Path::new(KERNEL_CMDLINE_PATH);
     if sys.path_exists(kernel_cmdline_path) {
         let content = sys.read_file_to_string(kernel_cmdline_path)?;
-        let modified = if let Some(updated) = add_quiet_boot_parameters(&content) {
-            println!("   🔇 Adding quiet boot parameters to /etc/kernel/cmdline...");
-            sys.install_string_to_root_file(kernel_cmdline_path, &updated, "644")?
-        } else {
-            false
+        let modified = match add_quiet_boot_parameters(&content) {
+            Ok(Some(updated)) => {
+                println!("   🔇 Adding quiet boot parameters to /etc/kernel/cmdline...");
+                sys.install_string_to_root_file(kernel_cmdline_path, &updated, "644")?
+            }
+            Ok(None) => false,
+            Err(warning) => {
+                eprintln!("   ⚠️  {warning}");
+                return Ok(());
+            }
         };
 
         // mkinitcpio embeds /etc/kernel/cmdline in a Unified Kernel Image. Rebuild after a
@@ -212,11 +217,17 @@ pub fn configure_quiet_boot(sys: &impl CmdExecutor) -> Result<(), std::io::Error
     Ok(())
 }
 
-/// Appends only the quieting flags absent from one kernel command line.
-///
-/// `quiet` suppresses routine kernel and systemd status output. `loglevel=3` further limits
-/// kernel-console output, but an existing loglevel is treated as an explicit user preference.
-fn add_quiet_boot_parameters(content: &str) -> Option<String> {
+fn add_quiet_boot_parameters(content: &str) -> Result<Option<String>, String> {
+    crate::kernel_cmdline::append_defaults(content, &["quiet", "loglevel=3"])
+}
+
+fn active_kernel_has_quiet_parameter(sys: &impl CmdExecutor) -> bool {
+    sys.read_file_to_string(Path::new("/proc/cmdline"))
+        .is_ok_and(|content| crate::kernel_cmdline::live_has_quiet(&content))
+}
+
+// GRUB shell assignments have their own quoting and comment rules.
+fn quiet_grub_value(content: &str) -> Option<String> {
     let arguments: Vec<&str> = content.split_whitespace().collect();
     let mut missing = Vec::new();
 
@@ -240,15 +251,6 @@ fn add_quiet_boot_parameters(content: &str) -> Option<String> {
     })
 }
 
-fn active_kernel_has_quiet_parameter(sys: &impl CmdExecutor) -> bool {
-    sys.read_file_to_string(Path::new("/proc/cmdline"))
-        .is_ok_and(|content| {
-            content
-                .split_whitespace()
-                .any(|argument| argument == "quiet")
-        })
-}
-
 /// Updates the normal GRUB boot command line while retaining comments and every existing option.
 fn add_quiet_boot_parameters_to_grub(content: &str) -> Option<String> {
     let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
@@ -266,7 +268,7 @@ fn add_quiet_boot_parameters_to_grub(content: &str) -> Option<String> {
             let Some((command_line, suffix)) = value.split_once('"') else {
                 continue;
             };
-            let updated_command_line = add_quiet_boot_parameters(command_line)?;
+            let updated_command_line = quiet_grub_value(command_line)?;
             let indentation = &line[..line.len() - trimmed.len()];
             format!(
                 "{indentation}GRUB_CMDLINE_LINUX_DEFAULT=\"{}\"{suffix}",
@@ -766,36 +768,30 @@ fn has_active_crypttab_entries(sys: &impl CmdExecutor) -> Result<bool, std::io::
 }
 
 fn parse_standard_luks_command_line(contents: &str) -> Option<LegacyLuksRoot<'_>> {
-    let arguments = contents.split_whitespace().collect::<Vec<_>>();
-    if arguments.is_empty()
-        || arguments.iter().any(|argument| {
-            argument.starts_with("rd.luks.")
-                || argument.starts_with("cryptkey=")
-                || argument.starts_with("luks=")
-        })
-    {
+    let args = crate::kernel_cmdline::config_arguments(contents)?;
+    if args.iter().any(|arg| {
+        // Leave custom unlock arguments (including detached headers) alone.
+        matches!(
+            arg.key,
+            "cryptkey" | "cryptheader" | "cryptargs" | "crypto" | "--" | "luks" | "rd.luks"
+        ) || arg.key.starts_with("luks.")
+            || arg.key.starts_with("rd.luks.")
+    }) {
         return None;
     }
-
-    let cryptdevice_indexes = arguments
-        .iter()
-        .enumerate()
-        .filter_map(|(index, argument)| argument.starts_with("cryptdevice=").then_some(index))
-        .collect::<Vec<_>>();
-    let [cryptdevice_index] = cryptdevice_indexes.as_slice() else {
-        return None;
-    };
-
-    let (device, mapper) = parse_standard_cryptdevice(arguments[*cryptdevice_index])?;
-    if !arguments
-        .iter()
-        .any(|argument| *argument == format!("root=/dev/mapper/{mapper}"))
-    {
+    let mut encrypted = args.iter().filter(|arg| arg.key == "cryptdevice");
+    let mut roots = args.iter().filter(|arg| arg.key == "root");
+    let cryptdevice = encrypted.next()?;
+    let root = roots.next()?;
+    if encrypted.next().is_some() || roots.next().is_some() {
         return None;
     }
-
+    let (device, mapper) = parse_standard_cryptdevice(cryptdevice.value?)?;
+    if root.value?.strip_prefix("/dev/mapper/")? != mapper {
+        return None;
+    }
     Some(LegacyLuksRoot {
-        cryptdevice_index: *cryptdevice_index,
+        cryptdevice: cryptdevice.range.clone(),
         device,
         mapper,
     })
@@ -806,17 +802,15 @@ fn rewrite_standard_luks_command_line(
     migration: &LegacyLuksRoot<'_>,
     luks_uuid: &str,
 ) -> String {
-    let arguments = contents.split_whitespace().collect::<Vec<_>>();
-    let mut updated = arguments
-        .into_iter()
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    updated[migration.cryptdevice_index] = format!("rd.luks.name={luks_uuid}={}", migration.mapper);
-    format!("{}\n", updated.join(" "))
+    let mut updated = contents.to_owned();
+    updated.replace_range(
+        migration.cryptdevice.clone(),
+        &format!("rd.luks.name={luks_uuid}={}", migration.mapper),
+    );
+    updated
 }
 
-fn parse_standard_cryptdevice(argument: &str) -> Option<(LegacyLuksDevice<'_>, &str)> {
-    let value = argument.strip_prefix("cryptdevice=")?;
+fn parse_standard_cryptdevice(value: &str) -> Option<(LegacyLuksDevice<'_>, &str)> {
     let (uuid, mapper) = value.split_once(':')?;
     let device = if let Some(uuid) = uuid.strip_prefix("UUID=") {
         LegacyLuksDevice::Uuid(uuid)
@@ -1505,6 +1499,95 @@ server_names = ['cloudflare']
     }
 
     #[test]
+    fn luks_rewrite_preserves_comments_and_only_changes_the_active_device() {
+        let uuid = "01234567-89ab-cdef-0123-456789abcdef";
+        let input = format!(
+            "# Internal encrypted drive\n# cryptdevice=old root=unused\n  cryptdevice=UUID={uuid}:vault\t rw\nroot=/dev/mapper/vault foo=\"a root=other\"\n# trailing"
+        );
+        let migration = parse_standard_luks_command_line(&input).unwrap();
+        let updated = rewrite_standard_luks_command_line(&input, &migration, uuid);
+        assert_eq!(
+            updated,
+            input.replace(
+                &format!("cryptdevice=UUID={uuid}:vault"),
+                &format!("rd.luks.name={uuid}=vault")
+            )
+        );
+        assert!(parse_standard_luks_command_line(&updated).is_none());
+        for extra in [
+            "root=/other",
+            r#""root"="/dev/mapper/other""#,
+            r#"root="/dev/mapper/vault""#,
+            r#""cryptkey"="/crypto_keyfile.bin""#,
+            r#""cryptkey=/crypto_keyfile.bin""#,
+            "cryptheader=/dev/sdb1:0:16777216",
+            "cryptargs=--allow-discards",
+            "crypto=sha256:aes:256:0:0",
+            "cryptdevice=other",
+            "  # uncertain",
+            "luks",
+            "rd.luks",
+            "rd.luks=0",
+            "luks=0",
+            r#""luks.name=other""#,
+            "luks.uuid=other",
+            "luks.key=/key",
+            "luks.options=discard",
+            "luks.crypttab=no",
+            "luks.data=/dev/other",
+            "rd.luks.name=other",
+            "rd.luks.options=discard",
+            "--",
+            "broken=\"value",
+        ] {
+            assert!(
+                parse_standard_luks_command_line(&format!("{input}\n{extra}")).is_none(),
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn luks_migration_leaves_inline_cryptdevice_options_alone() {
+        for suffix in [":allow-discards", ":discard,no-read-workqueue", ":"] {
+            let input = format!(
+                "cryptdevice=UUID=01234567-89ab-cdef-0123-456789abcdef:vault{suffix} root=/dev/mapper/vault"
+            );
+            assert!(
+                parse_standard_luks_command_line(&input).is_none(),
+                "{suffix}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_luks_migration_replaces_the_whole_device_argument_only() {
+        let uuid = "01234567-89ab-cdef-0123-456789abcdef";
+        for device in [
+            format!("\"cryptdevice=UUID={uuid}:vault\""),
+            format!("cryptdevice=\"UUID={uuid}:vault\""),
+        ] {
+            let input = format!("# café\n{device} root=\"/dev/mapper/vault\" rw luksfoo=yes\n");
+            let migration = parse_standard_luks_command_line(&input).unwrap();
+            assert_eq!(
+                rewrite_standard_luks_command_line(&input, &migration, uuid),
+                input.replace(&device, &format!("rd.luks.name={uuid}=vault"))
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_quiet_settings_are_neither_written_nor_rebuilt() {
+        let env = MockEnv::default();
+        env.mock_files.borrow_mut().insert(
+            KERNEL_CMDLINE_PATH.into(),
+            "loglevel=2\nloglevel=7\n".into(),
+        );
+        configure_quiet_boot(&env).unwrap();
+        assert!(env.cmd_log.borrow().is_empty());
+    }
+
+    #[test]
     fn standard_luks_command_line_rejects_keyfiles_and_mismatched_roots() {
         assert!(parse_standard_luks_command_line(
             "cryptdevice=UUID=01234567-89ab-cdef-0123-456789abcdef:cryptroot cryptkey=rootfs:/key root=/dev/mapper/cryptroot\n"
@@ -2075,11 +2158,11 @@ server_names = ['cloudflare']
     #[test]
     fn test_add_quiet_boot_parameters_is_idempotent_and_preserves_existing_loglevel() {
         assert_eq!(
-            add_quiet_boot_parameters("root=UUID=example rw\n"),
+            add_quiet_boot_parameters("root=UUID=example rw\n").unwrap(),
             Some("root=UUID=example rw quiet loglevel=3\n".to_string())
         );
         assert_eq!(
-            add_quiet_boot_parameters("root=UUID=example quiet loglevel=7\n"),
+            add_quiet_boot_parameters("root=UUID=example quiet loglevel=7\n").unwrap(),
             None
         );
     }

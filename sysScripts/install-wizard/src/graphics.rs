@@ -512,31 +512,17 @@ fn rebuild_nvidia_initramfs(sys: &impl CmdExecutor, plan: NvidiaBootPlan) -> std
 
 /// Preserve explicit user settings, including values that disable either option.
 fn nvidia_kernel_cmdline(content: &str) -> Option<String> {
-    let mut modeset = false;
-    let mut preserve = false;
-    for argument in content.split_whitespace() {
-        modeset |= argument.starts_with("nvidia-drm.modeset=")
-            || argument.starts_with("nvidia_drm.modeset=");
-        preserve |= argument.starts_with("nvidia.NVreg_PreserveVideoMemoryAllocations=");
-    }
-    if modeset && preserve {
-        return None;
-    }
-
-    let mut updated = content.trim_end().to_owned();
-    for (present, flag) in [
-        (modeset, "nvidia-drm.modeset=1"),
-        (preserve, "nvidia.NVreg_PreserveVideoMemoryAllocations=1"),
-    ] {
-        if !present {
-            if !updated.is_empty() {
-                updated.push(' ');
-            }
-            updated.push_str(flag);
-        }
-    }
-    updated.push('\n');
-    Some(updated)
+    crate::kernel_cmdline::append_defaults(
+        content,
+        &[
+            "nvidia-drm.modeset=1",
+            "nvidia.NVreg_PreserveVideoMemoryAllocations=1",
+        ],
+    )
+    .unwrap_or_else(|warning| {
+        eprintln!("   ⚠️  {warning}");
+        None
+    })
 }
 
 /// Enables NVIDIA's system-sleep hooks when the installed NVIDIA userspace
@@ -1206,6 +1192,23 @@ mod tests {
         assert!(env.path_exists(Path::new(LEGACY_UVM_BLACKLIST_PATH)));
         assert_eq!(env.mock_files.borrow()[NVIDIA_REBUILD_PENDING], "custom");
         assert!(env.cmd_log.borrow().is_empty());
+    }
+
+    #[test]
+    fn ignored_nvidia_flags_do_not_hide_missing_active_parameters() {
+        let input = "# nvidia-drm.modeset=0\nroot=\"LABEL=Arch Linux\" rw\n# local note\n";
+        let updated = nvidia_kernel_cmdline(input).unwrap();
+        assert_eq!(
+            updated,
+            input.replace(
+                " rw",
+                " rw nvidia-drm.modeset=1 nvidia.NVreg_PreserveVideoMemoryAllocations=1"
+            )
+        );
+        assert!(nvidia_kernel_cmdline(&updated).is_none());
+        assert!(nvidia_kernel_cmdline("nvidia_drm.modeset=0\nnvidia-drm.modeset=1").is_none());
+        assert!(nvidia_kernel_cmdline("rw\n  # nvidia-drm.modeset=0").is_none());
+        assert!(nvidia_kernel_cmdline(r#""nvidia-drm.modeset"="1""#).is_none());
     }
 
     #[test]

@@ -23,6 +23,7 @@ use std::process::{Command, Stdio};
 mod graphics;
 mod helpers;
 mod kernel;
+mod kernel_cmdline;
 mod live_env;
 #[cfg(test)]
 mod mock_env;
