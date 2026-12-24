@@ -102,8 +102,12 @@ pub fn rhit_dell_pro_max_niri_render_device(sys: &impl CmdExecutor) -> Option<St
 
     for entry in entries {
         let path = base_dir.join(&entry);
-        let vendor = sys.read_file_to_string(&path.join("vendor")).ok()?;
-        let device = sys.read_file_to_string(&path.join("device")).ok()?;
+        let Ok(vendor) = sys.read_file_to_string(&path.join("vendor")) else {
+            continue;
+        };
+        let Ok(device) = sys.read_file_to_string(&path.join("device")) else {
+            continue;
+        };
         match (vendor.trim(), device.trim()) {
             ("0x10de", RHIT_DELL_NVIDIA_DEVICE) => has_rtx_pro_1000 = true,
             ("0x1002", RHIT_DELL_AMD_DEVICE) => amd_igpu_bdf = Some(entry),
@@ -726,6 +730,23 @@ mod tests {
         assert_eq!(
             rhit_dell_pro_max_niri_render_device(&env),
             Some("/dev/dri/by-path/pci-0000:c7:00.0-render".to_string())
+        );
+    }
+
+    #[test]
+    fn dell_detection_skips_pci_entries_missing_either_attribute() {
+        let env = MockEnv::default();
+        for (slot, attribute) in [("00", "device"), ("01", "vendor")] {
+            env.mock_files.borrow_mut().insert(
+                format!("/sys/bus/pci/devices/0000:{slot}:00.0/{attribute}"),
+                "0x1234".into(),
+            );
+        }
+        seed_pci_device(&env, "0000:c6:00.0", "0x030200", "0x10de", "0x2db8");
+        seed_pci_device(&env, "0000:c7:00.0", "0x038000", "0x1002", "0x1114");
+        assert_eq!(
+            rhit_dell_pro_max_niri_render_device(&env).as_deref(),
+            Some("/dev/dri/by-path/pci-0000:c7:00.0-render")
         );
     }
 
