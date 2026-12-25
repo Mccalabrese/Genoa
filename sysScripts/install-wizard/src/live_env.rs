@@ -1,6 +1,10 @@
 use crate::traits::CmdExecutor;
-use std::fs::{DirBuilder, Permissions};
-use std::io::Write;
+use std::env::var;
+use std::fs::{
+    DirBuilder, File, Permissions, create_dir_all, metadata, read, read_dir, read_to_string,
+    symlink_metadata, write,
+};
+use std::io::{Error, ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -13,31 +17,38 @@ unsafe extern "C" {
 }
 
 impl CmdExecutor for LiveEnv {
-    fn run_cmd(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error> {
+    fn run_cmd(&self, cmd: &str, args: &[&str]) -> Result<(), Error> {
         let status = Command::new(cmd).args(args).status()?;
         if !status.success() {
-            return Err(std::io::Error::other(format!(
+            return Err(Error::other(format!(
                 "Command '{}' with args {:?} failed",
                 cmd, args
             )));
         }
         Ok(())
     }
-    fn command_output(&self, cmd: &str, args: &[&str]) -> Result<String, std::io::Error> {
+    fn command_output(&self, cmd: &str, args: &[&str]) -> Result<String, Error> {
         let output = Command::new(cmd).args(args).output()?;
         if !output.status.success() {
-            return Err(std::io::Error::other(format!(
+            return Err(Error::other(format!(
                 "Command '{}' with args {:?} failed",
                 cmd, args
             )));
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
-    fn run_cmd_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error> {
+    fn bootctl_probe(&self, option: &str) -> std::io::Result<Option<String>> {
+        let output = Command::new("/usr/bin/sudo")
+            .args(["/usr/bin/bootctl", option])
+            .env("LC_ALL", "C")
+            .output()?;
+        bootctl_result(option, output.status.code(), &output.stdout, &output.stderr)
+    }
+    fn run_cmd_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), Error> {
         let _ = Command::new(cmd).args(args).status();
         Ok(())
     }
-    fn run_cmd_silently_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error> {
+    fn run_cmd_silently_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), Error> {
         let _ = Command::new(cmd)
             .args(args)
             .stdout(Stdio::null())
@@ -45,15 +56,10 @@ impl CmdExecutor for LiveEnv {
             .status();
         Ok(())
     }
-    fn run_cmd_in_dir(
-        &self,
-        dir: &std::path::Path,
-        cmd: &str,
-        args: &[&str],
-    ) -> Result<(), std::io::Error> {
+    fn run_cmd_in_dir(&self, dir: &std::path::Path, cmd: &str, args: &[&str]) -> Result<(), Error> {
         let status = Command::new(cmd).args(args).current_dir(dir).status()?;
         if !status.success() {
-            return Err(std::io::Error::other(format!(
+            return Err(Error::other(format!(
                 "Command '{}' with args {:?} failed",
                 cmd, args
             )));
@@ -66,16 +72,19 @@ impl CmdExecutor for LiveEnv {
     fn is_package_installed(&self, package: &str) -> bool {
         Command::new("pacman")
             .args(["-Q", package])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status()
             .is_ok_and(|status| status.success())
     }
-    fn read_file_to_string(&self, path: &std::path::Path) -> Result<String, std::io::Error> {
-        std::fs::read_to_string(path)
+    fn read_file_to_string(&self, path: &Path) -> Result<String, Error> {
+        read_to_string(path)
+    }
+    fn read_file_bytes(&self, path: &Path) -> Result<Vec<u8>, Error> {
+        read(path)
     }
     fn get_env_var(&self, key: &str) -> Option<String> {
-        std::env::var(key).ok()
+        var(key).ok()
     }
     fn path_exists(&self, path: &std::path::Path) -> bool {
         path.exists()
@@ -83,17 +92,27 @@ impl CmdExecutor for LiveEnv {
     fn path_is_dir(&self, path: &std::path::Path) -> bool {
         path.is_dir()
     }
-    fn write_string_to_file(&self, path: &str, content: &str) -> Result<(), std::io::Error> {
-        std::fs::write(path, content)
+    fn directory_present(&self, path: &Path) -> Result<bool, Error> {
+        match metadata(path) {
+            Ok(meta) if meta.is_dir() => Ok(true),
+            Ok(_) => Err(Error::new(
+                ErrorKind::NotADirectory,
+                format!("{} is not a directory", path.display()),
+            )),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(Error::new(
+                e.kind(),
+                format!("Cannot inspect {}: {e}", path.display()),
+            )),
+        }
     }
-    fn write_private_string_to_file(
-        &self,
-        path: &Path,
-        content: &str,
-    ) -> Result<(), std::io::Error> {
-        let parent = path.parent().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "Missing config parent")
-        })?;
+    fn write_string_to_file(&self, path: &str, content: &str) -> Result<(), std::io::Error> {
+        write(path, content)
+    }
+    fn write_private_string_to_file(&self, path: &Path, content: &str) -> Result<(), Error> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "Missing config parent"))?;
         let mut temp_file = TempFileBuilder::new()
             .prefix(".config.toml.")
             .permissions(Permissions::from_mode(0o600))
@@ -101,27 +120,27 @@ impl CmdExecutor for LiveEnv {
         temp_file.write_all(content.as_bytes())?;
         temp_file.as_file().sync_all()?;
         temp_file.persist(path).map_err(|error| error.error)?;
-        std::fs::File::open(parent)?.sync_all()?;
+        File::open(parent)?.sync_all()?;
         Ok(())
     }
-    fn create_dir_all(&self, path: &std::path::Path) -> Result<(), std::io::Error> {
-        std::fs::create_dir_all(path)
+    fn create_dir_all(&self, path: &Path) -> Result<(), Error> {
+        create_dir_all(path)
     }
-    fn create_private_dir_all(&self, path: &Path) -> Result<(), std::io::Error> {
+    fn create_private_dir_all(&self, path: &Path) -> Result<(), Error> {
         let mut builder = DirBuilder::new();
         builder.recursive(true).mode(0o700).create(path)
     }
-    fn ensure_private_dir(&self, path: &Path) -> Result<(), std::io::Error> {
+    fn ensure_private_dir(&self, path: &Path) -> Result<(), Error> {
         match std::fs::symlink_metadata(path) {
             Ok(metadata) => {
                 if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                    return Err(std::io::Error::other(format!(
+                    return Err(Error::other(format!(
                         "{} is not a real directory",
                         path.display()
                     )));
                 }
                 if metadata.uid() != unsafe { geteuid() } {
-                    return Err(std::io::Error::other(format!(
+                    return Err(Error::other(format!(
                         "{} is not owned by the active user",
                         path.display()
                     )));
@@ -131,29 +150,27 @@ impl CmdExecutor for LiveEnv {
                 }
                 Ok(())
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                self.create_private_dir_all(path)
-            }
+            Err(error) if error.kind() == ErrorKind::NotFound => self.create_private_dir_all(path),
             Err(error) => Err(error),
         }
     }
-    fn private_file_needs_repair(&self, path: &Path) -> Result<bool, std::io::Error> {
-        let metadata = std::fs::symlink_metadata(path)?;
+    fn private_file_needs_repair(&self, path: &Path) -> Result<bool, Error> {
+        let metadata = symlink_metadata(path)?;
         if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(std::io::Error::other(format!(
+            return Err(Error::other(format!(
                 "{} is not a regular file",
                 path.display()
             )));
         }
         if metadata.uid() != unsafe { geteuid() } {
-            return Err(std::io::Error::other(format!(
+            return Err(Error::other(format!(
                 "{} is not owned by the active user",
                 path.display()
             )));
         }
         Ok(metadata.permissions().mode() & 0o077 != 0)
     }
-    fn remove_dir_all(&self, path: &std::path::Path) -> Result<(), std::io::Error> {
+    fn remove_dir_all(&self, path: &std::path::Path) -> Result<(), Error> {
         std::fs::remove_dir_all(path)
     }
     fn rename_path(
@@ -165,10 +182,10 @@ impl CmdExecutor for LiveEnv {
     }
     fn install_string_to_root_file(
         &self,
-        dest_path: &std::path::Path,
+        dest_path: &Path,
         content: &str,
         mode: &str,
-    ) -> Result<bool, std::io::Error> {
+    ) -> Result<bool, Error> {
         if let Ok(existing_content) = self.read_file_to_string(dest_path)
             && existing_content == content
         {
@@ -198,10 +215,10 @@ impl CmdExecutor for LiveEnv {
         source_path: &Path,
         dest_path: &Path,
         mode: &str,
-    ) -> Result<(), std::io::Error> {
+    ) -> Result<(), Error> {
         if !source_path.is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
+            return Err(Error::new(
+                ErrorKind::NotFound,
                 format!(
                     "Root helper source is not a regular file: {}",
                     source_path.display()
@@ -210,10 +227,10 @@ impl CmdExecutor for LiveEnv {
         }
         let source = source_path
             .to_str()
-            .ok_or_else(|| std::io::Error::other("Root helper source path is not valid UTF-8"))?;
-        let destination = dest_path.to_str().ok_or_else(|| {
-            std::io::Error::other("Root helper destination path is not valid UTF-8")
-        })?;
+            .ok_or_else(|| Error::other("Root helper source path is not valid UTF-8"))?;
+        let destination = dest_path
+            .to_str()
+            .ok_or_else(|| Error::other("Root helper destination path is not valid UTF-8"))?;
         self.run_cmd(
             "sudo",
             &[
@@ -229,10 +246,10 @@ impl CmdExecutor for LiveEnv {
             ],
         )
     }
-    fn create_root_dir_all(&self, path: &std::path::Path) -> Result<(), std::io::Error> {
+    fn create_root_dir_all(&self, path: &Path) -> Result<(), Error> {
         let path = path
             .to_str()
-            .ok_or_else(|| std::io::Error::other("Root directory path is not valid UTF-8"))?;
+            .ok_or_else(|| Error::other("Root directory path is not valid UTF-8"))?;
         self.run_cmd("sudo", &["mkdir", "-p", path])?;
         self.run_cmd("sudo", &["chown", "root:root", path])?;
         // mkdir honors the invoking user's umask and does not correct the mode
@@ -241,9 +258,9 @@ impl CmdExecutor for LiveEnv {
         self.run_cmd("sudo", &["chmod", "755", path])?;
         Ok(())
     }
-    fn list_dir_file_names(&self, path: &std::path::Path) -> Result<Vec<String>, std::io::Error> {
+    fn list_dir_file_names(&self, path: &Path) -> Result<Vec<String>, Error> {
         let mut names = Vec::new();
-        for entry in std::fs::read_dir(path)? {
+        for entry in read_dir(path)? {
             let entry = entry?;
             if let Some(name) = entry.file_name().to_str() {
                 names.push(name.to_string());
@@ -252,13 +269,72 @@ impl CmdExecutor for LiveEnv {
         names.sort();
         Ok(names)
     }
-    fn is_symlink(&self, path: &std::path::Path) -> bool {
+    fn is_symlink(&self, path: &Path) -> bool {
         path.is_symlink()
+    }
+    fn is_regular_file(&self, path: &Path) -> std::io::Result<bool> {
+        match symlink_metadata(path) {
+            Ok(metadata) => Ok(metadata.is_file()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+    fn remove_root_regular_file(&self, path: &Path) -> Result<bool, Error> {
+        if !path.is_absolute() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!("Root file path must be absolute: {}", path.display()),
+            ));
+        }
+        match symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("Refusing to remove non-regular file: {}", path.display()),
+                ));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "Path contains invalid UTF-8"))?;
+        self.run_cmd("sudo", &["/usr/bin/rm", "--", path_str])?;
+        Ok(true)
     }
 }
 
+// sudo and bootctl can both exit 1. Only accept explicit negative replies.
+// A changed or localized diagnostic must fail closed rather than hide an error.
+fn bootctl_result(
+    option: &str,
+    status: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> std::io::Result<Option<String>> {
+    if status == Some(0) {
+        return String::from_utf8(stdout.to_vec())
+            .map(Some)
+            .map_err(|e| Error::new(ErrorKind::InvalidData, e));
+    }
+    let diagnostic = String::from_utf8_lossy(stderr);
+    if status == Some(1)
+        && ((option == "is-installed" && stdout.trim_ascii() == b"no")
+            || diagnostic
+                .lines()
+                .any(|line| line.starts_with("Couldn't find EFI system partition.")))
+    {
+        return Ok(None);
+    }
+    Err(Error::other(format!(
+        "sudo bootctl {option} failed: {}",
+        diagnostic.trim()
+    )))
+}
+
 fn is_executable(path: &Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else {
+    let Ok(metadata) = metadata(path) else {
         return false;
     };
     metadata.is_file() && (metadata.permissions().mode() & 0o111 != 0)
@@ -298,6 +374,46 @@ mod tests {
     }
 
     #[test]
+    fn firmware_probes_preserve_raw_bytes_and_distinguish_missing_paths() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("variable");
+        assert!(LiveEnv.directory_present(dir.path()).unwrap());
+        assert!(!LiveEnv.directory_present(&path).unwrap());
+        assert_eq!(
+            LiveEnv.read_file_bytes(&path).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+
+        let bytes = [0xff, 0, 0, 0, 1];
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(LiveEnv.read_file_bytes(&path).unwrap(), bytes);
+        assert_eq!(
+            LiveEnv.directory_present(&path).unwrap_err().kind(),
+            ErrorKind::NotADirectory
+        );
+    }
+
+    #[test]
+    fn bootctl_exit_one_is_not_sufficient_evidence_of_absence() {
+        assert!(
+            bootctl_result("is-installed", Some(1), b"no\n", b"")
+                .unwrap()
+                .is_none()
+        );
+        let absent = b"Couldn't find EFI system partition. It is recommended to mount it to /boot/ or /efi/.";
+        assert!(
+            bootctl_result("--print-boot-path", Some(1), b"", absent)
+                .unwrap()
+                .is_none()
+        );
+        for option in ["is-installed", "--print-boot-path", "--print-esp-path"] {
+            for diagnostic in ["sudo: authentication failed", "Permission denied", ""] {
+                assert!(bootctl_result(option, Some(1), b"", diagnostic.as_bytes()).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn test_command_exists_searches_path() {
         let temp_dir = TempDir::new().unwrap();
         let cmd_path = temp_dir.path().join("fakecmd");
@@ -327,6 +443,37 @@ mod tests {
 
         make_executable(&cmd_path);
         assert!(env.command_exists(cmd));
+    }
+
+    #[test]
+    fn cleanup_excludes_symlinks_and_special_files() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("file");
+        let link = dir.path().join("link");
+        let dangling = dir.path().join("dangling");
+        let missing = dir.path().join("missing");
+        let fifo = dir.path().join("fifo");
+        fs::write(&file, "test").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+        assert!(
+            Command::new("/usr/bin/mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        assert!(LiveEnv.is_regular_file(&file).unwrap());
+        assert!(!LiveEnv.is_regular_file(&missing).unwrap());
+        assert!(!LiveEnv.remove_root_regular_file(&missing).unwrap());
+        for path in [dir.path(), &link, &dangling, &fifo] {
+            assert!(!LiveEnv.is_regular_file(path).unwrap());
+            let error = LiveEnv.remove_root_regular_file(path).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert!(fs::symlink_metadata(path).is_ok());
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), "test");
     }
 
     #[test]

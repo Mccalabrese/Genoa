@@ -95,14 +95,12 @@ struct LegacyLuksRoot<'a> {
 }
 
 /// Configures essential system services and settings, including mkinitcpio sanitation, enabling
-/// geoclue/bluetooth/bolt, enabling Pacman cache cleanup, and
+/// bluetooth, enabling Pacman cache cleanup, and
 /// configuring logind. This function is idempotent and can be safely run multiple times
 /// without causing issues.
 pub fn configure_system(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::io::Error> {
     sanitize_mkinitcpio(sys)?;
-    sys.run_cmd("sudo", &["systemctl", "enable", "geoclue.service"])?;
     sys.run_cmd("sudo", &["systemctl", "enable", "bluetooth.service"])?;
-    sys.run_cmd("sudo", &["systemctl", "enable", "bolt.service"])?;
     // Prevent Pacman from eating the entire hard drive over time
     println!("   🧹 Enabling automated Pacman cache cleanup...");
     sys.run_cmd("sudo", &["systemctl", "enable", "--now", "paccache.timer"])?;
@@ -171,7 +169,22 @@ pub fn configure_quiet_boot(sys: &impl CmdExecutor) -> Result<(), std::io::Error
         // confirms the flags are active and this remains a no-op.
         if modified || !active_kernel_has_quiet_parameter(sys) {
             println!("   🏗️  Rebuilding boot image with the updated command line...");
-            sys.run_cmd("sudo", &["mkinitcpio", "-P"])?;
+            if let Err(build_error) = crate::kernel::rebuild_all(sys) {
+                if build_error.recovery == crate::kernel::RecoveryState::RecoveryFailed {
+                    return Err(build_error.into());
+                }
+                // If the running kernel already has "quiet", leaving the edit
+                // in place would hide a failed rebuild on the next pass.
+                if modified {
+                    sys.install_string_to_root_file(kernel_cmdline_path, &content, "644")
+                        .map_err(|e| {
+                            std::io::Error::other(format!(
+                                "{build_error}. Failed to restore {KERNEL_CMDLINE_PATH}: {e}"
+                            ))
+                        })?;
+                }
+                return Err(build_error.into());
+            }
         }
         return Ok(());
     }
@@ -453,39 +466,70 @@ pub fn migrate_mkinitcpio_to_systemd_initramfs(
                 )));
             }
 
-            if let Err(build_error) = sys.run_cmd("sudo", &["mkinitcpio", "-P"]) {
-                let restore_result = sys.install_string_to_root_file(config_path, &contents, "644");
-                let restore_command_line_result = luks_command_line.as_ref().map(|migration| {
-                    sys.install_string_to_root_file(
-                        Path::new(KERNEL_CMDLINE_PATH),
-                        &migration.original,
-                        "644",
-                    )
-                });
-                return Err(match restore_result {
-                    Ok(_) if restore_command_line_result.is_none_or(|result| result.is_ok()) => {
-                        match sys.run_cmd("sudo", &["mkinitcpio", "-P"]) {
-                            Ok(()) => std::io::Error::other(format!(
-                                "the systemd initramfs build failed; the original configuration, kernel command line, and initramfs were restored: {build_error}"
-                            )),
-                            Err(recovery_error) => std::io::Error::other(format!(
-                                "the systemd initramfs build failed ({build_error}); the original configuration was restored, but rebuilding the original initramfs also failed: {recovery_error}"
-                            )),
-                        }
-                    }
-                    Ok(_) => std::io::Error::other(format!(
-                        "the systemd initramfs build failed ({build_error}); /etc/mkinitcpio.conf was restored, but restoring /etc/kernel/cmdline also failed"
-                    )),
-                    Err(restore_error) => std::io::Error::other(format!(
-                        "the systemd initramfs build failed ({build_error}) and restoring /etc/mkinitcpio.conf also failed: {restore_error}"
-                    )),
-                });
+            if let Err(build_error) = crate::kernel::rebuild_all(sys) {
+                return Err(recover_hook_migration(
+                    sys,
+                    &contents,
+                    luks_command_line.as_ref(),
+                    build_error,
+                ));
             }
 
             println!("   ✅ Systemd initramfs ready.");
             Ok(())
         }
     }
+}
+
+fn recover_hook_migration(
+    sys: &impl CmdExecutor,
+    original: &str,
+    luks: Option<&LuksCommandLineMigration>,
+    failure: crate::kernel::RebuildError,
+) -> std::io::Error {
+    use crate::kernel::RecoveryState;
+    use std::io::Error;
+
+    if failure.recovery == RecoveryState::RecoveryFailed {
+        let mut backups = MKINITCPIO_MIGRATION_BACKUP_PATH.to_owned();
+        if luks.is_some() {
+            backups.push_str(&format!(" and {LUKS_CMDLINE_MIGRATION_BACKUP_PATH}"));
+        }
+        return Error::other(format!(
+            "{failure} Automatic recovery stopped. Original configuration saved at {backups}."
+        ));
+    }
+
+    let mut errors = Vec::new();
+    for (path, contents) in [
+        (MKINITCPIO_CONFIG_PATH, Some(original)),
+        (
+            KERNEL_CMDLINE_PATH,
+            luks.map(|migration| migration.original.as_str()),
+        ),
+    ] {
+        if let Some(contents) = contents
+            && let Err(error) = sys.install_string_to_root_file(Path::new(path), contents, "644")
+        {
+            errors.push(format!("Could not restore {path}: {error}"));
+        }
+    }
+    if !errors.is_empty() {
+        return Error::other(format!(
+            "{failure}. {} Do not reboot until repaired.",
+            errors.join(" ")
+        ));
+    }
+    if failure.recovery == RecoveryState::RebuildRequired
+        && let Err(retry) = crate::kernel::rebuild_all(sys)
+    {
+        return Error::other(format!(
+            "The migration failed ({failure}). Original configuration restored, but rebuilding the original initramfs failed: {retry}. Do not reboot until repaired."
+        ));
+    }
+    Error::other(format!(
+        "The migration failed ({failure}). Original configuration restored."
+    ))
 }
 
 /// Only migrate when every generated image is known to read the main config.
@@ -2070,6 +2114,32 @@ server_names = ['cloudflare']
 
         configure_quiet_boot(&env).expect("quiet boot configuration should be idempotent");
         assert_eq!(env.cmd_log.borrow().len(), 2);
+    }
+
+    #[test]
+    fn failed_quiet_boot_rebuild_retries_even_when_quiet_is_already_active() {
+        let env = MockEnv::default();
+        let original = "root=UUID=example rw quiet\n";
+        for path in ["/etc/kernel/cmdline", "/proc/cmdline"] {
+            env.mock_files
+                .borrow_mut()
+                .insert(path.into(), original.into());
+        }
+        env.failing_commands
+            .borrow_mut()
+            .insert(("sudo".into(), vec!["mkinitcpio".into(), "-P".into()]));
+        assert!(configure_quiet_boot(&env).is_err());
+        assert_eq!(env.mock_files.borrow()["/etc/kernel/cmdline"], original);
+        env.failing_commands.borrow_mut().clear();
+        configure_quiet_boot(&env).unwrap();
+        assert_eq!(
+            env.cmd_log
+                .borrow()
+                .iter()
+                .filter(|(_, args)| args == &["mkinitcpio", "-P"])
+                .count(),
+            2
+        );
     }
 
     #[test]

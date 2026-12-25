@@ -1,6 +1,8 @@
 pub trait CmdExecutor {
     fn run_cmd(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error>;
     fn command_output(&self, cmd: &str, args: &[&str]) -> Result<String, std::io::Error>;
+    /// A negative bootctl discovery result is distinct from a failed probe.
+    fn bootctl_probe(&self, option: &str) -> std::io::Result<Option<String>>;
     fn run_cmd_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error>;
     fn run_cmd_silently_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error>;
     fn run_cmd_in_dir(
@@ -12,9 +14,12 @@ pub trait CmdExecutor {
     fn command_exists(&self, cmd: &str) -> bool;
     fn is_package_installed(&self, package: &str) -> bool;
     fn read_file_to_string(&self, path: &std::path::Path) -> Result<String, std::io::Error>;
+    fn read_file_bytes(&self, path: &std::path::Path) -> std::io::Result<Vec<u8>>;
     fn get_env_var(&self, key: &str) -> Option<String>;
     fn path_exists(&self, path: &std::path::Path) -> bool;
     fn path_is_dir(&self, path: &std::path::Path) -> bool;
+    /// Return false only for a missing directory. Propagate lookup and type errors.
+    fn directory_present(&self, path: &std::path::Path) -> std::io::Result<bool>;
     fn write_string_to_file(&self, path: &str, content: &str) -> Result<(), std::io::Error>;
     fn write_private_string_to_file(
         &self,
@@ -46,4 +51,9 @@ pub trait CmdExecutor {
     fn create_root_dir_all(&self, path: &std::path::Path) -> Result<(), std::io::Error>;
     fn list_dir_file_names(&self, path: &std::path::Path) -> Result<Vec<String>, std::io::Error>;
     fn is_symlink(&self, path: &std::path::Path) -> bool;
+    /// Check the directory entry itself, without following a final symlink.
+    fn is_regular_file(&self, path: &std::path::Path) -> std::io::Result<bool>;
+    /// Remove a regular file at an absolute path. Return false only if absent.
+    /// Reject symlinks (including dangling ones), directories and special files.
+    fn remove_root_regular_file(&self, path: &std::path::Path) -> std::io::Result<bool>;
 }

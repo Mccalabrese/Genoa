@@ -1,8 +1,10 @@
+use colored::Colorize;
 use std::path::Path;
 
 use crate::kernel::KernelFlavor;
 use crate::{
     CmdExecutor,
+    helpers::regular_file_matches,
     update::{ensure_pinned_yay_for_legacy_nvidia, install_legacy_nvidia_aur_packages},
 };
 
@@ -12,6 +14,10 @@ const TURING_IDS: &[&str] = &[
     "0x2182", "0x2184", "0x2187", "0x2188", // 1660 Ti, 1660, 1650 Super, 1650...
     "0x2191", "0x21d1", // GTX 1650 Mobile variants..."0x1e02", "0x1e04", "0x1e07", "0x1e30",
 ];
+
+const LEGACY_UVM_BLACKLIST_PATH: &str = "/etc/modprobe.d/99-nvidia-uvm-blacklist.conf";
+const LEGACY_UVM_BLACKLIST_CONTENT: &str = "blacklist nvidia_uvm\n";
+const NVIDIA_REBUILD_PENDING: &str = "/etc/genoa/migrations/nvidia-initramfs.pending";
 
 // Rose-Hulman's Dell Pro Max 16 fleet: RTX PRO 1000 Blackwell paired with the
 // Radeon 840M / 860M iGPU. This is deliberately a pair match, rather than a
@@ -239,7 +245,7 @@ pub fn setup_turing_gpu(
         install_legacy_nvidia_aur_packages()?;
     }
     if needs_legacy_driver {
-        sys.run_cmd("sudo", &["mkinitcpio", "-P"])?; // Regenerate initramfs
+        crate::kernel::rebuild_all(sys)?; // Regenerate initramfs
         if sys.path_exists(Path::new("/boot/grub/grub.cfg")) {
             let _ = sys.run_cmd_ignore_err("sudo", &["grub-mkconfig", "-o", "/boot/grub/grub.cfg"]); // Regenerate GRUB config if GRUB is present
         }
@@ -336,112 +342,201 @@ exec sway
     Ok(modified)
 }
 
-/// Applies specific fixes for NVIDIA on Wayland.
-/// 1. Sets the required kernel parameters when kernel-install manages
-///    `/etc/kernel/cmdline`.
-/// 2. Enables NVIDIA's packaged suspend/hibernate/resume integration.
-/// 3. Creates modprobe rules and rebuilds initramfs when necessary.
-///
-/// Security Note: Uses a secure temp file pattern for writing to /etc/.
-/// NOW SMART: Differentiates between Turing (Legacy) and Modern (Ampere/Ada) cards.
-pub fn apply_nvidia_configs(
-    arch: &NvidiaArch,
-    sys: &impl CmdExecutor,
-) -> Result<(), std::io::Error> {
-    println!("    Applying Nvidia Configs...");
-    let is_turing = *arch == NvidiaArch::Turing;
-    let mut requires_rebuild = false;
-    if is_turing {
-        println!("    ℹ️  Configuring for Turing Architecture (GTX 16xx / RTX 20xx)...");
-    } else {
-        println!("    ℹ️  Configuring for Modern NVIDIA Architecture...");
-    }
-    // --- 1. MODPROBE CONFIGURATION ---
-    // Turing (GTX 16xx/20xx): Needs Firmware=0 to prevent hanging on suspend with legacy drivers.
-    // Modern (RTX 30xx/40xx): Needs Firmware=1 (Default/GSP) for proper power management.
-    let firmware_val = if is_turing { "0" } else { "1" };
-    let modprobe_content = format!(
-        "options nvidia NVreg_EnableGpuFirmware={} NVreg_DynamicPowerManagement=0x02 NVreg_EnableS0ixPowerManagement=1\noptions nvidia_drm modeset=1 fbdev=1\n",
-        firmware_val
-    );
-    requires_rebuild |= sys.install_string_to_root_file(
-        Path::new("/etc/modprobe.d/nvidia.conf"),
-        &modprobe_content,
-        "644",
-    )?;
-    requires_rebuild |= sys.install_string_to_root_file(
-        Path::new("/etc/modprobe.d/99-nvidia-uvm-blacklist.conf"),
-        "blacklist nvidia_uvm\n",
-        "644",
-    )?;
-    // --- 2. UDEV RULES (Common) ---
-    // Keeps the dGPU 'auto' suspended when not in use.
-    requires_rebuild |= sys.install_string_to_root_file(
-        Path::new("/etc/udev/rules.d/90-nvidia-pm.rules"),
-        "SUBSYSTEM==\"pci\", ATTR{vendor}==\"0x10de\", ATTR{power/control}=\"auto\"\n",
-        "644",
-    )?;
-    // --- 4. MKINITCPIO CONFIGURATION ---
-    // Newer cards often need early KMS loading for external display hotplug wakeup.
-    // We only enforce this for non-turing, though it doesn't hurt turing.
-    if !is_turing {
-        requires_rebuild |= ensure_nvidia_modules_in_initcpio(sys)?;
-        requires_rebuild |= ensure_nvidia_kernel_cmdline_parameters(sys)?;
+/// Finish boot configuration before touching services or the session wrapper.
+pub fn apply_nvidia_configs(arch: &NvidiaArch, sys: &impl CmdExecutor) -> std::io::Result<()> {
+    println!("    Applying NVIDIA configs for {arch:?} hardware...");
+    let plan = plan_nvidia_boot(arch, sys)?;
+    rebuild_nvidia_initramfs(sys, plan)?;
+
+    if *arch == NvidiaArch::Modern {
         enable_nvidia_sleep_services(sys)?;
     }
     create_sway_hybrid_script(sys)?;
+    Ok(())
+}
+
+struct BootFileChange {
+    path: &'static Path,
+    original: Option<String>,
+    updated: String,
+}
+
+struct NvidiaBootPlan {
+    changes: Vec<BootFileChange>,
+    retire_blacklist: bool,
+}
+
+fn read_optional_config(sys: &impl CmdExecutor, path: &Path) -> std::io::Result<Option<String>> {
+    match sys.read_file_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Read all inputs before requesting elevation. A missing mkinitcpio.conf on
+/// modern hardware must stop the pass before any of the other files change.
+fn plan_nvidia_boot(arch: &NvidiaArch, sys: &impl CmdExecutor) -> std::io::Result<NvidiaBootPlan> {
+    let mut changes = Vec::new();
+    // Turing's legacy driver needs GSP firmware disabled during suspend.
+    let firmware = if *arch == NvidiaArch::Turing {
+        "0"
+    } else {
+        "1"
+    };
+    let modprobe = format!(
+        "options nvidia NVreg_EnableGpuFirmware={firmware} NVreg_DynamicPowerManagement=0x02 NVreg_EnableS0ixPowerManagement=1\noptions nvidia_drm modeset=1 fbdev=1\n"
+    );
+    let udev = "SUBSYSTEM==\"pci\", ATTR{vendor}==\"0x10de\", ATTR{power/control}=\"auto\"\n";
+    for (path, updated) in [
+        (Path::new("/etc/modprobe.d/nvidia.conf"), modprobe),
+        (
+            Path::new("/etc/udev/rules.d/90-nvidia-pm.rules"),
+            udev.to_owned(),
+        ),
+    ] {
+        let original = read_optional_config(sys, path)?;
+        if original.as_deref() != Some(updated.as_str()) {
+            changes.push(BootFileChange {
+                path,
+                original,
+                updated,
+            });
+        }
+    }
+
+    if *arch == NvidiaArch::Modern {
+        let path = Path::new("/etc/mkinitcpio.conf");
+        let original = sys.read_file_to_string(path)?;
+        match nvidia_initcpio_config(&original) {
+            ModuleUpdate::AlreadyConfigured => {}
+            ModuleUpdate::Updated(updated) => changes.push(BootFileChange {
+                path,
+                original: Some(original),
+                updated,
+            }),
+            ModuleUpdate::UnsupportedLayout => eprintln!(
+                "{}",
+                "   ⚠️  I couldn't safely edit MODULES in /etc/mkinitcpio.conf, so I left it alone. Check that nvidia, nvidia_modeset and nvidia_drm are included for early KMS.".yellow()
+            ),
+        }
+
+        // Bootloaders such as GRUB may not use this file. Never create it.
+        let path = Path::new("/etc/kernel/cmdline");
+        if let Some(original) = read_optional_config(sys, path)?
+            && let Some(updated) = nvidia_kernel_cmdline(&original)
+        {
+            changes.push(BootFileChange {
+                path,
+                original: Some(original),
+                updated,
+            });
+        }
+    }
+
+    let retire_blacklist = regular_file_matches(
+        sys,
+        Path::new(LEGACY_UVM_BLACKLIST_PATH),
+        LEGACY_UVM_BLACKLIST_CONTENT,
+    )?;
+    Ok(NvidiaBootPlan {
+        changes,
+        retire_blacklist,
+    })
+}
+
+/// Only an empty regular file is a Genoa retry marker.
+fn nvidia_rebuild_pending(sys: &impl CmdExecutor) -> std::io::Result<bool> {
+    check_rebuild_marker(sys, Path::new(NVIDIA_REBUILD_PENDING))
+}
+
+fn check_rebuild_marker(sys: &impl CmdExecutor, path: &Path) -> std::io::Result<bool> {
+    if sys.is_regular_file(path)? {
+        match sys.read_file_to_string(path) {
+            Ok(contents) if contents.is_empty() => return Ok(true),
+            Err(error) if error.kind() != std::io::ErrorKind::InvalidData => return Err(error),
+            _ => {}
+        }
+    } else if !sys.is_symlink(path) && !sys.path_exists(path) {
+        return Ok(false);
+    }
+    Err(std::io::Error::other(format!(
+        "Unexpected NVIDIA rebuild marker at {}. Leaving it untouched.",
+        path.display()
+    )))
+}
+
+fn rebuild_nvidia_initramfs(sys: &impl CmdExecutor, plan: NvidiaBootPlan) -> std::io::Result<()> {
+    let pending = Path::new(NVIDIA_REBUILD_PENDING);
+    let retry = nvidia_rebuild_pending(sys)?;
+    if !retry && plan.changes.is_empty() && !plan.retire_blacklist {
+        return Ok(());
+    }
+
+    // Record the rebuild before the first change. Once all inputs match,
+    // only the marker tells us that mkinitcpio still needs to run.
+    if !retry {
+        sys.create_root_dir_all(Path::new("/etc/genoa/migrations"))?;
+        // Directory setup may have waited for sudo authentication.
+        if !nvidia_rebuild_pending(sys)? {
+            sys.install_string_to_root_file(pending, "", "644")?;
+        }
+    }
+
+    for change in plan.changes {
+        // An administrator may have edited the file during the sudo prompt.
+        if read_optional_config(sys, change.path)? != change.original {
+            return Err(std::io::Error::other(format!(
+                "{} changed during NVIDIA setup. Run the installer again.",
+                change.path.display()
+            )));
+        }
+        sys.install_string_to_root_file(change.path, &change.updated, "644")?;
+    }
+
+    let blacklist = Path::new(LEGACY_UVM_BLACKLIST_PATH);
+    if plan.retire_blacklist
+        && regular_file_matches(sys, blacklist, LEGACY_UVM_BLACKLIST_CONTENT)?
+        && sys.remove_root_regular_file(blacklist)?
+    {
+        println!("    🧹 Removed legacy NVIDIA UVM blacklist.");
+    }
+
     println!("    🏗️  Rebuilding Initramfs...");
-    if requires_rebuild {
-        sys.run_cmd("sudo", &["mkinitcpio", "-P"])?;
+    crate::kernel::rebuild_all(sys)?;
+    if nvidia_rebuild_pending(sys)? {
+        sys.remove_root_regular_file(pending)?;
     }
     Ok(())
 }
 
-/// Adds NVIDIA's required modern-driver parameters to kernel-install's managed
-/// command line. An explicit user setting for either parameter is preserved.
-///
-/// Some installations use GRUB instead and do not have `/etc/kernel/cmdline`;
-/// leave those boot configurations untouched. The modprobe setting above still
-/// supplies modeset for them.
-pub fn ensure_nvidia_kernel_cmdline_parameters(
-    sys: &impl CmdExecutor,
-) -> Result<bool, std::io::Error> {
-    const CMDLINE_PATH: &str = "/etc/kernel/cmdline";
-    const MODESET_FLAG: &str = "nvidia-drm.modeset=1";
-    const PRESERVE_ALLOCATIONS_FLAG: &str = "nvidia.NVreg_PreserveVideoMemoryAllocations=1";
-    const PRESERVE_ALLOCATIONS_PREFIX: &str = "nvidia.NVreg_PreserveVideoMemoryAllocations=";
-
-    let path = Path::new(CMDLINE_PATH);
-    if !sys.path_exists(path) {
-        println!("    ℹ️  No /etc/kernel/cmdline; leaving bootloader command line unchanged.");
-        return Ok(false);
+/// Preserve explicit user settings, including values that disable either option.
+fn nvidia_kernel_cmdline(content: &str) -> Option<String> {
+    let mut modeset = false;
+    let mut preserve = false;
+    for argument in content.split_whitespace() {
+        modeset |= argument.starts_with("nvidia-drm.modeset=")
+            || argument.starts_with("nvidia_drm.modeset=");
+        preserve |= argument.starts_with("nvidia.NVreg_PreserveVideoMemoryAllocations=");
+    }
+    if modeset && preserve {
+        return None;
     }
 
-    println!("    🔧 Checking kernel command line for NVIDIA power management...");
-    let content = sys.read_file_to_string(path)?;
-    let has_modeset_setting = content.split_whitespace().any(|argument| {
-        argument == MODESET_FLAG
-            || argument == "nvidia_drm.modeset=1"
-            || argument.starts_with("nvidia-drm.modeset=")
-            || argument.starts_with("nvidia_drm.modeset=")
-    });
-    let has_preserve_allocations_setting = content
-        .split_whitespace()
-        .any(|argument| argument.starts_with(PRESERVE_ALLOCATIONS_PREFIX));
-
-    if has_modeset_setting && has_preserve_allocations_setting {
-        return Ok(false);
+    let mut updated = content.trim_end().to_owned();
+    for (present, flag) in [
+        (modeset, "nvidia-drm.modeset=1"),
+        (preserve, "nvidia.NVreg_PreserveVideoMemoryAllocations=1"),
+    ] {
+        if !present {
+            if !updated.is_empty() {
+                updated.push(' ');
+            }
+            updated.push_str(flag);
+        }
     }
-
-    let mut arguments: Vec<&str> = content.split_whitespace().collect();
-    if !has_modeset_setting {
-        arguments.push(MODESET_FLAG);
-    }
-    if !has_preserve_allocations_setting {
-        arguments.push(PRESERVE_ALLOCATIONS_FLAG);
-    }
-    let updated = format!("{}\n", arguments.join(" "));
-    sys.install_string_to_root_file(path, &updated, "644")
+    updated.push('\n');
+    Some(updated)
 }
 
 /// Enables NVIDIA's system-sleep hooks when the installed NVIDIA userspace
@@ -473,41 +568,71 @@ fn enable_nvidia_sleep_services(sys: &impl CmdExecutor) -> Result<(), std::io::E
     sys.run_cmd("sudo", &arguments)
 }
 
-/// Helper: Safely adds nvidia modules to mkinitcpio.conf if missing.
-/// Handles the request: "-added nvidia to modules in mkinitcpio"
-pub fn ensure_nvidia_modules_in_initcpio(sys: &impl CmdExecutor) -> Result<bool, std::io::Error> {
-    println!("    🔧 Checking mkinitcpio modules for Modern NVIDIA support...");
-    let config_path = Path::new("/etc/mkinitcpio.conf");
-    let content = sys.read_file_to_string(config_path)?;
+#[derive(Debug, PartialEq, Eq)]
+enum ModuleUpdate {
+    AlreadyConfigured,
+    Updated(String),
+    UnsupportedLayout,
+}
 
-    let mut new_content = content
-        .lines()
-        .map(|line| {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("MODULES=") {
-                let start = trimmed.find('(').unwrap_or(0);
-                let end = trimmed.find(')').unwrap_or(trimmed.len());
-                if start < end {
-                    let inner = &trimmed[start + 1..end];
-                    let mut modules: Vec<&str> = inner.split_whitespace().collect();
+/// Locate a single literal MODULES array and its closing parenthesis.
+/// Leave shell expressions, continued lines and multiple assignments alone.
+fn literal_modules_array(content: &str) -> Option<(&str, usize)> {
+    let mut assignment = None;
+    let mut offset = 0;
+    for line in content.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with("MODULES=")
+            && !trimmed.starts_with("MODULES+=")
+            && !trimmed.starts_with("MODULES[")
+        {
+            continue;
+        }
+        if assignment.is_some() {
+            return None;
+        }
 
-                    for req in ["nvidia", "nvidia_modeset", "nvidia_uvm", "nvidia_drm"] {
-                        if !modules.contains(&req) {
-                            modules.push(req);
-                        }
-                    }
-                    return format!("MODULES=({})", modules.join(" "));
-                }
-            }
-            line.to_string()
-        })
-        .collect::<Vec<String>>()
-        .join("\n");
-    if content.ends_with('\n') && !new_content.ends_with('\n') {
-        new_content.push('\n');
+        let (modules, suffix) = trimmed.strip_prefix("MODULES=(")?.split_once(')')?;
+        if !suffix.trim().is_empty() && !suffix.trim_start().starts_with('#') {
+            return None;
+        }
+        if !modules
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" \t_-.".contains(&b))
+        {
+            return None;
+        }
+        assignment = Some((modules, start + line.find(')')?));
     }
-    let modified = sys.install_string_to_root_file(config_path, &new_content, "644")?;
-    Ok(modified)
+    assignment
+}
+
+fn nvidia_initcpio_config(content: &str) -> ModuleUpdate {
+    let Some((modules, closing_paren)) = literal_modules_array(content) else {
+        return ModuleUpdate::UnsupportedLayout;
+    };
+
+    let mut additions = String::new();
+    let mut needs_space = !modules.is_empty() && !modules.ends_with(char::is_whitespace);
+    for name in ["nvidia", "nvidia_modeset", "nvidia_drm"] {
+        if modules.split_whitespace().any(|existing| existing == name) {
+            continue;
+        }
+        if needs_space {
+            additions.push(' ');
+        }
+        additions.push_str(name);
+        needs_space = true;
+    }
+    if additions.is_empty() {
+        return ModuleUpdate::AlreadyConfigured;
+    }
+
+    let mut updated = content.to_owned();
+    updated.insert_str(closing_paren, &additions);
+    ModuleUpdate::Updated(updated)
 }
 
 //-------- Unit Tests -------------------
@@ -728,80 +853,385 @@ mod tests {
         assert!(content.contains("iGPU not detected"));
         assert!(!content.contains("WLR_DRM_DEVICES"));
     }
+    #[test]
+    fn nvidia_modules_are_added_once() {
+        let initial = "# MODULES=(i915)\n  MODULES=(i915) # igpu\nHOOKS=(base)\n";
+        let ModuleUpdate::Updated(updated) = nvidia_initcpio_config(initial) else {
+            panic!("expected a module update");
+        };
+        assert_eq!(
+            updated,
+            "# MODULES=(i915)\n  MODULES=(i915 nvidia nvidia_modeset nvidia_drm) # igpu\nHOOKS=(base)\n"
+        );
+        assert_eq!(
+            nvidia_initcpio_config(&updated),
+            ModuleUpdate::AlreadyConfigured
+        );
+        assert_eq!(
+            nvidia_initcpio_config("MODULES=()"),
+            ModuleUpdate::Updated("MODULES=(nvidia nvidia_modeset nvidia_drm)".into())
+        );
+    }
 
     #[test]
-    fn test_ensure_nvidia_modules_in_initcpio_adds_missing() {
-        let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
-            "/etc/mkinitcpio.conf".to_string(),
-            "MODULES=(i915)\n".to_string(),
+    fn existing_modules_and_formatting_survive_refresh() {
+        let initial =
+            "  MODULES=(amdgpu  nvidia nvidia_modeset nvidia_drm nvidia_uvm) # custom\n\n";
+        assert_eq!(
+            nvidia_initcpio_config(initial),
+            ModuleUpdate::AlreadyConfigured
         );
-        let modified = ensure_nvidia_modules_in_initcpio(&env).expect("initcpio update failed");
-        assert!(modified);
-        let binding = env.mock_files.borrow();
-        let updated = binding.get("/etc/mkinitcpio.conf").unwrap();
-        for module in ["nvidia", "nvidia_modeset", "nvidia_uvm", "nvidia_drm"] {
-            assert!(updated.contains(module));
+        assert_eq!(
+            nvidia_initcpio_config("MODULES=(nvidia_uvm  amdgpu)"),
+            ModuleUpdate::Updated(
+                "MODULES=(nvidia_uvm  amdgpu nvidia nvidia_modeset nvidia_drm)".into()
+            )
+        );
+    }
+
+    #[test]
+    fn unsupported_modules_are_distinct_from_a_configured_array() {
+        for input in [
+            "# MODULES=()\nMODULES_DECOMPRESS=no\n",
+            "MODULES=\"i915\"",
+            "MODULES=(\n  amdgpu\n)\n",
+            "MODULES=(${drivers[@]})",
+            "MODULES=(i915) && echo custom",
+            "MODULES=()\nMODULES=(amdgpu)",
+            "MODULES=()\nMODULES+=(amdgpu)",
+            "MODULES=(amdgpu # comment)\n)",
+        ] {
+            assert_eq!(
+                nvidia_initcpio_config(input),
+                ModuleUpdate::UnsupportedLayout,
+                "{input}"
+            );
         }
     }
 
     #[test]
-    fn test_ensure_nvidia_modules_in_initcpio_noop() {
+    fn unsupported_modules_alone_do_not_trigger_writes_or_rebuilds() {
+        let env = legacy_nvidia_env();
+        apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
+        env.cmd_log.borrow_mut().clear();
+        let custom = "MODULES=(\n  amdgpu\n)\n";
+        env.mock_files
+            .borrow_mut()
+            .insert("/etc/mkinitcpio.conf".into(), custom.into());
+        apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
+        assert_eq!(env.mock_files.borrow()["/etc/mkinitcpio.conf"], custom);
+        assert!(env.cmd_log.borrow().is_empty());
+    }
+
+    fn legacy_nvidia_env() -> MockEnv {
         let env = MockEnv::default();
+        env.mock_files.borrow_mut().insert(
+            LEGACY_UVM_BLACKLIST_PATH.to_string(),
+            LEGACY_UVM_BLACKLIST_CONTENT.to_string(),
+        );
         env.mock_files.borrow_mut().insert(
             "/etc/mkinitcpio.conf".to_string(),
             "MODULES=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)\n".to_string(),
         );
-        let modified = ensure_nvidia_modules_in_initcpio(&env).expect("initcpio update failed");
-        assert!(!modified);
+
+        env
+    }
+
+    #[test]
+    fn failed_rebuild_retries_once_then_leaves_the_system_alone() {
+        for arch in [NvidiaArch::Modern, NvidiaArch::Turing] {
+            let env = legacy_nvidia_env();
+            let rebuild = ("sudo".into(), vec!["mkinitcpio".into(), "-P".into()]);
+            env.failing_commands.borrow_mut().insert(rebuild.clone());
+
+            assert!(apply_nvidia_configs(&arch, &env).is_err());
+            assert!(!env.path_exists(Path::new(LEGACY_UVM_BLACKLIST_PATH)));
+            assert!(env.path_exists(Path::new(NVIDIA_REBUILD_PENDING)));
+            assert_eq!(
+                env.mock_files.borrow()["/etc/mkinitcpio.conf"],
+                "MODULES=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)\n"
+            );
+
+            env.failing_commands.borrow_mut().clear();
+            env.cmd_log.borrow_mut().clear();
+            apply_nvidia_configs(&arch, &env).unwrap();
+            assert_eq!(env.cmd_log.borrow().first(), Some(&rebuild));
+            assert!(!env.path_exists(Path::new(NVIDIA_REBUILD_PENDING)));
+
+            env.cmd_log.borrow_mut().clear();
+            apply_nvidia_configs(&arch, &env).unwrap();
+            assert!(env.cmd_log.borrow().is_empty());
+        }
+    }
+
+    fn fail_install(env: &MockEnv, path: &str) {
+        let args = [
+            "install",
+            "-m",
+            "644",
+            "-o",
+            "root",
+            "-g",
+            "root",
+            "/tmp/mock_file",
+            path,
+        ];
+        env.failing_commands
+            .borrow_mut()
+            .insert(("sudo".into(), args.into_iter().map(String::from).collect()));
+    }
+
+    #[test]
+    fn marker_write_failure_leaves_all_boot_files_untouched() {
+        let env = legacy_nvidia_env();
+        let original = env.mock_files.borrow().clone();
+        fail_install(&env, NVIDIA_REBUILD_PENDING);
+        assert!(apply_nvidia_configs(&NvidiaArch::Modern, &env).is_err());
+        assert_eq!(*env.mock_files.borrow(), original);
+
+        env.failing_commands.borrow_mut().clear();
+        apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
+        assert!(!env.path_exists(Path::new(LEGACY_UVM_BLACKLIST_PATH)));
+        assert!(!env.path_exists(Path::new(NVIDIA_REBUILD_PENDING)));
+    }
+
+    #[test]
+    fn second_write_failure_keeps_marker_without_a_legacy_blacklist() {
+        let env = MockEnv::default();
+        let udev = "/etc/udev/rules.d/90-nvidia-pm.rules";
+        fail_install(&env, udev);
+        assert!(apply_nvidia_configs(&NvidiaArch::Turing, &env).is_err());
+        assert!(nvidia_rebuild_pending(&env).unwrap());
+        assert!(env.path_exists(Path::new("/etc/modprobe.d/nvidia.conf")));
+        assert!(!env.path_exists(Path::new(udev)));
+        let commands = env.cmd_log.borrow();
+        assert_eq!(commands[0].1.last().unwrap(), NVIDIA_REBUILD_PENDING);
+        assert!(
+            !commands
+                .iter()
+                .any(|(_, args)| args == &["mkinitcpio", "-P"])
+        );
+        drop(commands);
+
+        env.failing_commands.borrow_mut().clear();
+        apply_nvidia_configs(&NvidiaArch::Turing, &env).unwrap();
+        assert!(env.path_exists(Path::new(udev)));
+        assert!(!nvidia_rebuild_pending(&env).unwrap());
+    }
+
+    #[test]
+    fn cmdline_only_change_retries_even_when_all_files_already_match() {
+        let env = legacy_nvidia_env();
+        apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
+        env.mock_files
+            .borrow_mut()
+            .insert("/etc/kernel/cmdline".into(), "quiet\n".into());
+        env.cmd_log.borrow_mut().clear();
+        let rebuild = ("sudo".into(), vec!["mkinitcpio".into(), "-P".into()]);
+        env.failing_commands.borrow_mut().insert(rebuild.clone());
+
+        assert!(apply_nvidia_configs(&NvidiaArch::Modern, &env).is_err());
+        assert!(nvidia_rebuild_pending(&env).unwrap());
+        assert_eq!(
+            env.cmd_log.borrow()[0].1.last().unwrap(),
+            NVIDIA_REBUILD_PENDING
+        );
+        assert_eq!(
+            env.cmd_log.borrow()[1].1.last().unwrap(),
+            "/etc/kernel/cmdline"
+        );
+        assert!(
+            plan_nvidia_boot(&NvidiaArch::Modern, &env)
+                .unwrap()
+                .changes
+                .is_empty()
+        );
+
+        env.failing_commands.borrow_mut().clear();
+        env.cmd_log.borrow_mut().clear();
+        apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
+        assert_eq!(
+            env.cmd_log.borrow().as_slice(),
+            &[
+                rebuild,
+                (
+                    "sudo".into(),
+                    vec![
+                        "/usr/bin/rm".into(),
+                        "--".into(),
+                        NVIDIA_REBUILD_PENDING.into()
+                    ]
+                ),
+            ]
+        );
+        assert!(!nvidia_rebuild_pending(&env).unwrap());
+
+        env.cmd_log.borrow_mut().clear();
+        apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
+        assert!(env.cmd_log.borrow().is_empty());
+    }
+
+    #[test]
+    fn changes_during_elevation_are_not_overwritten() {
+        let env = legacy_nvidia_env();
+        let path = "/etc/mkinitcpio.conf";
+        env.mock_files
+            .borrow_mut()
+            .insert(path.into(), "MODULES=()\n".into());
+        let plan = plan_nvidia_boot(&NvidiaArch::Modern, &env).unwrap();
+        let edited = "MODULES=(amdgpu)\n";
+        env.mock_files
+            .borrow_mut()
+            .insert(path.into(), edited.into());
+        assert!(rebuild_nvidia_initramfs(&env, plan).is_err());
+        assert_eq!(env.mock_files.borrow()[path], edited);
+        assert!(nvidia_rebuild_pending(&env).unwrap());
+
+        apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
+        assert_eq!(
+            env.mock_files.borrow()[path],
+            "MODULES=(amdgpu nvidia nvidia_modeset nvidia_drm)\n"
+        );
+        assert!(!nvidia_rebuild_pending(&env).unwrap());
+    }
+
+    #[test]
+    fn failed_blacklist_removal_keeps_the_rule_and_retries() {
+        let env = legacy_nvidia_env();
+        // Exercise removal as the only change on an otherwise current machine.
+        apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
+        env.mock_files.borrow_mut().insert(
+            LEGACY_UVM_BLACKLIST_PATH.into(),
+            LEGACY_UVM_BLACKLIST_CONTENT.into(),
+        );
+        env.failing_commands.borrow_mut().insert((
+            "sudo".into(),
+            vec![
+                "/usr/bin/rm".into(),
+                "--".into(),
+                LEGACY_UVM_BLACKLIST_PATH.into(),
+            ],
+        ));
+        assert!(apply_nvidia_configs(&NvidiaArch::Modern, &env).is_err());
+        assert!(env.path_exists(Path::new(LEGACY_UVM_BLACKLIST_PATH)));
+        assert!(env.path_exists(Path::new(NVIDIA_REBUILD_PENDING)));
+
+        env.failing_commands.borrow_mut().clear();
+        apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
+        assert!(!env.path_exists(Path::new(LEGACY_UVM_BLACKLIST_PATH)));
+        assert!(!env.path_exists(Path::new(NVIDIA_REBUILD_PENDING)));
+    }
+
+    #[test]
+    fn missing_mkinitcpio_config_leaves_the_blacklist_for_a_later_attempt() {
+        let env = legacy_nvidia_env();
+        env.mock_files.borrow_mut().remove("/etc/mkinitcpio.conf");
+        let original = env.mock_files.borrow().clone();
+        assert!(apply_nvidia_configs(&NvidiaArch::Modern, &env).is_err());
+        assert_eq!(*env.mock_files.borrow(), original);
+        assert!(env.cmd_log.borrow().is_empty());
+    }
+
+    #[test]
+    fn customized_blacklist_does_not_trigger_a_rebuild() {
+        let env = MockEnv::default();
+        apply_nvidia_configs(&NvidiaArch::Turing, &env).unwrap();
+        env.cmd_log.borrow_mut().clear();
+        let custom = "blacklist nvidia_uvm\n# local policy\n";
+        env.mock_files
+            .borrow_mut()
+            .insert(LEGACY_UVM_BLACKLIST_PATH.into(), custom.into());
+        apply_nvidia_configs(&NvidiaArch::Turing, &env).unwrap();
+        assert_eq!(env.mock_files.borrow()[LEGACY_UVM_BLACKLIST_PATH], custom);
+        assert!(env.cmd_log.borrow().is_empty());
+    }
+
+    #[test]
+    fn symlink_marker_stops_setup_before_any_writes() {
+        let env = legacy_nvidia_env();
+        env.symlink_paths
+            .borrow_mut()
+            .insert(NVIDIA_REBUILD_PENDING.into(), "/missing/target".into());
+        assert!(apply_nvidia_configs(&NvidiaArch::Modern, &env).is_err());
+        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.is_symlink(Path::new(NVIDIA_REBUILD_PENDING)));
+    }
+
+    #[test]
+    fn failed_marker_cleanup_leaves_a_retry_for_the_next_pass() {
+        let env = MockEnv::default();
+        env.failing_commands.borrow_mut().insert((
+            "sudo".into(),
+            vec![
+                "/usr/bin/rm".into(),
+                "--".into(),
+                NVIDIA_REBUILD_PENDING.into(),
+            ],
+        ));
+        assert!(apply_nvidia_configs(&NvidiaArch::Turing, &env).is_err());
+        assert!(nvidia_rebuild_pending(&env).unwrap());
+
+        env.failing_commands.borrow_mut().clear();
+        env.cmd_log.borrow_mut().clear();
+        apply_nvidia_configs(&NvidiaArch::Turing, &env).unwrap();
+        assert_eq!(env.cmd_log.borrow()[0].1, ["mkinitcpio", "-P"]);
+        assert!(!nvidia_rebuild_pending(&env).unwrap());
+    }
+
+    #[test]
+    fn invalid_utf8_marker_has_the_same_diagnostic_as_other_unexpected_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nvidia-initramfs.pending");
+        let sys = crate::live_env::LiveEnv;
+        std::fs::write(&path, "custom").unwrap();
+        let expected = check_rebuild_marker(&sys, &path).unwrap_err();
+        std::fs::write(&path, [0xff]).unwrap();
+        let error = check_rebuild_marker(&sys, &path).unwrap_err();
+        assert_eq!(error.to_string(), expected.to_string());
+        assert!(
+            error
+                .to_string()
+                .contains("Unexpected NVIDIA rebuild marker")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff]);
+    }
+
+    #[test]
+    fn unexpected_marker_is_preserved_and_stops_cleanup() {
+        let env = legacy_nvidia_env();
+        env.mock_files
+            .borrow_mut()
+            .insert(NVIDIA_REBUILD_PENDING.into(), "custom".into());
+        assert!(apply_nvidia_configs(&NvidiaArch::Modern, &env).is_err());
+        assert!(env.path_exists(Path::new(LEGACY_UVM_BLACKLIST_PATH)));
+        assert_eq!(env.mock_files.borrow()[NVIDIA_REBUILD_PENDING], "custom");
         assert!(env.cmd_log.borrow().is_empty());
     }
 
     #[test]
     fn test_kernel_cmdline_adds_modern_nvidia_power_parameters_once() {
-        let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
-            "/etc/kernel/cmdline".to_string(),
-            "root=UUID=example rw quiet\n".to_string(),
-        );
-
-        assert!(ensure_nvidia_kernel_cmdline_parameters(&env).unwrap());
-        let updated = env
-            .mock_files
-            .borrow()
-            .get("/etc/kernel/cmdline")
-            .unwrap()
-            .clone();
+        let updated = nvidia_kernel_cmdline("root=UUID=example rw quiet\n").unwrap();
         assert_eq!(
             updated,
             "root=UUID=example rw quiet nvidia-drm.modeset=1 nvidia.NVreg_PreserveVideoMemoryAllocations=1\n"
         );
-        assert!(!ensure_nvidia_kernel_cmdline_parameters(&env).unwrap());
+        assert!(nvidia_kernel_cmdline(&updated).is_none());
     }
 
     #[test]
     fn test_kernel_cmdline_is_unchanged_when_not_managed() {
-        let env = MockEnv::default();
-        assert!(!ensure_nvidia_kernel_cmdline_parameters(&env).unwrap());
-        assert!(env.cmd_log.borrow().is_empty());
+        let env = legacy_nvidia_env();
+        apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
+        assert!(!env.path_exists(Path::new("/etc/kernel/cmdline")));
     }
 
     #[test]
     fn test_kernel_cmdline_preserves_explicit_nvidia_user_settings() {
-        let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
-            "/etc/kernel/cmdline".to_string(),
-            "quiet nvidia_drm.modeset=0 nvidia.NVreg_PreserveVideoMemoryAllocations=0\n"
-                .to_string(),
-        );
-
-        assert!(!ensure_nvidia_kernel_cmdline_parameters(&env).unwrap());
+        let explicit = "quiet nvidia_drm.modeset=0 nvidia.NVreg_PreserveVideoMemoryAllocations=0\n";
+        assert!(nvidia_kernel_cmdline(explicit).is_none());
         assert_eq!(
-            env.mock_files.borrow().get("/etc/kernel/cmdline"),
-            Some(
-                &"quiet nvidia_drm.modeset=0 nvidia.NVreg_PreserveVideoMemoryAllocations=0\n"
-                    .to_string()
-            )
+            nvidia_kernel_cmdline("quiet  nvidia_drm.modeset=0\n").unwrap(),
+            "quiet  nvidia_drm.modeset=0 nvidia.NVreg_PreserveVideoMemoryAllocations=1\n"
         );
     }
 
