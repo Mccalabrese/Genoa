@@ -28,7 +28,7 @@
 
 "custom/discord": {
 	"format": "",
-	"on-click": "discord --disable-gpu-sandbox --use-gl=desktop &",
+	"on-click": "discord &",
 	"tooltip": true,
 	"tooltip-format": "Discord",
 },
