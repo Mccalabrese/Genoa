@@ -1,247 +1,207 @@
-import fs from 'node:fs';
-import path from 'node:path';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { inventory } from '../src/inventory.mjs';
 
-const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const WEBSITE_DIR = path.resolve(SCRIPT_DIR, '..');
-const REPO_ROOT = path.resolve(WEBSITE_DIR, '..');
+const root = fileURLToPath(new URL('../../', import.meta.url));
+const output = join(root, 'website/src/content/docs/contributing/architecture.md');
+const repo = 'https://github.com/Mccalabrese/Genoa';
+const tools = inventory(join(root, 'sysScripts'));
+const crates = tools.filter(tool => tool.name);
+const binaries = new Map();
+const units = new Map();
 
-const SYS_SCRIPTS_DIR = path.join(REPO_ROOT, 'sysScripts');
-const OUT_FILE = path.join(WEBSITE_DIR, 'src/content/docs/contributing/architecture.md');
-const REPO_URL = 'https://github.com/Mccalabrese/Genoa';
+function escape(text) {
+  return text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
+}
 
-// Optional overrides when a crate's tier or short tag isn't obvious from Cargo.toml alone
-const CRATE_OVERRIDES = {
-  'install-wizard': { tier: 'lifecycle', tag: 'Interactive Installer' },
-  updater: { tier: 'lifecycle', tag: 'GPG-Verified Updates' },
-  'package-manager': { tier: 'tier2', tag: 'Pacman / AUR' },
-  'battery-daemon': { tier: 'tier2', tag: 'systemd · sysfs' },
-  'rfkill-manager': { tier: 'tier2', tag: 'RF / Wireless' },
-  'clip-manager': { tier: 'tier2', tag: 'Wayland Clipboard' },
-  'wallpaper-manager': { tier: 'tier2', tag: 'Wallpapers' },
-  'genoa-idle-suspend': { tier: 'tier2', tag: 'Idle · Suspend' },
-};
+function link(label, href) {
+  return `<a href="${escape(href)}">${escape(label)}</a>`;
+}
 
-function hasPolicyFile(dir) {
-  const stack = [dir];
-  while (stack.length > 0) {
-    const current = stack.pop();
-    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
-      if (entry.name === 'target' || entry.name === '.git') continue;
-      const full = path.join(current, entry.name);
-      if (entry.isDirectory()) stack.push(full);
-      else if (entry.name.endsWith('.policy')) return true;
-    }
+function source(label, file) {
+  if (!existsSync(join(root, file))) throw new Error(`Missing map source: ${file}`);
+  return link(label, `${repo}/blob/main/${file.split('/').map(encodeURIComponent).join('/')}`);
+}
+
+for (const tool of tools) {
+  for (const [name, path] of tool.bins) {
+    if (binaries.has(name)) throw new Error(`Multiple crates provide ${name}`);
+    binaries.set(name, source(name, `sysScripts/${tool.id}/${path}`));
   }
-  return false;
+  for (const name of tool.services) units.set(name, `sysScripts/${tool.id}/${name}`);
 }
 
-function parseCargoToml(filePath) {
-  const raw = fs.readFileSync(filePath, 'utf8');
-  let section = '';
-  let name = '';
-  let description = '';
-  const deps = new Set();
+function bin(name) {
+  if (!binaries.has(name)) throw new Error(`Unknown binary on the contributor map: ${name}`);
+  return binaries.get(name);
+}
 
-  for (const rawLine of raw.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
+// Each row reads as a sentence, including without CSS or JavaScript.
+function flow(from, action, to) {
+  const targets = Array.isArray(to) ? to : [to];
+  const layout = targets.length > 3 ? 'repo-flow repo-fan' : 'repo-flow';
+  return `<div class="${layout}"><div>${from}</div> <span>${escape(action)}</span> <div>${targets.join(' ')}</div></div>`;
+}
 
-    const sectionMatch = line.match(/^\[([^\]]+)\]$/);
-    if (sectionMatch) {
-      section = sectionMatch[1].trim();
-      // Handle [dependencies.some-crate] table headers
-      const subDep = section.match(/^(?:target\.[^.]+\.)?dependencies\.([A-Za-z0-9_-]+)$/);
-      if (subDep) deps.add(subDep[1]);
-      continue;
-    }
+function diagram(...rows) {
+  return `<div class="repo-map">\n${rows.join('\n')}\n</div>`;
+}
 
-    if (section === 'package') {
-      const nameMatch = line.match(/^name\s*=\s*"([^"]+)"/);
-      if (nameMatch) name = nameMatch[1];
-      const descMatch = line.match(/^description\s*=\s*"([^"]+)"/);
-      if (descMatch) description = descMatch[1];
-      continue;
-    }
+// Group callers by the shared library they compile. Resolve by path so renamed
+// dependencies and directories with a different Cargo package name work too.
+const libraries = [];
+for (const library of crates) {
+  const users = crates.filter(crate => crate.dependencies.includes(library.dir));
+  if (!users.length) continue;
+  const manifests = users.map(crate => source(crate.id, `sysScripts/${crate.id}/Cargo.toml`));
+  libraries.push(flow(manifests.join(' '), 'compile against', link(library.name, library.href)));
+}
 
-    // Match [dependencies] and [target.'...'.dependencies], skip dev/build deps
-    if (
-      section === 'dependencies' ||
-      (/^target\..+\.dependencies$/.test(section) &&
-        !section.includes('dev-dependencies') &&
-        !section.includes('build-dependencies'))
-    ) {
-      const depMatch = line.match(/^([A-Za-z0-9_-]+)\s*=/);
-      if (depMatch) deps.add(depMatch[1]);
-    }
+// Follow literal arguments to specific launcher helpers instead of searching
+// for binary names, which also occur in diagnostics and config migrations.
+function launches(program, file, ...patterns) {
+  const code = readFileSync(join(root, file), 'utf8').replace(/^\s*\/\/.*$/gm, '');
+  const names = new Set();
+  for (const pattern of patterns) {
+    for (const match of code.matchAll(pattern)) names.add(match[1]);
   }
-
-  return { name, description, deps };
+  if (!names.size) throw new Error(`Check the launcher calls in ${file}`);
+  return flow(source(program, file), 'launches', [...names].sort().map(bin));
 }
 
-function classifyCrate(dirName, { deps }, hasPolkit) {
-  const override = CRATE_OVERRIDES[dirName];
-  const depList = [...deps];
-  const hasAny = (prefixes) =>
-    depList.some((d) => prefixes.some((p) => d === p || d.startsWith(`${p}-`) || d.startsWith(`${p}_`)));
-
-  const tags = [];
-  const isGtk = hasAny(['gtk4', 'libadwaita', 'adw']);
-  const isEds = hasAny(['clepsydre']);
-  const isPam = hasAny(['pam']);
-  const isWayland = hasAny(['wayland-client', 'wayland-protocols', 'smithay-client-toolkit']);
-  const isSystemBus = hasAny(['zbus', 'dbus', 'udev', 'nix', 'rusqlite', 'sysinfo']);
-
-  if (isGtk) tags.push('GTK4');
-  if (isEds) tags.push('EDS');
-  if (isPam) tags.push('PAM');
-  if (isWayland) tags.push('Wayland');
-  if (hasPolkit) tags.push('Polkit');
-  if (isSystemBus && tags.length === 0) tags.push('System / D-Bus');
-
-  let tier = override?.tier;
-  if (!tier) {
-    if (isGtk || isEds || isPam || isWayland || hasPolkit) {
-      tier = 'tier3';
-    } else if (isSystemBus) {
-      tier = 'tier2';
-    } else {
-      tier = 'tier1';
-    }
+const serviceGroups = new Map();
+for (const [name, file] of units) {
+  const unit = readFileSync(join(root, file), 'utf8');
+  for (const [, phase, executable] of unit.matchAll(/^ExecStart(Pre)?=(\S+)/gm)) {
+    const target = executable.split('/').at(-1);
+    if (!binaries.has(target)) continue;
+    const key = `${phase ?? 'start'}:${target}`;
+    if (!serviceGroups.has(key)) serviceGroups.set(key, { phase, target, callers: [] });
+    serviceGroups.get(key).callers.push(source(name, file));
   }
-
-  const tag = override?.tag ?? (tags.length > 0 ? tags.join(' · ') : 'Pure Rust');
-  return { tier, tag };
 }
+const services = Array.from(serviceGroups.values(), ({ callers, phase, target }) =>
+  flow(callers.join(' '), phase ? 'ExecStartPre' : 'ExecStart', bin(target)));
 
-function nodeId(prefix, name) {
-  return `${prefix}_${name.replace(/[^A-Za-z0-9]/g, '_')}`;
-}
-
-function escapeMermaid(text) {
-  return text.replace(/"/g, "'");
-}
-
-function escapeMdCell(text) {
-  return text.replace(/\\/g, '\\\\').replace(/\|/g, '\\|');
-}
-
-// 1. Discover and classify every crate in sysScripts/
-const crates = fs
-  .readdirSync(SYS_SCRIPTS_DIR, { withFileTypes: true })
-  .filter((d) => d.isDirectory() && fs.existsSync(path.join(SYS_SCRIPTS_DIR, d.name, 'Cargo.toml')))
-  .map((d) => {
-    const crateDir = path.join(SYS_SCRIPTS_DIR, d.name);
-    const meta = parseCargoToml(path.join(crateDir, 'Cargo.toml'));
-    const hasPolkit = hasPolicyFile(crateDir);
-    const { tier, tag } = classifyCrate(d.name, meta, hasPolkit);
-
-    return {
-      dirName: d.name,
-      packageName: meta.name || d.name,
-      description: meta.description || '',
-      tier,
-      tag,
-      id: nodeId('crate', d.name),
-      url: `${REPO_URL}/tree/main/sysScripts/${d.name}`,
-    };
-  })
-  .sort((a, b) => a.dirName.localeCompare(b.dirName));
-
-const groups = {
-  lifecycle: crates.filter((c) => c.tier === 'lifecycle'),
-  tier1: crates.filter((c) => c.tier === 'tier1'),
-  tier2: crates.filter((c) => c.tier === 'tier2'),
-  tier3: crates.filter((c) => c.tier === 'tier3'),
-};
-
-// 2. Build Mermaid diagram (clickable nodes, stacked vertically for readability)
-const lines = [
-  'flowchart TB',
-  '  subgraph Lifecycle["Entry, Release & Lifecycle"]',
-  '    direction LR',
-  '    script_bootstrap["bootstrap.sh (Stage 1)"]',
-  '    script_render["render-release-bootstrap.sh (GPG Sign)"]',
-  '    script_tests["tests/test-bootstrap.sh (CI Suite)"]',
-];
-
-for (const c of groups.lifecycle) {
-  lines.push(`    ${c.id}["${escapeMermaid(`${c.dirName} (${c.tag})`)}"]`);
-}
-lines.push(
-  '    script_render -. stamps tag .-> script_bootstrap',
-  '    script_tests -. verifies .-> script_bootstrap',
-);
-if (groups.lifecycle.some((c) => c.dirName === 'install-wizard')) {
-  lines.push(`    script_bootstrap --> ${nodeId('crate', 'install-wizard')}`);
-}
-lines.push('  end', '');
-
-const tierDefs = [
-  ['Tier1', 'Tier 1: Pure Rust CLI & TUI (Best First PRs)', groups.tier1],
-  ['Tier2', 'Tier 2: System & Hardware Integration', groups.tier2],
-  ['Tier3', 'Tier 3: Security Boundaries, Wayland & GTK4 GUI', groups.tier3],
-];
-
-for (const [subId, title, list] of tierDefs) {
-  if (list.length === 0) continue;
-  lines.push(`  subgraph ${subId}["${title}"]`, '    direction LR');
-  for (const c of list) {
-    lines.push(`    ${c.id}["${escapeMermaid(`${c.dirName} (${c.tag})`)}"]`);
-  }
-  lines.push('  end', '');
-}
-
-// Stack subgraphs top-to-bottom without inventing fake dependency arrows
-const presentSubs = ['Lifecycle', ...tierDefs.filter(([, , l]) => l.length > 0).map(([id]) => id)];
-for (let i = 0; i < presentSubs.length - 1; i++) {
-  lines.push(`  ${presentSubs[i]} ~~~ ${presentSubs[i + 1]}`);
-}
-lines.push('');
-
-// Attach clickable GitHub links to every node
-lines.push(
-  `  click script_bootstrap "${REPO_URL}/blob/main/bootstrap.sh" "Open bootstrap.sh"`,
-  `  click script_render "${REPO_URL}/blob/main/scripts/render-release-bootstrap.sh" "Open release renderer"`,
-  `  click script_tests "${REPO_URL}/blob/main/tests/test-bootstrap.sh" "Open Bash test suite"`,
-);
-for (const c of crates) {
-  lines.push(`  click ${c.id} "${c.url}" "Open sysScripts/${c.dirName} on GitHub"`);
-}
-
-// 3. Build companion Markdown table so contributors can also Ctrl+F / scan linearly
-const tierLabels = {
-  lifecycle: 'Entry & Lifecycle',
-  tier1: 'Tier 1 (Starter)',
-  tier2: 'Tier 2 (System)',
-  tier3: 'Tier 3 (Security / GUI)',
-};
-
-const tableRows = crates.map((c) => {
-  const desc = c.description ? escapeMdCell(c.description) : '_Add `description` in Cargo.toml_';
-  return `| [\`${c.dirName}\`](${c.url}) | ${tierLabels[c.tier]} | ${escapeMdCell(c.tag)} | ${desc} |`;
+const directory = tools.map(tool => {
+  const targets = [...tool.bins.keys()].map(bin);
+  for (const name of tool.services) targets.push(source(name, units.get(name)));
+  return `| ${link(tool.id, tool.href)} | ${targets.join(' · ') || 'Library'} |`;
 });
 
+// Keep the few relationships that depend on control flow or a shared file
+// explicit. Link to the implementation on each side for review.
 const markdown = `---
-title: Repository Architecture & Crate Map
-description: Auto-generated interactive map of Genoa's bootstrap pipeline and ${crates.length} Rust crates grouped by contributor entry barrier.
+title: How Genoa fits together
+description: Trace Genoa's installer, desktop commands, user services and shared Rust code back to their source.
 sidebar:
   order: 2
 ---
 
-Click any box in the diagram below to jump straight to that script or crate on GitHub. This map is regenerated automatically at build time from \`sysScripts/*/Cargo.toml\`.
+Start with what you clicked or ran. Follow the arrows to the code that does
+the work, or [look up an executable](#source-directory) to find its crate.
+The links open source files on GitHub.
 
-\`\`\`mermaid
-${lines.join('\n')}
-\`\`\`
+## Installation and updates
 
-## Crate Directory (${crates.length} Crates)
+${diagram(
+  flow(source('bootstrap.sh', 'bootstrap.sh'), 'builds and runs', bin('install-wizard')),
+  flow(bin('updater'), 'refreshes via', bin('install-wizard')),
+  flow(bin('install-wizard'), 'builds tools with', source('build_custom_apps', 'sysScripts/install-wizard/src/user.rs')),
+  flow(source('build_custom_apps', 'sysScripts/install-wizard/src/user.rs'), 'copies user tools to', '~/.cargo/bin'),
+)}
 
-| Crate | Contributor Tier | Stack / Boundary | Description |
-| :--- | :--- | :--- | :--- |
-${tableRows.join('\n')}
+On a fresh install, the bootstrap script passes the checkout to the wizard.
+When you accept a signed update, the updater runs the wizard with
+\`--refresh-configs --release-root\`. Both paths can replace local test binaries.
+See [how to test your own checkout](/Genoa/contributing/#test-the-installer-on-fresh-arch-linux).
+
+For release builds, ${source('render-release-bootstrap.sh', 'scripts/render-release-bootstrap.sh')}
+verifies the tag and stamps the tag and commit into the downloadable script.
+${source('test-bootstrap.sh', 'tests/test-bootstrap.sh')} exercises checkout selection and verification.
+
+## Sidebar and Settings
+
+${diagram(
+  flow(source('sidebar-toggle', 'sidebar-toggle'), 'opens or closes', bin('sidebar')),
+  launches('sidebar', 'sysScripts/sidebar/src/ui.rs',
+    /helpers::(?:run_home_bin|get_output_home_bin)\(\s*"([\w-]+)"/g,
+    /helpers::run_in_ghostty\(\s*"[^"]*"\s*,\s*"([\w-]+)"/g),
+  launches('genoa-settings', 'sysScripts/genoa-settings/src/settings.rs', /current_user_binary\(\s*"([\w-]+)"/g),
+  flow(bin('cf-toggle'), 'asks Polkit to run', bin('cf-toggle-helper')),
+)}
+
+The sidebar reads the update count from \`update-check\`. Clicking the button
+starts \`updater\`. For DNS, \`cf-status\` reads the current state and
+\`cf-toggle\` requests a change through a root-owned helper.
+
+## Shared Rust code
+
+${diagram(...libraries)}
+
+Settings compiles the optional package catalog into the app and launches
+\`genoa-packages\` in a terminal for installs. If the list looks right but the
+install fails, check which copy of that executable is in \`~/.cargo/bin\`.
+
+## Session startup
+
+${diagram(
+  flow(bin('install-wizard'), 'requests config from', bin('genoa-settings')),
+  launches('Niri', 'sysScripts/genoa-settings/data/niri-managed.kdl', /^spawn-sh-at-startup .*?\.cargo\/bin\/([\w-]+)/gm),
+  launches('Sway', 'sysScripts/genoa-settings/data/sway-managed.conf', /^exec(?:_always)? .*?\.cargo\/bin\/([\w-]+)/gm),
+)}
+
+Settings [renders the managed fragments](${repo}/blob/main/sysScripts/genoa-settings/src/managed_config.rs)
+for each compositor. With Bluetooth startup enabled, Niri also runs
+${bin('genoa-startup')} to give the tray time to appear before starting Blueman.
+
+### User services
+
+${diagram(...services)}
+
+The idle units record a suspend baseline in \`ExecStartPre\` before starting
+the timer process in \`ExecStart\`. The units live in \`idle-manager\`, but
+the executable comes from \`genoa-settings\`.
+
+## Idle, suspend and authentication
+
+${diagram(
+  flow(bin('genoa-idle'), 'starts and waits for', bin('genoa-lock')),
+  flow(bin('genoa-idle'), 'requests idle suspend via', bin('genoa-idle-suspend')),
+  flow(source('genoa-lock', 'sysScripts/genoa-lock/src/auth.rs'), 'authenticates via', bin('genoa-lock-pam')),
+)}
+
+The active compositor selects a user service. Its idle timer starts the
+locker and waits for it before requesting suspend. The suspend helper
+checks for timers that expired while the machine was asleep.
+
+## Wallpapers and weather
+
+${diagram(
+  flow(bin('wp-daemon'), 'indexes wallpapers for', source('genoa-settings', 'sysScripts/genoa-settings/src/wallpaper.rs')),
+  flow(bin('genoa-settings'), 'saves the lock image path for', source('genoa-lock', 'sysScripts/genoa-lock/src/visual.rs')),
+  flow(bin('waybar-weather'), 'caches conditions for', source('genoa-lock', 'sysScripts/genoa-lock/src/visual.rs')),
+)}
+
+Settings reads \`~/.cache/wallpapers.json\` and calls \`wp-apply\` for the
+desktop. The locker reads the separate \`genoa/lock-wallpaper\` setting under
+the user's config directory and cached weather from \`~/.cache/.weather_cache.json\`.
+
+## Source directory
+
+${crates.length} Rust crates · ${binaries.size} binaries · ${units.size} user services.
+Select a folder to see the whole project, or a command or unit to open its file.
+
+| Folder in \`sysScripts/\` | Binaries and service files |
+| :--- | :--- |
+${directory.join('\n')}
+
+The site rebuilds this directory, local Cargo dependencies, service commands
+and direct launcher calls from the checkout. We document the remaining
+runtime relationships in the [map generator](${repo}/blob/main/website/scripts/gen-repo-diagram.mjs).
 `;
 
-fs.mkdirSync(path.dirname(OUT_FILE), { recursive: true });
-fs.writeFileSync(OUT_FILE, markdown, 'utf8');
-console.log(`[gen-repo-diagram] Generated clickable diagram for ${crates.length} crates -> contributing/architecture.md`);
+mkdirSync(dirname(output), { recursive: true });
+writeFileSync(output, markdown);
+console.log(`[gen-repo-diagram] Mapped ${crates.length} crates, ${binaries.size} binaries and ${units.size} units.`);
