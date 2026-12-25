@@ -100,6 +100,9 @@ impl CmdExecutor for MockEnv {
             ))
         }
     }
+    fn read_file_bytes(&self, path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+        self.read_file_to_string(path).map(String::into_bytes)
+    }
     fn get_env_var(&self, key: &str) -> Option<String> {
         self.env_vars.get(key).cloned()
     }
@@ -122,6 +125,22 @@ impl CmdExecutor for MockEnv {
             .borrow()
             .keys()
             .any(|key| key.starts_with(&prefix))
+    }
+    fn directory_present(&self, path: &std::path::Path) -> std::io::Result<bool> {
+        if path
+            .to_str()
+            .is_some_and(|p| self.unreadable_files.contains(p))
+        {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+
+        if self.path_is_dir(path) {
+            Ok(true)
+        } else if self.path_exists(path) {
+            Err(std::io::ErrorKind::NotADirectory.into())
+        } else {
+            Ok(false)
+        }
     }
     fn create_dir_all(&self, _path: &std::path::Path) -> Result<(), std::io::Error> {
         if let Some(path_str) = _path.to_str() {
@@ -283,6 +302,9 @@ impl CmdExecutor for MockEnv {
             .to_str()
             .ok_or_else(|| std::io::Error::other("Invalid directory path"))?;
         let prefix = format!("{}/", path_str.trim_end_matches('/'));
+        if self.unreadable_files.contains(path_str) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
         let files = self.mock_files.borrow();
         let mut names = Vec::new();
 

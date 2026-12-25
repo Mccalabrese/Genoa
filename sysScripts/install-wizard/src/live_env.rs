@@ -1,7 +1,7 @@
 use crate::traits::CmdExecutor;
 use std::env::var;
 use std::fs::{
-    DirBuilder, File, Permissions, create_dir_all, metadata, read_dir, read_to_string,
+    DirBuilder, File, Permissions, create_dir_all, metadata, read, read_dir, read_to_string,
     symlink_metadata, write,
 };
 use std::io::{Error, ErrorKind, Write};
@@ -80,6 +80,9 @@ impl CmdExecutor for LiveEnv {
     fn read_file_to_string(&self, path: &Path) -> Result<String, Error> {
         read_to_string(path)
     }
+    fn read_file_bytes(&self, path: &Path) -> Result<Vec<u8>, Error> {
+        read(path)
+    }
     fn get_env_var(&self, key: &str) -> Option<String> {
         var(key).ok()
     }
@@ -88,6 +91,20 @@ impl CmdExecutor for LiveEnv {
     }
     fn path_is_dir(&self, path: &std::path::Path) -> bool {
         path.is_dir()
+    }
+    fn directory_present(&self, path: &Path) -> Result<bool, Error> {
+        match metadata(path) {
+            Ok(meta) if meta.is_dir() => Ok(true),
+            Ok(_) => Err(Error::new(
+                ErrorKind::NotADirectory,
+                format!("{} is not a directory", path.display()),
+            )),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(Error::new(
+                e.kind(),
+                format!("Cannot inspect {}: {e}", path.display()),
+            )),
+        }
     }
     fn write_string_to_file(&self, path: &str, content: &str) -> Result<(), std::io::Error> {
         write(path, content)
@@ -354,6 +371,26 @@ mod tests {
         let mut perms = fs::metadata(path).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    fn firmware_probes_preserve_raw_bytes_and_distinguish_missing_paths() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("variable");
+        assert!(LiveEnv.directory_present(dir.path()).unwrap());
+        assert!(!LiveEnv.directory_present(&path).unwrap());
+        assert_eq!(
+            LiveEnv.read_file_bytes(&path).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+
+        let bytes = [0xff, 0, 0, 0, 1];
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(LiveEnv.read_file_bytes(&path).unwrap(), bytes);
+        assert_eq!(
+            LiveEnv.directory_present(&path).unwrap_err().kind(),
+            ErrorKind::NotADirectory
+        );
     }
 
     #[test]

@@ -14,9 +14,12 @@ pub trait CmdExecutor {
     fn command_exists(&self, cmd: &str) -> bool;
     fn is_package_installed(&self, package: &str) -> bool;
     fn read_file_to_string(&self, path: &std::path::Path) -> Result<String, std::io::Error>;
+    fn read_file_bytes(&self, path: &std::path::Path) -> std::io::Result<Vec<u8>>;
     fn get_env_var(&self, key: &str) -> Option<String>;
     fn path_exists(&self, path: &std::path::Path) -> bool;
     fn path_is_dir(&self, path: &std::path::Path) -> bool;
+    /// Return false only for a missing directory. Propagate lookup and type errors.
+    fn directory_present(&self, path: &std::path::Path) -> std::io::Result<bool>;
     fn write_string_to_file(&self, path: &str, content: &str) -> Result<(), std::io::Error>;
     fn write_private_string_to_file(
         &self,

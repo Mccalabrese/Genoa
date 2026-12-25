@@ -6,34 +6,69 @@ use super::{LTS_PRESET_PATH, Rebuild, RebuildError, boot_paths, rollback};
 use crate::traits::CmdExecutor;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Error, Result};
+use std::io::{Error, ErrorKind, Result};
 use std::path::Path;
 
 const EFI: &str = "/sys/firmware/efi";
+const EFIVARS: &str = "/sys/firmware/efi/efivars";
 pub(super) const SECURE_BOOT_VAR: &str =
     "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c";
 const PRESETS: &str = "/etc/mkinitcpio.d";
 
+pub(super) fn is_uefi(sys: &impl CmdExecutor) -> Result<bool> {
+    sys.directory_present(Path::new(EFI))
+}
+
 pub(super) fn enabled(sys: &impl CmdExecutor) -> Result<bool> {
-    if !sys.path_is_dir(Path::new(EFI)) {
-        return Ok(false);
-    }
+    Ok(is_uefi(sys)? && enabled_on_uefi(sys)?)
+}
+
+pub(super) fn enabled_on_uefi(sys: &impl CmdExecutor) -> Result<bool> {
+    let bytes = match sys.read_file_bytes(Path::new(SECURE_BOOT_VAR)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            confirm_missing_variable(sys)?;
+            return Ok(false);
+        }
+        Err(e) => {
+            return Err(Error::new(
+                e.kind(),
+                format!("Cannot read {SECURE_BOOT_VAR}: {e}"),
+            ));
+        }
+    };
+
     // efivarfs prefixes the one-byte SecureBoot value with four attribute bytes.
-    // An unreadable or unexpected value on UEFI is not evidence of disabled SB.
-    let value = sys
-        .command_output("/usr/bin/od", &["-An", "-tu1", "-j4", SECURE_BOOT_VAR])
-        .map_err(|e| {
-            Error::other(format!(
-                "Cannot determine Secure Boot state before rebuilding: {e}"
-            ))
-        })?;
-    match value.trim() {
-        "0" => Ok(false),
-        "1" => Ok(true),
-        _ => Err(Error::other(
+    match bytes.as_slice() {
+        [_, _, _, _, 0] => Ok(false),
+        [_, _, _, _, 1] => Ok(true),
+        _ => Err(Error::new(
+            ErrorKind::InvalidData,
             "Unexpected Secure Boot firmware value. Refusing to rebuild.",
         )),
     }
+}
+
+// An unmounted efivarfs hides every variable. A firmware read can also fail
+// after lookup, so require the entry to be absent from the mounted directory.
+fn confirm_missing_variable(sys: &impl CmdExecutor) -> Result<()> {
+    let fs = sys
+        .command_output("/usr/bin/findmnt", &["-nro", "FSTYPE", "-M", EFIVARS])
+        .map_err(|e| Error::other(format!("Cannot verify efivarfs at {EFIVARS}: {e}")))?;
+    if fs.trim() != "efivarfs" {
+        return Err(Error::other(format!("Expected efivarfs at {EFIVARS}")));
+    }
+
+    let names = sys.list_dir_file_names(Path::new(EFIVARS))?;
+    if names
+        .iter()
+        .any(|name| Path::new(SECURE_BOOT_VAR).ends_with(name))
+    {
+        return Err(Error::other(format!(
+            "{SECURE_BOOT_VAR} exists but could not be read"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -208,16 +243,11 @@ fn identifier(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn check_signer(sys: &impl CmdExecutor) -> Result<()> {
+pub(super) fn check_signer(sys: &impl CmdExecutor) -> Result<()> {
     if !sys.command_exists("sbctl") {
         return Err(Error::other(
             "Secure Boot is enabled but sbctl is unavailable. No UKIs rebuilt.",
         ));
-    }
-    if !super::hooks::post_hook_available(sys) {
-        eprintln!(
-            "   ⚠️  The packaged sbctl post-hook is missing or overridden. Check your signing setup before future kernel updates. Genoa verifies this build only."
-        );
     }
     let state = sys.command_output("sudo", &["sbctl", "setup", "--print-state", "--json"])?;
     if serde_json::from_str::<Value>(&state)?["installed"] != true {
@@ -259,6 +289,11 @@ pub(super) fn rebuild_signed(
     build: impl FnOnce() -> Result<()>,
 ) -> std::result::Result<(), RebuildError> {
     check_signer(sys).map_err(RebuildError::preflight)?;
+    if !super::hooks::post_hook_available(sys) {
+        eprintln!(
+            "   ⚠️  The packaged sbctl post-hook is missing or overridden. Check your signing setup before future kernel updates. Genoa verifies this build only."
+        );
+    }
     rollback::with_backups(sys, images.keys(), || {
         build()?;
         for (image, kind) in images {

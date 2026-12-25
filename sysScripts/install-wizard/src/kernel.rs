@@ -118,6 +118,10 @@ pub struct LtsUki {
 pub fn prepare_lts_uki(sys: &impl CmdExecutor) -> Result<Option<LtsUki>, std::io::Error> {
     install_pacman_packages(sys, LTS_KERNEL_PACKAGES)?;
 
+    if !secure_boot::is_uefi(sys)? {
+        return Ok(None);
+    }
+
     if !sys.command_exists("/usr/bin/bootctl") {
         println!("   ℹ️  bootctl is unavailable; installed LTS without changing the boot default.");
         return Ok(None);
@@ -147,6 +151,11 @@ pub fn prepare_lts_uki(sys: &impl CmdExecutor) -> Result<Option<LtsUki>, std::io
     let output = format!("{directory}/{LTS_UKI_FILE_NAME}");
     boot_paths::validate_uki(&output, &[boot_path])?;
     boot_paths::check_directory(sys, &directory, true)?;
+    // NVIDIA setup can rebuild all presets before finalize_lts_uki runs.
+    // Check signing now, before adding a UKI to that build.
+    if secure_boot::enabled_on_uefi(sys)? {
+        secure_boot::check_signer(sys)?;
+    }
     let uki_path = PathBuf::from(output);
     let preset_path = Path::new(LTS_PRESET_PATH);
     let preset = sys.read_file_to_string(preset_path)?;
@@ -278,16 +287,12 @@ fn set_default_uki(preset: &str, uki_path: &Path) -> Result<String, std::io::Err
 mod tests {
     use super::*;
     use crate::mock_env::MockEnv;
+    use std::io::ErrorKind;
 
-    fn mock_firmware(env: &MockEnv, value: &str) {
-        env.mock_dirs
-            .borrow_mut()
-            .insert("/sys/firmware/efi".into());
-        mock_output(
-            env,
-            "/usr/bin/od",
-            &["-An", "-tu1", "-j4", secure_boot::SECURE_BOOT_VAR],
-            value,
+    fn mock_firmware(env: &MockEnv, value: u8) {
+        env.mock_files.borrow_mut().insert(
+            secure_boot::SECURE_BOOT_VAR.into(),
+            String::from_utf8(vec![6, 0, 0, 0, value]).unwrap(),
         );
     }
 
@@ -307,7 +312,7 @@ mod tests {
 
     fn secure_env() -> MockEnv {
         let mut env = MockEnv::default();
-        mock_firmware(&env, "1");
+        mock_firmware(&env, 1);
         mock_boot_path(&env, "--print-boot-path", "/boot");
         mock_boot_path(&env, "--print-esp-path", "/efi");
         env.available_commands
@@ -393,6 +398,7 @@ mod tests {
     #[test]
     fn prepares_lts_uki_at_the_discovered_boot_path() {
         let mut env = MockEnv::default();
+        mock_firmware(&env, 0);
         env.available_commands
             .insert("/usr/bin/bootctl".to_string());
         env.mock_files.borrow_mut().insert(
@@ -443,6 +449,132 @@ mod tests {
     }
 
     #[test]
+    fn bios_installs_lts_without_probing_bootctl() {
+        let mut env = MockEnv::default();
+        env.available_commands.insert("/usr/bin/bootctl".into());
+        env.failing_commands
+            .borrow_mut()
+            .insert(("sudo".into(), vec!["bootctl".into(), "is-installed".into()]));
+
+        assert!(prepare_lts_uki(&env).unwrap().is_none());
+        let log = env.cmd_log.borrow();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].1[0], "pacman");
+        assert!(log[0].1.iter().any(|arg| arg == "linux-lts"));
+    }
+
+    #[test]
+    fn missing_or_unconfigured_signer_leaves_lts_preset_rebuildable() {
+        let original = "ALL_kver=/boot/vmlinuz-linux-lts\nPRESETS=(default)\ndefault_image=/boot/initramfs-linux-lts.img\n";
+        for has_sbctl in [false, true] {
+            let mut env = secure_env();
+            env.mock_files
+                .borrow_mut()
+                .insert(LTS_PRESET_PATH.into(), original.into());
+            env.installed_packages
+                .extend(LTS_KERNEL_PACKAGES.iter().copied().map(String::from));
+            let reason = if has_sbctl {
+                mock_output(
+                    &env,
+                    "sudo",
+                    &["sbctl", "setup", "--print-state", "--json"],
+                    r#"{"installed":false}"#,
+                );
+                "sbctl is not configured"
+            } else {
+                env.available_commands.remove("sbctl");
+                "sbctl is unavailable"
+            };
+
+            let err = prepare_lts_uki(&env).unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+            assert_eq!(env.mock_files.borrow()[LTS_PRESET_PATH], original);
+            assert!(env.cmd_log.borrow().is_empty());
+            rebuild_all(&env).unwrap();
+            assert_eq!(env.cmd_log.borrow()[0].1, ["mkinitcpio", "-P"]);
+        }
+    }
+
+    #[test]
+    fn lts_finalization_rechecks_the_signer_after_preparation() {
+        let mut env = secure_env();
+        mock_uki(&env, "linux-lts", "/boot/EFI/Linux/old.efi");
+        let uki = prepare_lts_uki(&env).unwrap().unwrap();
+        env.available_commands.remove("sbctl");
+        env.cmd_log.borrow_mut().clear();
+        let err = finalize_lts_uki(&env, &uki).unwrap_err();
+        assert!(err.to_string().contains("sbctl is unavailable"), "{err}");
+        assert!(env.cmd_log.borrow().is_empty());
+    }
+
+    #[test]
+    fn absent_secure_boot_variable_allows_rebuild_only_on_mounted_efivarfs() {
+        let mut env = MockEnv::default();
+        let vars = "/sys/firmware/efi/efivars";
+        env.mock_dirs
+            .borrow_mut()
+            .insert("/sys/firmware/efi".into());
+        env.mock_dirs.borrow_mut().insert(vars.into());
+        let args = ["-nro", "FSTYPE", "-M", vars];
+        assert_eq!(
+            rebuild_all(&env).unwrap_err().recovery,
+            RecoveryState::Unmodified
+        );
+        mock_output(&env, "/usr/bin/findmnt", &args, "sysfs\n");
+        assert_eq!(
+            rebuild_all(&env).unwrap_err().recovery,
+            RecoveryState::Unmodified
+        );
+
+        mock_output(&env, "/usr/bin/findmnt", &args, "efivarfs\n");
+        env.unreadable_files.insert(vars.into());
+        assert_eq!(
+            rebuild_all(&env).unwrap_err().error.kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert!(env.cmd_log.borrow().is_empty());
+
+        env.unreadable_files.remove(vars);
+        rebuild_all(&env).unwrap();
+        assert_eq!(env.cmd_log.borrow()[0].1, ["mkinitcpio", "-P"]);
+    }
+
+    #[test]
+    fn firmware_access_errors_stop_preset_edits_and_rebuilds() {
+        for path in ["/sys/firmware/efi", secure_boot::SECURE_BOOT_VAR] {
+            let mut env = secure_env();
+            env.installed_packages
+                .extend(LTS_KERNEL_PACKAGES.iter().copied().map(String::from));
+            mock_uki(&env, "linux-lts", "/boot/EFI/Linux/current.efi");
+            let original = env.mock_files.borrow()[LTS_PRESET_PATH].clone();
+            env.unreadable_files.insert(path.into());
+            assert_eq!(
+                prepare_lts_uki(&env).unwrap_err().kind(),
+                ErrorKind::PermissionDenied
+            );
+            assert_eq!(env.mock_files.borrow()[LTS_PRESET_PATH], original);
+            let err = rebuild_all(&env).unwrap_err();
+            assert_eq!(err.recovery, RecoveryState::Unmodified);
+            assert_eq!(err.error.kind(), ErrorKind::PermissionDenied);
+            assert!(env.cmd_log.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn malformed_secure_boot_values_stop_before_build() {
+        let env = MockEnv::default();
+        for value in ["", "\x06\0\0\0", "\x06\0\0\0\x02", "\x06\0\0\0\0\0"] {
+            env.mock_files
+                .borrow_mut()
+                .insert(secure_boot::SECURE_BOOT_VAR.into(), value.into());
+            let err = rebuild_all(&env).unwrap_err();
+            assert_eq!(err.error.kind(), ErrorKind::InvalidData);
+            assert_eq!(err.recovery, RecoveryState::Unmodified);
+        }
+        assert!(env.cmd_log.borrow().is_empty());
+    }
+
+    #[test]
     fn failed_bootctl_probes_never_silently_skip_lts_setup() {
         for option in ["is-installed", "--print-boot-path"] {
             let env = secure_env();
@@ -451,7 +583,7 @@ mod tests {
                 .insert(("sudo".into(), vec!["bootctl".into(), option.into()]));
             assert_eq!(
                 prepare_lts_uki(&env).unwrap_err().kind(),
-                std::io::ErrorKind::PermissionDenied
+                ErrorKind::PermissionDenied
             );
         }
         let env = secure_env();
@@ -527,7 +659,7 @@ mod tests {
         let mut env = MockEnv::default();
         env.available_commands
             .insert("/usr/bin/bootctl".to_string());
-        mock_firmware(&env, "0");
+        mock_firmware(&env, 0);
         mock_output(
             &env,
             "sudo",
@@ -662,7 +794,7 @@ mod tests {
 
     #[test]
     fn bios_disabled_and_image_only_builds_do_not_need_a_signer() {
-        for firmware in [None, Some("0"), Some("1")] {
+        for firmware in [None, Some(0), Some(1)] {
             let env = MockEnv::default();
             if let Some(state) = firmware {
                 mock_firmware(&env, state);
@@ -678,12 +810,9 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_firmware_missing_signer_or_unconfigured_keys_stop_before_build() {
+    fn missing_signer_or_unconfigured_keys_stop_before_build() {
         let mut env = secure_env();
         mock_uki(&env, "linux", "/boot/EFI/Linux/main.efi");
-        mock_firmware(&env, "unexpected");
-        assert!(rebuild_all(&env).is_err());
-        mock_firmware(&env, "1");
         env.available_commands.remove("sbctl");
         assert!(rebuild_all(&env).is_err());
         env.available_commands.insert("sbctl".into());
@@ -935,12 +1064,12 @@ mod tests {
 
     #[test]
     fn conventional_build_failure_needs_recovery_without_parsing_shell_on_bios() {
-        for firmware in [None, Some("0"), Some("1")] {
+        for firmware in [None, Some(0), Some(1)] {
             let env = MockEnv::default();
             if let Some(value) = firmware {
                 mock_firmware(&env, value);
             }
-            let preset = if firmware == Some("1") {
+            let preset = if firmware == Some(1) {
                 "ALL_kver=/boot/vmlinuz-linux\nPRESETS=(default)\ndefault_image=/boot/initramfs-linux.img\n"
             } else {
                 "source /etc/custom-presets.sh\n"
