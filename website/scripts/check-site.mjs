@@ -4,6 +4,7 @@ import { join } from 'node:path';
 
 const home = readFileSync('dist/index.html', 'utf8');
 const about = readFileSync('dist/about/index.html', 'utf8');
+const architecture = readFileSync('dist/contributing/architecture/index.html', 'utf8');
 assert.match(home, /id="desktops"/, 'The landing page must be built at the site root');
 assert.match(home, /id="tools"/);
 assert.match(about, /href="\/Genoa\/" class="site-title/, 'The docs logo must return home');
@@ -14,6 +15,17 @@ for (const dir of readdirSync('../sysScripts', { withFileTypes: true })) {
   if (!files.some(file => file === 'Cargo.toml' || file.endsWith('.service'))) continue;
   const url = `https://github.com/Mccalabrese/Genoa/tree/main/sysScripts/${encodeURIComponent(dir.name)}`;
   assert.ok(home.includes(`href="${url}"`), `Missing tool: ${dir.name}`);
+  assert.ok(architecture.includes(`href="${url}"`), `Missing map entry: ${dir.name}`);
+}
+
+// The contributor guide works on GitHub and the site. Check in-page links
+// against Starlight's rendered heading IDs, including links between pages.
+for (const page of ['contributing', 'contributing/architecture']) {
+  const html = readFileSync(`dist/${page}/index.html`, 'utf8');
+  for (const [, path, id] of html.matchAll(/href="(?:\/Genoa\/(contributing(?:\/architecture)?)\/)?#([^"]+)"/g)) {
+    const target = path && path !== page ? readFileSync(`dist/${path}/index.html`, 'utf8') : html;
+    assert.ok(target.includes(`id="${id}"`), `${page}: broken link to #${id}`);
+  }
 }
 
 // Check the published directory layout, including the GitHub Pages project prefix.

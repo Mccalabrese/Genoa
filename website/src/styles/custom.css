@@ -118,3 +118,81 @@ html:has(.landing dialog[open]) { overflow: hidden; }
   max-width: 100%;
   overflow-x: auto;
 }
+
+/* The contributor map stays readable and linked before any scripts load. */
+.sl-markdown-content .repo-map {
+  container-type: inline-size;
+  border: 1px solid var(--sl-color-hairline);
+  border-radius: .85rem;
+  background: var(--sl-color-bg-sidebar);
+}
+.sl-markdown-content .repo-map * { margin: 0; }
+.repo-flow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 26% minmax(0, 1fr);
+  align-items: center;
+  gap: .85rem;
+  padding: 1rem;
+}
+.repo-flow + .repo-flow { border-top: 1px solid var(--sl-color-hairline); }
+.repo-flow > div {
+  display: grid;
+  gap: .4rem;
+  text-align: center;
+  overflow-wrap: anywhere;
+  font: 550 .87rem/1.45 var(--sl-font-mono, ui-monospace, monospace);
+}
+.repo-map .repo-flow a {
+  padding: .55rem .4rem;
+  background: var(--sl-color-bg);
+  border: 1px solid var(--sl-color-hairline);
+  border-radius: .45rem;
+  text-decoration: none;
+  color: var(--sl-color-white);
+}
+.repo-flow > div:first-child a {
+  background: var(--sl-color-accent-low);
+  border-color: transparent;
+  color: var(--sl-color-accent-high);
+}
+.repo-map .repo-flow a:is(:hover, :focus-visible) {
+  border-color: var(--sl-color-accent);
+  text-decoration: underline;
+}
+.repo-flow > span {
+  text-align: center;
+  font-size: .82rem;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.repo-flow > span::after {
+  content: ' ↓';
+  color: var(--sl-color-accent);
+}
+/* Stack narrow maps and fan out large groups of commands below the caller. */
+.repo-fan { grid-template-columns: minmax(0, 1fr); }
+.repo-fan > div:first-child { width: min(100%, 15rem); justify-self: center; }
+.repo-fan > div:last-child {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+}
+@container (max-width: 33rem) {
+  .repo-flow { grid-template-columns: minmax(0, 1fr); gap: .55rem; }
+}
+@container (width > 33rem) {
+  .repo-flow:not(.repo-fan) > span {
+    position: relative;
+    padding-bottom: .5rem;
+    border-bottom: 1.5px solid var(--sl-color-accent);
+  }
+  .repo-flow:not(.repo-fan) > span::after {
+    content: '';
+    position: absolute;
+    right: 0;
+    bottom: -.27rem;
+    width: .45rem;
+    height: .45rem;
+    border: solid var(--sl-color-accent);
+    border-width: 1.5px 1.5px 0 0;
+    transform: rotate(45deg);
+  }
+}

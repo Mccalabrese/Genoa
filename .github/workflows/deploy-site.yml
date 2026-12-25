@@ -12,6 +12,9 @@ on:
       - 'sysScripts/*/src/main.rs'
       - 'sysScripts/*/src/bin/**'
       - 'sysScripts/*/*.service'
+      - 'sysScripts/sidebar/src/ui.rs'
+      - 'sysScripts/genoa-settings/src/settings.rs'
+      - 'sysScripts/genoa-settings/data/*-managed.*'
       - '.github/workflows/deploy-site.yml'
   workflow_dispatch:
 

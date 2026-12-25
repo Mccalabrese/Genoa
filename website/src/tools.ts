@@ -1,6 +1,6 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { resolve, basename } from 'node:path';
-import { parse } from 'smol-toml';
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { inventory } from './inventory.mjs';
 import {
   Battery, ChartLine, ClipboardList, CloudSun, Columns3, Download, Image, Keyboard,
   Lock, Moon, Package, PanelRight, PanelsTopLeft, Plane, Radio, RefreshCw, SearchCheck,
@@ -36,48 +36,13 @@ const root = resolve('../sysScripts');
 const screenshots = resolve('../screenshots');
 const rank = new Map(Object.keys(details).map((id, index) => [id, index]));
 
-function targets(dir: string) {
-  const manifest = resolve(dir, 'Cargo.toml');
-  if (!existsSync(manifest)) {
-    const units = readdirSync(dir).filter(file => file.endsWith('.service'));
-    return units.length ? { kind: 'Systemd units', files: units } : null;
-  }
-
-  const cargo = parse(readFileSync(manifest, 'utf8')) as {
-    package: { name: string; description?: string; autobins?: boolean };
-    bin?: { name: string; path?: string }[];
-  };
-  const bins = cargo.bin ?? [];
-  const files = new Set(bins.map(bin => bin.name));
-  const implicit = (path: string, name: string) => {
-    if (existsSync(resolve(dir, path)) && !bins.some(bin => bin.path === path)) files.add(name);
-  };
-  if (cargo.package.autobins !== false) {
-    implicit('src/main.rs', cargo.package.name);
-    const binDir = resolve(dir, 'src/bin');
-    if (existsSync(binDir)) {
-      for (const file of readdirSync(binDir, { withFileTypes: true })) {
-        if (file.isDirectory()) implicit(`src/bin/${file.name}/main.rs`, file.name);
-        else if (file.name.endsWith('.rs')) implicit(`src/bin/${file.name}`, basename(file.name, '.rs'));
-      }
-    }
-  }
-  return { kind: 'Rust crate', files: [...files], name: cargo.package.name, description: cargo.package.description };
-}
-
-export const tools = readdirSync(root, { withFileTypes: true })
-  .filter(entry => entry.isDirectory())
-  .flatMap(({ name: id }) => {
-    const target = targets(resolve(root, id));
-    if (!target) return [];
+export const tools = inventory(root)
+  .map(target => {
+    const { id } = target;
     const [title, Icon, summary, legacyImage] = details[id] ?? [id, SquareTerminal, target.description];
     // Some tools are photographed under their executable name (e.g. genoa-packages).
     const candidates = [`${id}.png`, legacyImage, ...target.files.map(file => `${file}.png`)];
     const image = candidates.find(file => file && existsSync(resolve(screenshots, file)));
-    return [{
-      id, title, Icon, summary, ...target,
-      image,
-      href: `https://github.com/Mccalabrese/Genoa/tree/main/sysScripts/${encodeURIComponent(id)}`,
-    }];
+    return { ...target, title, Icon, summary, image };
   })
   .sort((a, b) => (rank.get(a.id) ?? rank.size) - (rank.get(b.id) ?? rank.size));
