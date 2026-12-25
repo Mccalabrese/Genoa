@@ -7,6 +7,7 @@ use std::collections::HashSet;
 pub struct MockEnv {
     pub env_vars: std::collections::HashMap<String, String>,
     pub available_commands: HashSet<String>,
+    pub unreadable_files: HashSet<String>,
     pub installed_packages: HashSet<String>,
     pub failing_commands: RefCell<HashSet<(String, Vec<String>)>>,
     pub cmd_log: RefCell<Vec<(String, Vec<String>)>>,
@@ -46,6 +47,13 @@ impl CmdExecutor for MockEnv {
                 )
             })
     }
+    fn bootctl_probe(&self, option: &str) -> std::io::Result<Option<String>> {
+        let key = ("sudo".into(), vec!["bootctl".into(), option.into()]);
+        if self.failing_commands.borrow().contains(&key) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(self.command_outputs.borrow().get(&key).cloned())
+    }
     fn run_cmd_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error> {
         self.cmd_log.borrow_mut().push((
             cmd.to_string(),
@@ -80,6 +88,9 @@ impl CmdExecutor for MockEnv {
     }
     fn read_file_to_string(&self, path: &std::path::Path) -> Result<String, std::io::Error> {
         let path_str = path.to_str().unwrap();
+        if self.unreadable_files.contains(path_str) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
         if let Some(content) = self.mock_files.borrow().get(path_str) {
             Ok(content.clone())
         } else {
@@ -88,6 +99,9 @@ impl CmdExecutor for MockEnv {
                 format!("File '{}' not found in mock environment", path_str),
             ))
         }
+    }
+    fn read_file_bytes(&self, path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+        self.read_file_to_string(path).map(String::into_bytes)
     }
     fn get_env_var(&self, key: &str) -> Option<String> {
         self.env_vars.get(key).cloned()
@@ -111,6 +125,22 @@ impl CmdExecutor for MockEnv {
             .borrow()
             .keys()
             .any(|key| key.starts_with(&prefix))
+    }
+    fn directory_present(&self, path: &std::path::Path) -> std::io::Result<bool> {
+        if path
+            .to_str()
+            .is_some_and(|p| self.unreadable_files.contains(p))
+        {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+
+        if self.path_is_dir(path) {
+            Ok(true)
+        } else if self.path_exists(path) {
+            Err(std::io::ErrorKind::NotADirectory.into())
+        } else {
+            Ok(false)
+        }
     }
     fn create_dir_all(&self, _path: &std::path::Path) -> Result<(), std::io::Error> {
         if let Some(path_str) = _path.to_str() {
@@ -220,20 +250,20 @@ impl CmdExecutor for MockEnv {
         {
             return Ok(false);
         }
-        self.cmd_log.borrow_mut().push((
-            "sudo".to_string(),
-            vec![
-                "install".to_string(),
-                "-m".to_string(),
-                mode.to_string(),
-                "-o".to_string(),
-                "root".to_string(),
-                "-g".to_string(),
-                "root".to_string(),
-                "/tmp/mock_file".to_string(),
-                path_str.to_string(),
+        self.run_cmd(
+            "sudo",
+            &[
+                "install",
+                "-m",
+                mode,
+                "-o",
+                "root",
+                "-g",
+                "root",
+                "/tmp/mock_file",
+                path_str,
             ],
-        ));
+        )?;
         self.mock_files
             .borrow_mut()
             .insert(path_str.to_string(), content.to_string());
@@ -272,6 +302,9 @@ impl CmdExecutor for MockEnv {
             .to_str()
             .ok_or_else(|| std::io::Error::other("Invalid directory path"))?;
         let prefix = format!("{}/", path_str.trim_end_matches('/'));
+        if self.unreadable_files.contains(path_str) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
         let files = self.mock_files.borrow();
         let mut names = Vec::new();
 
@@ -292,5 +325,70 @@ impl CmdExecutor for MockEnv {
         path.to_str()
             .map(|p| self.symlink_paths.borrow().contains_key(p))
             .unwrap_or(false)
+    }
+    fn is_regular_file(&self, path: &std::path::Path) -> std::io::Result<bool> {
+        Ok(!self.is_symlink(path)
+            && path
+                .to_str()
+                .is_some_and(|p| self.mock_files.borrow().contains_key(p)))
+    }
+    fn remove_root_regular_file(&self, path: &std::path::Path) -> std::io::Result<bool> {
+        if !path.is_absolute() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Root file path must be absolute: {}", path.display()),
+            ));
+        }
+        let path_str = path.to_str().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Path contains invalid UTF-8",
+            )
+        })?;
+        if self.is_symlink(path) || self.path_is_dir(path) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Refusing to remove non-regular file: {}", path.display()),
+            ));
+        }
+        if !self.mock_files.borrow().contains_key(path_str) {
+            return Ok(false);
+        }
+        self.run_cmd("sudo", &["/usr/bin/rm", "--", path_str])?;
+        self.mock_files.borrow_mut().remove(path_str);
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn removal_only_reports_absence_for_missing_files() {
+        let env = MockEnv::default();
+        env.mock_files
+            .borrow_mut()
+            .insert("/file".into(), "test".into());
+        env.create_dir_all(Path::new("/dir")).unwrap();
+        env.symlink_paths
+            .borrow_mut()
+            .insert("/link".into(), "/file".into());
+
+        for path in ["relative", "/dir", "/link"] {
+            let error = env.remove_root_regular_file(Path::new(path)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        assert!(env.cmd_log.borrow().is_empty());
+
+        let file = Path::new("/file");
+        assert!(env.remove_root_regular_file(file).unwrap());
+        assert!(!env.remove_root_regular_file(file).unwrap());
+        let dangling = env
+            .remove_root_regular_file(Path::new("/link"))
+            .unwrap_err();
+        assert_eq!(dangling.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(env.cmd_log.borrow().len(), 1);
     }
 }
