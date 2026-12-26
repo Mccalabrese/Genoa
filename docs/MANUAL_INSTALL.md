@@ -65,6 +65,12 @@ sudo mkinitcpio -P
 
 Do not apply that hook conversion blindly. The wizard leaves nonstandard setups for manual review when there are mkinitcpio drop-ins, custom preset configs, unfamiliar hooks, or an encryption layout it cannot identify. A successful image build does not prove that a custom encrypted system will boot. Review `sysScripts/install-wizard/src/session.rs` and your boot recovery options before changing these files.
 
+In `/etc/kernel/cmdline`, start comments with `#` in the first column. The wizard preserves comments and unrelated arguments. It accepts double quotes around a complete argument (`"key=value"`) or its value (`key="value"`). Indented comments and ambiguous quoting stop automatic edits.
+
+Use `quiet` on its own. Supply a value for `loglevel` and `nvidia.NVreg_PreserveVideoMemoryAllocations`. A bare `nvidia-drm.modeset` means enabled. Empty values, conflicting definitions and valued forms such as `quiet=0` stop the corresponding edit.
+
+LUKS migration requires exactly one `cryptdevice=` and one matching `root=`. The wizard replaces only the active `cryptdevice=` argument. It leaves inline device options, `cryptkey`, `cryptheader`, `cryptargs`, `crypto`, `luks`, `rd.luks`, `luks.*` and `rd.luks.*` for manual review.
+
 ### 3.2 Choose a kernel policy
 
 On a fresh install, the wizard defaults to the LTS kernel. It records the choice in `/etc/genoa/kernel-policy` as `lts` or `mainline`.

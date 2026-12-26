@@ -1,6 +1,9 @@
+mod quiet;
 use crate::CmdExecutor;
+use crate::kernel::inputs::CMDLINE as KERNEL_CMDLINE_PATH;
 use crate::update::install_pacman_packages;
 use colored::Colorize;
+use quiet::add_quiet_boot_parameters;
 use std::path::Path;
 use toml_edit::{DocumentMut, Item};
 
@@ -9,7 +12,6 @@ const MKINITCPIO_DROP_IN_DIRECTORY: &str = "/etc/mkinitcpio.conf.d";
 const MKINITCPIO_PRESET_DIRECTORY: &str = "/etc/mkinitcpio.d";
 const MKINITCPIO_MIGRATION_BACKUP_PATH: &str =
     "/etc/genoa/migrations/mkinitcpio.conf.pre-systemd-initramfs-v1";
-const KERNEL_CMDLINE_PATH: &str = "/etc/kernel/cmdline";
 const CRYPTTAB_PATH: &str = "/etc/crypttab";
 const LUKS_CMDLINE_MIGRATION_BACKUP_PATH: &str =
     "/etc/genoa/migrations/kernel-cmdline.pre-systemd-initramfs-v1";
@@ -89,17 +91,16 @@ enum LegacyLuksDevice<'a> {
 }
 
 struct LegacyLuksRoot<'a> {
-    cryptdevice_index: usize,
+    cryptdevice: std::ops::Range<usize>,
     device: LegacyLuksDevice<'a>,
     mapper: &'a str,
 }
 
-/// Configures essential system services and settings, including mkinitcpio sanitation, enabling
+/// Configures essential system services and settings, including enabling
 /// bluetooth, enabling Pacman cache cleanup, and
 /// configuring logind. This function is idempotent and can be safely run multiple times
 /// without causing issues.
 pub fn configure_system(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::io::Error> {
-    sanitize_mkinitcpio(sys)?;
     sys.run_cmd("sudo", &["systemctl", "enable", "bluetooth.service"])?;
     // Prevent Pacman from eating the entire hard drive over time
     println!("   🧹 Enabling automated Pacman cache cleanup...");
@@ -150,17 +151,24 @@ pub fn configure_printing_services(sys: &impl CmdExecutor) -> Result<(), std::io
 /// supported as a fallback for existing installations. In both cases, only missing parameters are
 /// added; a user's existing kernel log level is deliberately preserved.
 pub fn configure_quiet_boot(sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
-    const KERNEL_CMDLINE_PATH: &str = "/etc/kernel/cmdline";
+    if !crate::kernel::inputs::uses_mkinitcpio(sys) {
+        return Ok(());
+    }
     const GRUB_DEFAULT_PATH: &str = "/etc/default/grub";
 
     let kernel_cmdline_path = Path::new(KERNEL_CMDLINE_PATH);
     if sys.path_exists(kernel_cmdline_path) {
         let content = sys.read_file_to_string(kernel_cmdline_path)?;
-        let modified = if let Some(updated) = add_quiet_boot_parameters(&content) {
-            println!("   🔇 Adding quiet boot parameters to /etc/kernel/cmdline...");
-            sys.install_string_to_root_file(kernel_cmdline_path, &updated, "644")?
-        } else {
-            false
+        let modified = match add_quiet_boot_parameters(&content) {
+            Ok(Some(updated)) => {
+                println!("   🔇 Adding quiet boot parameters to /etc/kernel/cmdline...");
+                sys.install_string_to_root_file(kernel_cmdline_path, &updated, "644")?
+            }
+            Ok(None) => false,
+            Err(warning) => {
+                eprintln!("   ⚠️  {warning}");
+                return Ok(());
+            }
         };
 
         // mkinitcpio embeds /etc/kernel/cmdline in a Unified Kernel Image. Rebuild after a
@@ -212,11 +220,13 @@ pub fn configure_quiet_boot(sys: &impl CmdExecutor) -> Result<(), std::io::Error
     Ok(())
 }
 
-/// Appends only the quieting flags absent from one kernel command line.
-///
-/// `quiet` suppresses routine kernel and systemd status output. `loglevel=3` further limits
-/// kernel-console output, but an existing loglevel is treated as an explicit user preference.
-fn add_quiet_boot_parameters(content: &str) -> Option<String> {
+fn active_kernel_has_quiet_parameter(sys: &impl CmdExecutor) -> bool {
+    sys.read_file_to_string(Path::new("/proc/cmdline"))
+        .is_ok_and(|content| crate::kernel_cmdline::live_has_quiet(&content))
+}
+
+// GRUB shell assignments have their own quoting and comment rules.
+fn quiet_grub_value(content: &str) -> Option<String> {
     let arguments: Vec<&str> = content.split_whitespace().collect();
     let mut missing = Vec::new();
 
@@ -240,15 +250,6 @@ fn add_quiet_boot_parameters(content: &str) -> Option<String> {
     })
 }
 
-fn active_kernel_has_quiet_parameter(sys: &impl CmdExecutor) -> bool {
-    sys.read_file_to_string(Path::new("/proc/cmdline"))
-        .is_ok_and(|content| {
-            content
-                .split_whitespace()
-                .any(|argument| argument == "quiet")
-        })
-}
-
 /// Updates the normal GRUB boot command line while retaining comments and every existing option.
 fn add_quiet_boot_parameters_to_grub(content: &str) -> Option<String> {
     let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
@@ -266,7 +267,7 @@ fn add_quiet_boot_parameters_to_grub(content: &str) -> Option<String> {
             let Some((command_line, suffix)) = value.split_once('"') else {
                 continue;
             };
-            let updated_command_line = add_quiet_boot_parameters(command_line)?;
+            let updated_command_line = quiet_grub_value(command_line)?;
             let indentation = &line[..line.len() - trimmed.len()];
             format!(
                 "{indentation}GRUB_CMDLINE_LINUX_DEFAULT=\"{}\"{suffix}",
@@ -334,35 +335,26 @@ fn enable_mdns_hostname_resolution(content: &str) -> Option<String> {
     None
 }
 
-/// Cleans up the `mkinitcpio.conf` file to fix the known Archinstall 2025 bug that appends 'o"' to
-/// the end of the file,
-pub fn sanitize_mkinitcpio(sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
-    // --- SANITIZE MKINITCPIO (Fix Archinstall 2025 Bug) ---
-    // This protects NVIDIA users from the 'o"' corruption crash.
-    println!("   🧹 Checking mkinitcpio.conf for corruption...");
-    let mkinit_path = Path::new("/etc/mkinitcpio.conf");
-
-    // Check if the file specifically ends with the garbage (ignoring whitespace)
-    // We read it first to be safe, rather than firing sed blindly.
-    if let Ok(content) = sys.read_file_to_string(mkinit_path) {
-        let trimmed = content.trim(); // Removes trailing \n
-        if trimmed.ends_with("o\"") || trimmed.ends_with("o”") {
-            println!("   ⚠️  Corruption detected at end of file. Cleaning up...");
-            let mut lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
-            let mut last_line = lines.pop().unwrap_or_default();
-            if last_line.trim_end().ends_with("o\"") || last_line.trim_end().ends_with("o”") {
-                // Remove the offending characters
-                last_line = last_line.trim_end_matches(['o', '"', '”']).to_string();
-                if !last_line.is_empty() {
-                    lines.push(last_line);
-                }
-            } else {
-                // If the last line doesn't match, we put it back (defensive)
-                lines.push(last_line);
-            }
-            let new_content = lines.join("\n") + "\n";
-            sys.install_string_to_root_file(mkinit_path, new_content.as_str(), "644")?;
+/// Only the standalone final line is a known Archinstall artifact. A valid
+/// assignment can end in the same two characters.
+fn sanitize_mkinitcpio(sys: &impl CmdExecutor) -> std::io::Result<()> {
+    let path = Path::new(MKINITCPIO_CONFIG_PATH);
+    if !crate::kernel::inputs::uses_mkinitcpio(sys) || !sys.is_regular_file(path)? {
+        return Ok(());
+    }
+    let original = sys.read_file_to_string(path)?;
+    let mut end = original.len();
+    for line in original.split_inclusive('\n').rev() {
+        let text = line.trim_end_matches(['\n', '\r']);
+        if matches!(text, "o\"" | "o”") {
+            let mut updated = original.clone();
+            updated.replace_range(end - line.len()..end, "");
+            sys.install_string_to_root_file(path, &updated, "644")?;
         }
+        if !text.is_empty() {
+            break;
+        }
+        end -= line.len();
     }
     Ok(())
 }
@@ -376,28 +368,18 @@ pub fn sanitize_mkinitcpio(sys: &impl CmdExecutor) -> Result<(), std::io::Error>
 pub fn migrate_mkinitcpio_to_systemd_initramfs(
     sys: &impl CmdExecutor,
 ) -> Result<(), std::io::Error> {
-    // Dracut and booster users sometimes retain this file after switching
-    // generators. It is not Genoa's place to revive an orphaned mkinitcpio
-    // configuration during an otherwise unrelated update.
-    if !sys.command_exists("mkinitcpio") {
+    if !crate::kernel::inputs::uses_mkinitcpio(sys) {
+        eprintln!(
+            "   ⚠️  Missing or nonstandard initramfs generator. Manage boot images and kernel settings manually."
+        );
         return Ok(());
     }
-
-    if !mkinitcpio_uses_unambiguous_main_config(sys)? {
-        acknowledge_manual_initramfs_review()?;
-        return Ok(());
-    }
-
     let config_path = Path::new(MKINITCPIO_CONFIG_PATH);
-    let contents = match sys.read_file_to_string(config_path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            acknowledge_manual_initramfs_review()?;
-            return Ok(());
-        }
-        Err(error) => return Err(error),
-    };
-
+    if !sys.is_regular_file(config_path)? || !mkinitcpio_uses_unambiguous_main_config(sys)? {
+        return acknowledge_manual_initramfs_review();
+    }
+    sanitize_mkinitcpio(sys)?;
+    let contents = sys.read_file_to_string(config_path)?;
     match inspect_systemd_hook_migration(&contents) {
         SystemdHookMigration::AlreadyConfigured => Ok(()),
         SystemdHookMigration::NeedsManualReview => acknowledge_manual_initramfs_review(),
@@ -535,8 +517,13 @@ fn recover_hook_migration(
 /// Only migrate when every generated image is known to read the main config.
 /// A drop-in or a preset-level custom ALL_config can make a successful build
 /// use different hooks than the file this migration would edit.
-fn mkinitcpio_uses_unambiguous_main_config(sys: &impl CmdExecutor) -> Result<bool, std::io::Error> {
+pub(crate) fn mkinitcpio_uses_unambiguous_main_config(
+    sys: &impl CmdExecutor,
+) -> Result<bool, std::io::Error> {
     let drop_in_directory = Path::new(MKINITCPIO_DROP_IN_DIRECTORY);
+    if sys.is_symlink(drop_in_directory) {
+        return Ok(false);
+    }
     if sys.path_exists(drop_in_directory)
         && (!sys.path_is_dir(drop_in_directory)
             || !sys.list_dir_file_names(drop_in_directory)?.is_empty())
@@ -545,6 +532,9 @@ fn mkinitcpio_uses_unambiguous_main_config(sys: &impl CmdExecutor) -> Result<boo
     }
 
     let preset_directory = Path::new(MKINITCPIO_PRESET_DIRECTORY);
+    if sys.is_symlink(preset_directory) {
+        return Ok(false);
+    }
     if !sys.path_exists(preset_directory) {
         return Ok(true);
     }
@@ -620,85 +610,34 @@ fn acknowledge_manual_initramfs_review() -> Result<(), std::io::Error> {
 }
 
 fn inspect_systemd_hook_migration(contents: &str) -> SystemdHookMigration {
-    let Some((start, end, replacement, migrates_luks_command_line)) =
-        systemd_hook_replacement(contents)
-    else {
+    let Some(range) = crate::kernel::inputs::initcpio_array(contents, "HOOKS") else {
         return SystemdHookMigration::NeedsManualReview;
     };
-    if contents[start..end] == replacement {
-        SystemdHookMigration::AlreadyConfigured
-    } else {
-        let mut updated = String::with_capacity(contents.len() + replacement.len());
-        updated.push_str(&contents[..start]);
-        updated.push_str(&replacement);
-        updated.push_str(&contents[end..]);
-        SystemdHookMigration::Upgrade {
-            config: updated,
-            migrates_luks_command_line,
-        }
-    }
-}
-
-/// Returns the byte range of the sole active HOOKS line and its safe replacement.
-/// Shell expressions, multiple assignments, non-ASCII line endings, and unfamiliar
-/// layouts deliberately return None rather than trying to interpret shell syntax.
-fn systemd_hook_replacement(contents: &str) -> Option<(usize, usize, String, bool)> {
-    if contents.contains('\r') {
-        return None;
+    let hooks: Vec<_> = contents[range.clone()].split_ascii_whitespace().collect();
+    // Archinstall may keep base in front of an otherwise stock systemd layout.
+    let systemd = hooks.strip_prefix(&["base"]).unwrap_or(&hooks);
+    if systemd == SYSTEMD_HOOKS || systemd == SYSTEMD_LUKS_HOOKS {
+        return SystemdHookMigration::AlreadyConfigured;
     }
 
-    let mut found = None;
-    let mut line_start = 0;
-    for line in contents.split_inclusive('\n') {
-        let line_without_newline = line.strip_suffix('\n').unwrap_or(line);
-        let trimmed = line_without_newline.trim_start();
-        let line_end = line_start + line_without_newline.len();
-
-        if !trimmed.starts_with('#') && trimmed.starts_with("HOOKS") {
-            let parsed = parse_simple_hooks_line(line_without_newline, line_start, line_end)?;
-            if found.replace(parsed).is_some() {
-                return None;
-            }
-        }
-        line_start += line.len();
+    let mut legacy = hooks;
+    if let Some(index) = legacy.iter().position(|&hook| hook == "resume") {
+        legacy.remove(index);
     }
-
-    let (start, end, indentation, suffix, hooks) = found?;
-    if hooks == SYSTEMD_HOOKS || hooks == SYSTEMD_LUKS_HOOKS {
-        return Some((start, end, contents[start..end].to_string(), false));
-    }
-
-    let legacy_without_resume = hooks
-        .iter()
-        .filter(|hook| hook.as_str() != "resume")
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    let has_at_most_one_resume = hooks
-        .iter()
-        .filter(|hook| hook.as_str() == "resume")
-        .count()
-        <= 1;
-    if !has_at_most_one_resume {
-        return None;
-    }
-
-    let (replacement_hooks, migrates_luks_command_line) = if legacy_without_resume == LEGACY_HOOKS {
+    let (replacement, migrates_luks_command_line) = if legacy == LEGACY_HOOKS {
         (SYSTEMD_HOOKS, false)
-    } else if legacy_without_resume == LEGACY_LUKS_HOOKS {
+    } else if legacy == LEGACY_LUKS_HOOKS {
         (SYSTEMD_LUKS_HOOKS, true)
     } else {
-        return None;
+        return SystemdHookMigration::NeedsManualReview;
     };
 
-    Some((
-        start,
-        end,
-        format!(
-            "{indentation}HOOKS=({}){suffix}",
-            replacement_hooks.join(" ")
-        ),
+    let mut config = contents.to_owned();
+    config.replace_range(range, &replacement.join(" "));
+    SystemdHookMigration::Upgrade {
+        config,
         migrates_luks_command_line,
-    ))
+    }
 }
 
 /// Returns a migration only for Archinstall's uncomplicated encrypted-root
@@ -766,36 +705,30 @@ fn has_active_crypttab_entries(sys: &impl CmdExecutor) -> Result<bool, std::io::
 }
 
 fn parse_standard_luks_command_line(contents: &str) -> Option<LegacyLuksRoot<'_>> {
-    let arguments = contents.split_whitespace().collect::<Vec<_>>();
-    if arguments.is_empty()
-        || arguments.iter().any(|argument| {
-            argument.starts_with("rd.luks.")
-                || argument.starts_with("cryptkey=")
-                || argument.starts_with("luks=")
-        })
-    {
+    let args = crate::kernel_cmdline::config_arguments(contents)?;
+    if args.iter().any(|arg| {
+        // Leave custom unlock arguments (including detached headers) alone.
+        matches!(
+            arg.key,
+            "cryptkey" | "cryptheader" | "cryptargs" | "crypto" | "--" | "luks" | "rd.luks"
+        ) || arg.key.starts_with("luks.")
+            || arg.key.starts_with("rd.luks.")
+    }) {
         return None;
     }
-
-    let cryptdevice_indexes = arguments
-        .iter()
-        .enumerate()
-        .filter_map(|(index, argument)| argument.starts_with("cryptdevice=").then_some(index))
-        .collect::<Vec<_>>();
-    let [cryptdevice_index] = cryptdevice_indexes.as_slice() else {
-        return None;
-    };
-
-    let (device, mapper) = parse_standard_cryptdevice(arguments[*cryptdevice_index])?;
-    if !arguments
-        .iter()
-        .any(|argument| *argument == format!("root=/dev/mapper/{mapper}"))
-    {
+    let mut encrypted = args.iter().filter(|arg| arg.key == "cryptdevice");
+    let mut roots = args.iter().filter(|arg| arg.key == "root");
+    let cryptdevice = encrypted.next()?;
+    let root = roots.next()?;
+    if encrypted.next().is_some() || roots.next().is_some() {
         return None;
     }
-
+    let (device, mapper) = parse_standard_cryptdevice(cryptdevice.value?)?;
+    if root.value?.strip_prefix("/dev/mapper/")? != mapper {
+        return None;
+    }
     Some(LegacyLuksRoot {
-        cryptdevice_index: *cryptdevice_index,
+        cryptdevice: cryptdevice.range.clone(),
         device,
         mapper,
     })
@@ -806,17 +739,15 @@ fn rewrite_standard_luks_command_line(
     migration: &LegacyLuksRoot<'_>,
     luks_uuid: &str,
 ) -> String {
-    let arguments = contents.split_whitespace().collect::<Vec<_>>();
-    let mut updated = arguments
-        .into_iter()
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    updated[migration.cryptdevice_index] = format!("rd.luks.name={luks_uuid}={}", migration.mapper);
-    format!("{}\n", updated.join(" "))
+    let mut updated = contents.to_owned();
+    updated.replace_range(
+        migration.cryptdevice.clone(),
+        &format!("rd.luks.name={luks_uuid}={}", migration.mapper),
+    );
+    updated
 }
 
-fn parse_standard_cryptdevice(argument: &str) -> Option<(LegacyLuksDevice<'_>, &str)> {
-    let value = argument.strip_prefix("cryptdevice=")?;
+fn parse_standard_cryptdevice(value: &str) -> Option<(LegacyLuksDevice<'_>, &str)> {
     let (uuid, mapper) = value.split_once(':')?;
     let device = if let Some(uuid) = uuid.strip_prefix("UUID=") {
         LegacyLuksDevice::Uuid(uuid)
@@ -843,41 +774,6 @@ fn is_canonical_uuid(value: &str) -> bool {
             matches!(index, 8 | 13 | 18 | 23) && byte == b'-'
                 || !matches!(index, 8 | 13 | 18 | 23) && byte.is_ascii_hexdigit()
         })
-}
-
-fn parse_simple_hooks_line(
-    line: &str,
-    start: usize,
-    end: usize,
-) -> Option<(usize, usize, String, String, Vec<String>)> {
-    let trimmed = line.trim_start();
-    let indentation = line[..line.len() - trimmed.len()].to_string();
-    let assignment = trimmed.strip_prefix("HOOKS")?.strip_prefix('=')?;
-    let body = assignment.strip_prefix('(')?;
-    let close = body.find(')')?;
-    let hooks = &body[..close];
-    let suffix = &body[close + 1..];
-
-    if !suffix.trim().is_empty() && !suffix.trim_start().starts_with('#') {
-        return None;
-    }
-    if hooks.is_empty()
-        || hooks.split_whitespace().any(|hook| {
-            !hook
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-        })
-    {
-        return None;
-    }
-
-    Some((
-        start,
-        end,
-        indentation,
-        suffix.to_string(),
-        hooks.split_whitespace().map(str::to_string).collect(),
-    ))
 }
 
 /// Configures dnscrypt-proxy to use Cloudflare's DNS servers for enhanced privacy and security.
@@ -1397,7 +1293,7 @@ server_names = ['cloudflare']
 
     #[test]
     fn test_mkinit() {
-        let env = MockEnv::default();
+        let env = MockEnv::with_mkinitcpio();
         env.mock_files.borrow_mut().insert(
             "/etc/mkinitcpio.conf".to_string(),
             "\ntest config content\no\"".to_string(),
@@ -1423,8 +1319,38 @@ server_names = ['cloudflare']
         assert_eq!(updated, "\ntest config content\n");
     }
     #[test]
+    fn sanitizer_requires_a_standalone_artifact_and_an_active_generator() {
+        for value in [
+            "COMPRESSION_OPTIONS=\"-o\"\n",
+            "# ends in o\"\n",
+            "HOOKS=()o”",
+            "o\" \n",
+        ] {
+            let env = MockEnv::with_mkinitcpio();
+            env.mock_files
+                .borrow_mut()
+                .insert(MKINITCPIO_CONFIG_PATH.into(), value.into());
+            sanitize_mkinitcpio(&env).unwrap();
+            assert!(env.cmd_log.borrow().is_empty(), "{value}");
+        }
+        let mut env = MockEnv::with_mkinitcpio();
+        env.mock_files
+            .borrow_mut()
+            .insert(MKINITCPIO_CONFIG_PATH.into(), "# keep\r\no”\r\n\r\n".into());
+        env.available_commands.insert("booster".into());
+        sanitize_mkinitcpio(&env).unwrap();
+        assert!(env.cmd_log.borrow().is_empty());
+        env.available_commands.remove("booster");
+        sanitize_mkinitcpio(&env).unwrap();
+        assert_eq!(
+            env.mock_files.borrow()[MKINITCPIO_CONFIG_PATH],
+            "# keep\r\n\r\n"
+        );
+    }
+
+    #[test]
     fn test_mkinit_clean_config() {
-        let env = MockEnv::default();
+        let env = MockEnv::with_mkinitcpio();
         env.mock_files.borrow_mut().insert(
             "/etc/mkinitcpio.conf".to_string(),
             "\ntest config content\n".to_string(),
@@ -1505,6 +1431,95 @@ server_names = ['cloudflare']
     }
 
     #[test]
+    fn luks_rewrite_preserves_comments_and_only_changes_the_active_device() {
+        let uuid = "01234567-89ab-cdef-0123-456789abcdef";
+        let input = format!(
+            "# Internal encrypted drive\n# cryptdevice=old root=unused\n  cryptdevice=UUID={uuid}:vault\t rw\nroot=/dev/mapper/vault foo=\"a root=other\"\n# trailing"
+        );
+        let migration = parse_standard_luks_command_line(&input).unwrap();
+        let updated = rewrite_standard_luks_command_line(&input, &migration, uuid);
+        assert_eq!(
+            updated,
+            input.replace(
+                &format!("cryptdevice=UUID={uuid}:vault"),
+                &format!("rd.luks.name={uuid}=vault")
+            )
+        );
+        assert!(parse_standard_luks_command_line(&updated).is_none());
+        for extra in [
+            "root=/other",
+            r#""root"="/dev/mapper/other""#,
+            r#"root="/dev/mapper/vault""#,
+            r#""cryptkey"="/crypto_keyfile.bin""#,
+            r#""cryptkey=/crypto_keyfile.bin""#,
+            "cryptheader=/dev/sdb1:0:16777216",
+            "cryptargs=--allow-discards",
+            "crypto=sha256:aes:256:0:0",
+            "cryptdevice=other",
+            "  # uncertain",
+            "luks",
+            "rd.luks",
+            "rd.luks=0",
+            "luks=0",
+            r#""luks.name=other""#,
+            "luks.uuid=other",
+            "luks.key=/key",
+            "luks.options=discard",
+            "luks.crypttab=no",
+            "luks.data=/dev/other",
+            "rd.luks.name=other",
+            "rd.luks.options=discard",
+            "--",
+            "broken=\"value",
+        ] {
+            assert!(
+                parse_standard_luks_command_line(&format!("{input}\n{extra}")).is_none(),
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn luks_migration_leaves_inline_cryptdevice_options_alone() {
+        for suffix in [":allow-discards", ":discard,no-read-workqueue", ":"] {
+            let input = format!(
+                "cryptdevice=UUID=01234567-89ab-cdef-0123-456789abcdef:vault{suffix} root=/dev/mapper/vault"
+            );
+            assert!(
+                parse_standard_luks_command_line(&input).is_none(),
+                "{suffix}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_luks_migration_replaces_the_whole_device_argument_only() {
+        let uuid = "01234567-89ab-cdef-0123-456789abcdef";
+        for device in [
+            format!("\"cryptdevice=UUID={uuid}:vault\""),
+            format!("cryptdevice=\"UUID={uuid}:vault\""),
+        ] {
+            let input = format!("# café\n{device} root=\"/dev/mapper/vault\" rw luksfoo=yes\n");
+            let migration = parse_standard_luks_command_line(&input).unwrap();
+            assert_eq!(
+                rewrite_standard_luks_command_line(&input, &migration, uuid),
+                input.replace(&device, &format!("rd.luks.name={uuid}=vault"))
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_quiet_settings_are_neither_written_nor_rebuilt() {
+        let env = MockEnv::with_mkinitcpio();
+        env.mock_files.borrow_mut().insert(
+            KERNEL_CMDLINE_PATH.into(),
+            "loglevel=2\nloglevel=7\n".into(),
+        );
+        configure_quiet_boot(&env).unwrap();
+        assert!(env.cmd_log.borrow().is_empty());
+    }
+
+    #[test]
     fn standard_luks_command_line_rejects_keyfiles_and_mismatched_roots() {
         assert!(parse_standard_luks_command_line(
             "cryptdevice=UUID=01234567-89ab-cdef-0123-456789abcdef:cryptroot cryptkey=rootfs:/key root=/dev/mapper/cryptroot\n"
@@ -1518,9 +1533,54 @@ server_names = ['cloudflare']
 
     #[test]
     fn systemd_initramfs_migration_leaves_the_target_layout_alone() {
+        for hooks in [SYSTEMD_HOOKS, SYSTEMD_LUKS_HOOKS] {
+            for prefix in ["", "base "] {
+                let input = format!("HOOKS=({prefix}{})\n", hooks.join(" "));
+                assert_eq!(
+                    inspect_systemd_hook_migration(&input),
+                    SystemdHookMigration::AlreadyConfigured,
+                    "{input}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shell_overrides_prevent_encrypted_root_migration() {
+        let stock = format!("HOOKS=({})\n", LEGACY_LUKS_HOOKS.join(" "));
+        for other in [
+            "declare -a HOOKS=(encrypt)",
+            "readonly HOOKS=(encrypt)",
+            "export HOOKS=(encrypt)",
+            "if true; then HOOKS=(encrypt); fi",
+            "HOOKS+=(encrypt)",
+            "HOOKS[0]=encrypt",
+            "HOOKS=(encrypt)",
+            "source /etc/custom-hooks",
+            "COMPRESSION=zstd#note; HOOKS=(encrypt)",
+            "FILES=('#'); HOOKS=(encrypt)",
+            "MODULES=($(choose_modules))",
+        ] {
+            assert_eq!(
+                inspect_systemd_hook_migration(&format!("{stock}{other}\n")),
+                SystemdHookMigration::NeedsManualReview,
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn stock_assignments_and_comments_survive_hook_migration() {
+        let prefix = "# declare -a HOOKS=(encrypt)\nMODULES=()\nBINARIES=()\nFILES=(/etc/file)\n";
+        let suffix = " # HOOKS example\nCOMPRESSION=\"zstd\"\nCOMPRESSION_OPTIONS=(-T0)\nMODULES_DECOMPRESS='no'";
+        let input = format!("{prefix}  HOOKS=({}){suffix}", LEGACY_HOOKS.join(" "));
+        let expected = format!("{prefix}  HOOKS=({}){suffix}", SYSTEMD_HOOKS.join(" "));
         assert_eq!(
-            inspect_systemd_hook_migration(STANDARD_SYSTEMD_HOOKS),
-            SystemdHookMigration::AlreadyConfigured
+            inspect_systemd_hook_migration(&input),
+            SystemdHookMigration::Upgrade {
+                config: expected,
+                migrates_luks_command_line: false
+            }
         );
     }
 
@@ -1731,8 +1791,7 @@ server_names = ['cloudflare']
 
     #[test]
     fn systemd_initramfs_migration_restores_the_prior_config_and_retries_its_build() {
-        let mut env = MockEnv::default();
-        env.available_commands.insert("mkinitcpio".to_string());
+        let env = MockEnv::with_mkinitcpio();
         env.mock_files.borrow_mut().insert(
             "/etc/mkinitcpio.conf".to_string(),
             STANDARD_LEGACY_HOOKS.to_string(),
@@ -2075,18 +2134,18 @@ server_names = ['cloudflare']
     #[test]
     fn test_add_quiet_boot_parameters_is_idempotent_and_preserves_existing_loglevel() {
         assert_eq!(
-            add_quiet_boot_parameters("root=UUID=example rw\n"),
+            add_quiet_boot_parameters("root=UUID=example rw\n").unwrap(),
             Some("root=UUID=example rw quiet loglevel=3\n".to_string())
         );
         assert_eq!(
-            add_quiet_boot_parameters("root=UUID=example quiet loglevel=7\n"),
+            add_quiet_boot_parameters("root=UUID=example quiet loglevel=7\n").unwrap(),
             None
         );
     }
 
     #[test]
     fn test_configure_quiet_boot_updates_kernel_cmdline_once() {
-        let env = MockEnv::default();
+        let env = MockEnv::with_mkinitcpio();
         env.mock_files.borrow_mut().insert(
             "/etc/kernel/cmdline".to_string(),
             "root=UUID=example rw\n".to_string(),
@@ -2118,7 +2177,7 @@ server_names = ['cloudflare']
 
     #[test]
     fn failed_quiet_boot_rebuild_retries_even_when_quiet_is_already_active() {
-        let env = MockEnv::default();
+        let env = MockEnv::with_mkinitcpio();
         let original = "root=UUID=example rw quiet\n";
         for path in ["/etc/kernel/cmdline", "/proc/cmdline"] {
             env.mock_files
@@ -2144,7 +2203,7 @@ server_names = ['cloudflare']
 
     #[test]
     fn test_configure_quiet_boot_rebuilds_stale_uki_from_existing_cmdline() {
-        let env = MockEnv::default();
+        let env = MockEnv::with_mkinitcpio();
         env.mock_files.borrow_mut().insert(
             "/etc/kernel/cmdline".to_string(),
             "root=UUID=example rw quiet loglevel=3\n".to_string(),
@@ -2167,7 +2226,7 @@ server_names = ['cloudflare']
 
     #[test]
     fn test_configure_quiet_boot_updates_and_regenerates_grub() {
-        let env = MockEnv::default();
+        let env = MockEnv::with_mkinitcpio();
         env.mock_files.borrow_mut().insert(
             "/etc/default/grub".to_string(),
             "GRUB_CMDLINE_LINUX_DEFAULT=\"root=UUID=example rw\"\n".to_string(),

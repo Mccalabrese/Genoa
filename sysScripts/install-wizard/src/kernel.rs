@@ -6,6 +6,7 @@
 
 mod boot_paths;
 mod hooks;
+pub mod inputs;
 mod rollback;
 pub use hooks::retire_signing_hook;
 mod secure_boot;
@@ -116,6 +117,12 @@ pub struct LtsUki {
 /// system exposes a boot-loader-specification $BOOT partition. GRUB systems
 /// still receive LTS, but retain their own menu/default policy.
 pub fn prepare_lts_uki(sys: &impl CmdExecutor) -> Result<Option<LtsUki>, std::io::Error> {
+    if !inputs::uses_mkinitcpio(sys) {
+        eprintln!(
+            "   ⚠️  Skipping automatic LTS setup. Manage your kernel and boot images manually."
+        );
+        return Ok(None);
+    }
     install_pacman_packages(sys, LTS_KERNEL_PACKAGES)?;
 
     if !secure_boot::is_uefi(sys)? {
@@ -239,6 +246,11 @@ pub fn rebuild_all(sys: &impl CmdExecutor) -> Result<(), RebuildError> {
 }
 
 fn rebuild(sys: &impl CmdExecutor, scope: Rebuild<'_>) -> Result<(), RebuildError> {
+    if !inputs::uses_mkinitcpio(sys) {
+        return Err(RebuildError::preflight(std::io::Error::other(
+            "Cannot confirm mkinitcpio is the active generator. Rebuild boot images manually.",
+        )));
+    }
     let args: &[&str] = match scope {
         Rebuild::All => &["mkinitcpio", "-P"],
         Rebuild::Lts(_) => &["mkinitcpio", "-p", LTS_PRESET_NAME],
@@ -284,17 +296,18 @@ fn set_default_uki(preset: &str, uki_path: &Path) -> Result<String, std::io::Err
 }
 
 #[cfg(test)]
+pub(crate) fn mock_firmware(env: &crate::mock_env::MockEnv, value: u8) {
+    env.mock_files.borrow_mut().insert(
+        secure_boot::SECURE_BOOT_VAR.into(),
+        String::from_utf8(vec![6, 0, 0, 0, value]).unwrap(),
+    );
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::mock_env::MockEnv;
     use std::io::ErrorKind;
-
-    fn mock_firmware(env: &MockEnv, value: u8) {
-        env.mock_files.borrow_mut().insert(
-            secure_boot::SECURE_BOOT_VAR.into(),
-            String::from_utf8(vec![6, 0, 0, 0, value]).unwrap(),
-        );
-    }
 
     fn mock_boot_path(env: &MockEnv, option: &str, root: &str) {
         mock_output(env, "sudo", &["bootctl", "is-installed"], "yes\n");
@@ -311,7 +324,7 @@ mod tests {
     }
 
     fn secure_env() -> MockEnv {
-        let mut env = MockEnv::default();
+        let mut env = MockEnv::with_mkinitcpio();
         mock_firmware(&env, 1);
         mock_boot_path(&env, "--print-boot-path", "/boot");
         mock_boot_path(&env, "--print-esp-path", "/efi");
@@ -408,6 +421,7 @@ mod tests {
         );
         mock_boot_path(&env, "--print-boot-path", "/boot");
 
+        env.available_commands.insert("mkinitcpio".into());
         let uki = prepare_lts_uki(&env).unwrap().expect("BLS UKI expected");
 
         assert!(
@@ -450,7 +464,7 @@ mod tests {
 
     #[test]
     fn bios_installs_lts_without_probing_bootctl() {
-        let mut env = MockEnv::default();
+        let mut env = MockEnv::with_mkinitcpio();
         env.available_commands.insert("/usr/bin/bootctl".into());
         env.failing_commands
             .borrow_mut()
@@ -509,7 +523,7 @@ mod tests {
 
     #[test]
     fn absent_secure_boot_variable_allows_rebuild_only_on_mounted_efivarfs() {
-        let mut env = MockEnv::default();
+        let mut env = MockEnv::with_mkinitcpio();
         let vars = "/sys/firmware/efi/efivars";
         env.mock_dirs
             .borrow_mut()
@@ -562,7 +576,7 @@ mod tests {
 
     #[test]
     fn malformed_secure_boot_values_stop_before_build() {
-        let env = MockEnv::default();
+        let env = MockEnv::with_mkinitcpio();
         for value in ["", "\x06\0\0\0", "\x06\0\0\0\x02", "\x06\0\0\0\0\0"] {
             env.mock_files
                 .borrow_mut()
@@ -671,6 +685,7 @@ mod tests {
             entry_id: "genoa-linux-lts.efi".to_string(),
         };
 
+        env.available_commands.insert("mkinitcpio".into());
         finalize_lts_uki(&env, &uki).unwrap();
 
         assert!(env.cmd_log.borrow().iter().any(|entry| {
@@ -795,7 +810,7 @@ mod tests {
     #[test]
     fn bios_disabled_and_image_only_builds_do_not_need_a_signer() {
         for firmware in [None, Some(0), Some(1)] {
-            let env = MockEnv::default();
+            let env = MockEnv::with_mkinitcpio();
             if let Some(state) = firmware {
                 mock_firmware(&env, state);
             }
@@ -1065,7 +1080,7 @@ mod tests {
     #[test]
     fn conventional_build_failure_needs_recovery_without_parsing_shell_on_bios() {
         for firmware in [None, Some(0), Some(1)] {
-            let env = MockEnv::default();
+            let env = MockEnv::with_mkinitcpio();
             if let Some(value) = firmware {
                 mock_firmware(&env, value);
             }

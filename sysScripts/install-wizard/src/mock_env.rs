@@ -17,6 +17,40 @@ pub struct MockEnv {
     pub symlink_paths: RefCell<std::collections::HashMap<String, String>>,
 }
 
+impl MockEnv {
+    pub fn with_mkinitcpio() -> Self {
+        let mut env = Self::default();
+        env.available_commands.insert("mkinitcpio".into());
+        env
+    }
+
+    pub fn with_uki() -> Self {
+        let env = Self::with_mkinitcpio();
+        env.mock_dirs
+            .borrow_mut()
+            .insert("/etc/mkinitcpio.d".into());
+        env.command_outputs.borrow_mut().insert(
+            (
+                "/usr/bin/sha256sum".into(),
+                vec!["--".into(), "/etc/kernel/cmdline".into()],
+            ),
+            "a".repeat(64),
+        );
+        env.mock_files.borrow_mut().insert(
+            "/etc/mkinitcpio.d/linux.preset".into(),
+            "ALL_kver=/boot/vmlinuz-linux\nPRESETS=('default')\ndefault_uki=/boot/EFI/Linux/arch-linux.efi\n".into(),
+        );
+        env.command_outputs.borrow_mut().insert(
+            (
+                "sudo".into(),
+                vec!["/usr/bin/bootctl".into(), "--print-stub-path".into()],
+            ),
+            "/boot/EFI/Linux/arch-linux.efi\n".into(),
+        );
+        env
+    }
+}
+
 impl CmdExecutor for MockEnv {
     fn run_cmd(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error> {
         let command = (
