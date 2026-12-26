@@ -1,7 +1,7 @@
 use colored::Colorize;
 use std::path::Path;
 
-use crate::kernel::KernelFlavor;
+use crate::kernel::{KernelFlavor, modern_nvidia_packages};
 use crate::{
     CmdExecutor,
     helpers::regular_file_matches,
@@ -174,90 +174,217 @@ pub fn find_igpu(sys: &impl CmdExecutor) -> Option<(String, String)> {
     amd_card.map(|card| (card, "amd".to_string()))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriverSetup {
+    Ready,
+    RebootRequired,
+}
+
+/// Both installer passes and release refreshes finish the same boot work.
+/// Only the caller decides when it is appropriate to offer a reboot.
+pub fn configure_nvidia(
+    sys: &impl CmdExecutor,
+    arch: &NvidiaArch,
+    flavor: KernelFlavor,
+) -> std::io::Result<DriverSetup> {
+    if !crate::kernel::inputs::manages_boot(sys) {
+        eprintln!("   ⚠️  Leaving NVIDIA driver packages to your existing boot setup.");
+    } else if *arch == NvidiaArch::Turing {
+        install_turing_packages(flavor, sys)?;
+    } else {
+        if matches!(
+            nvidia_rebuild_pending(sys)?,
+            Some(RebuildReason::TuringDriver | RebuildReason::TuringSync)
+        ) {
+            return Err(std::io::Error::other(
+                "A Turing driver migration is pending but GPU detection changed. Check the hardware before continuing.",
+            ));
+        }
+        crate::update::install_pacman_packages(sys, modern_nvidia_packages(flavor))?;
+    }
+    let result = apply_nvidia_configs(arch, sys)?;
+    configure_rhit_dell_pro_max_niri(sys)?;
+    Ok(result)
+}
+
+/// Both installer modes can reach pacman before normal GPU setup.
+pub fn resume_turing_upgrade(sys: &impl CmdExecutor, flavor: KernelFlavor) -> std::io::Result<()> {
+    if nvidia_rebuild_pending(sys)? != Some(RebuildReason::TuringSync) {
+        return Ok(());
+    }
+    if !crate::kernel::inputs::manages_boot(sys)
+        || detect_gpu(sys) != GpuVendor::Nvidia(NvidiaArch::Turing)
+    {
+        return Err(std::io::Error::other(
+            "Cannot confirm the previous Turing GPU, systemd-boot and mkinitcpio setup. Check the hardware and pacman.conf before continuing.",
+        ));
+    }
+    install_turing_packages(flavor, sys)
+}
+
 /// Installs the legacy NVIDIA driver required by Turing cards. This is the
 /// one intentional AUR exception in the base installer: it is explicitly
 /// approved before either Yay bootstrap or any driver migration begins.
-pub fn setup_turing_gpu(
+fn install_turing_packages(
     kernel_flavor: KernelFlavor,
     sys: &impl CmdExecutor,
 ) -> Result<(), std::io::Error> {
-    if !crate::kernel::inputs::manages_boot(sys) {
-        eprintln!("   ⚠️  Install the Turing driver and rebuild your boot images manually.");
+    let approved = prepare_turing_packages(sys, |prompt| {
+        inquire::Confirm::new(prompt)
+            .with_default(false)
+            .prompt()
+            .unwrap_or(false)
+    })?;
+    if !approved {
         return Ok(());
     }
+    ensure_pinned_yay_for_legacy_nvidia()?;
+    remove_conflicting_official_nvidia_packages(sys)?;
+    let mut kernel_args = vec!["pacman", "-S", "--needed", "--noconfirm"];
+    kernel_args.extend(kernel_flavor.kernel_packages());
+    sys.run_cmd("sudo", &kernel_args)?;
+    println!("   👉 Installing legacy NVIDIA drivers from AUR...");
+    install_legacy_nvidia_aur_packages()
+}
+
+/// Return true only when the user approved a driver install and pacman is ready.
+/// An interrupted -Syu leaves pacman.conf looking finished, even on machines
+/// that already have DKMS installed. Record that step before editing the file.
+fn prepare_turing_packages(
+    sys: &impl CmdExecutor,
+    confirm: impl FnOnce(&str) -> bool,
+) -> std::io::Result<bool> {
     let pacman_conf = Path::new("/etc/pacman.conf");
-    let pac_conf_content = sys.read_file_to_string(pacman_conf)?;
-    // An absent legacy driver is a normal fresh-install state, not an error.
-    // Keep the presence check quiet so the user only sees actual failures.
-    let drivers_installed = sys.is_package_installed("nvidia-580xx-dkms");
-    let is_legacy_nvidia = pac_conf_content.lines().any(|line| {
-        let trimmed = line.trim_start();
-        !trimmed.starts_with('#')
-            && trimmed.starts_with("IgnorePkg")
-            && (trimmed.contains("nvidia") || trimmed.contains("nvidia-dkms"))
+    if !sys.is_regular_file(pacman_conf)? {
+        return Err(std::io::Error::other(
+            "Expected a regular file at /etc/pacman.conf",
+        ));
+    }
+    let original = sys.read_file_to_string(pacman_conf)?;
+    let plan = turing_pacman_config(&original);
+    let pending = nvidia_rebuild_pending(sys)?;
+    let retry_sync = pending == Some(RebuildReason::TuringSync);
+    if !retry_sync && !plan.removed_pins && sys.is_package_installed("nvidia-580xx-dkms") {
+        return Ok(false);
+    }
+
+    let mut prompt = String::from(
+        "NVIDIA Turing needs the 580xx AUR drivers. Genoa will build a pinned Yay revision if needed and install the drivers.",
+    );
+    if plan.removed_pins {
+        prompt.push_str(" This removes the old NVIDIA IgnorePkg entries.");
+    }
+    if plan.enabled_multilib {
+        prompt.push_str(" This enables [multilib].");
+    }
+    if plan.updated != original {
+        prompt.push_str(
+            " Genoa will update /etc/pacman.conf and run a full system upgrade (pacman -Syu).",
+        );
+    } else if retry_sync {
+        prompt.push_str(" The previous upgrade didn't finish. Genoa will retry pacman -Syu.");
+    }
+    prompt.push_str(" You'll need to reboot afterward. Continue?");
+    if !confirm(&prompt) {
+        return Err(std::io::Error::other(
+            "Legacy NVIDIA setup was cancelled before any driver packages were changed",
+        ));
+    }
+
+    let needs_sync = original != plan.updated || retry_sync;
+    let stage = if needs_sync {
+        RebuildReason::TuringSync
+    } else {
+        RebuildReason::TuringDriver
+    };
+    crate::kernel::check_rebuild_destinations(sys)?;
+    set_rebuild_marker(sys, pending, stage)?;
+
+    // Either the confirmation or the sudo prompt may have taken a while.
+    if !sys.is_regular_file(pacman_conf)? || sys.read_file_to_string(pacman_conf)? != original {
+        return Err(std::io::Error::other(
+            "pacman.conf changed during setup. Try again.",
+        ));
+    }
+    if original != plan.updated {
+        sys.install_string_to_root_file(pacman_conf, &plan.updated, "644")?;
+    }
+    if needs_sync {
+        sys.run_cmd("sudo", &["pacman", "-Syu"])?;
+        set_rebuild_marker(sys, Some(stage), RebuildReason::TuringDriver)?;
+    }
+    Ok(true)
+}
+
+struct TuringPacmanConfig {
+    updated: String,
+    removed_pins: bool,
+    enabled_multilib: bool,
+}
+
+fn turing_pacman_config(content: &str) -> TuringPacmanConfig {
+    let mut lines: Vec<_> = content.lines().map(str::to_owned).collect();
+    // Admins sometimes append a working section below the commented example.
+    let already_enabled = lines.iter().any(|line| {
+        let header = line.split('#').next().unwrap_or_default().trim();
+        header.eq_ignore_ascii_case("[multilib]")
     });
-    let needs_legacy_driver = is_legacy_nvidia || !drivers_installed;
-    if needs_legacy_driver {
-        let approved = inquire::Confirm::new(
-            "⚠️  NVIDIA Turing requires optional AUR drivers. Genoa will build a pinned Yay revision if needed, rebuild your driver stack, and reboot. Continue?",
-        )
-        .with_default(false)
-        .prompt()
-        .unwrap_or(false);
-        if !approved {
-            return Err(std::io::Error::other(
-                "Legacy NVIDIA setup was cancelled before any driver packages were changed",
-            ));
-        }
-        ensure_pinned_yay_for_legacy_nvidia()?;
-    }
-    let mut inside_multilib = false;
-    let mut lines: Vec<String> = pac_conf_content.lines().map(|s| s.to_string()).collect();
-    for line in &mut lines {
-        let trimmed = line.trim_start();
-        if !trimmed.starts_with('#')
-            && trimmed.starts_with("IgnorePkg")
-            && (trimmed.contains("nvidia") || trimmed.contains("nvidia-dkms"))
+    let mut enabled_multilib = false;
+    let mut removed_pins = false;
+    let mut multilib = None;
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim();
+        if !already_enabled && !enabled_multilib && trimmed.eq_ignore_ascii_case("#[multilib]") {
+            multilib = Some(i);
+        } else if trimmed.starts_with('[') || trimmed.starts_with("#[") {
+            multilib = None;
+        } else if trimmed == "#Include = /etc/pacman.d/mirrorlist"
+            && let Some(header) = multilib.take()
         {
-            *line = line
-                .replace("lib32-nvidia-utils", "")
-                .replace("nvidia-settings", "")
-                .replace("nvidia-utils", "")
-                .replace("nvidia-dkms", "")
-                .replace("nvidia", "");
-            continue;
-        }
-        if trimmed.to_lowercase() == "#[multilib]" {
-            *line = "[multilib]".to_string();
-            inside_multilib = true;
-        } else if inside_multilib
-            && trimmed.starts_with("#Include")
-            && trimmed.contains("mirrorlist")
-        {
-            *line = "Include = /etc/pacman.d/mirrorlist".to_string();
-            inside_multilib = false;
+            enabled_multilib = true;
+            lines[header] = "[multilib]".into();
+            lines[i] = "Include = /etc/pacman.d/mirrorlist".into();
+        } else if let Some(updated) = remove_legacy_pins(&lines[i]) {
+            lines[i] = updated;
+            removed_pins = true;
         }
     }
-    let modified = sys.install_string_to_root_file(pacman_conf, &lines.join("\n"), "644")?;
-    if modified {
-        sys.run_cmd("sudo", &["pacman", "-Sy"])?;
+    let mut output = lines.join("\n");
+    if content.ends_with('\n') {
+        output.push('\n');
     }
-    if needs_legacy_driver {
-        remove_conflicting_official_nvidia_packages(sys)?;
-        let mut kernel_args = vec!["pacman", "-S", "--needed", "--noconfirm"];
-        kernel_args.extend(kernel_flavor.kernel_packages());
-        sys.run_cmd("sudo", &kernel_args)?; // Ensure the selected kernel and its DKMS headers are installed
+    TuringPacmanConfig {
+        updated: output,
+        removed_pins,
+        enabled_multilib,
     }
-    if needs_legacy_driver {
-        println!("   👉 Installing legacy NVIDIA drivers from AUR...");
-        install_legacy_nvidia_aur_packages()?;
+}
+
+fn remove_legacy_pins(line: &str) -> Option<String> {
+    const OLD: &[&str] = &[
+        "nvidia",
+        "nvidia-dkms",
+        "nvidia-utils",
+        "nvidia-settings",
+        "lib32-nvidia-utils",
+    ];
+    let (name, rhs) = line.split_once('=')?;
+    if name.trim() != "IgnorePkg" {
+        return None;
     }
-    if needs_legacy_driver {
-        crate::kernel::rebuild_all(sys)?; // Regenerate initramfs
-        let _ = sys.run_cmd_ignore_err("sudo", &["reboot"]); // Reboot to load new drivers safely
-        std::process::exit(0); // In case reboot command fails, we still want to exit to prevent further issues
+    let (packages, comment) = rhs.split_at(rhs.find('#').unwrap_or(rhs.len()));
+    if !packages.split_whitespace().any(|pkg| OLD.contains(&pkg)) {
+        return None;
     }
-    Ok(())
+    let keep: Vec<_> = packages
+        .split_whitespace()
+        .filter(|pkg| !OLD.contains(pkg))
+        .collect();
+    if keep.is_empty() {
+        return Some(comment.to_owned());
+    }
+    let space = if comment.is_empty() { "" } else { " " };
+    Some(format!("{name}= {}{space}{comment}", keep.join(" ")))
 }
 
 /// Removes only installed official NVIDIA packages that conflict with the
@@ -348,22 +475,26 @@ exec sway
 }
 
 /// Finish boot configuration before touching services or the session wrapper.
-pub fn apply_nvidia_configs(arch: &NvidiaArch, sys: &impl CmdExecutor) -> std::io::Result<()> {
+pub fn apply_nvidia_configs(
+    arch: &NvidiaArch,
+    sys: &impl CmdExecutor,
+) -> std::io::Result<DriverSetup> {
     println!("    Applying NVIDIA configs for {arch:?} hardware...");
-    if crate::kernel::inputs::manages_boot(sys) {
+    let result = if crate::kernel::inputs::manages_boot(sys) {
         let plan = plan_nvidia_boot(arch, sys)?;
-        rebuild_nvidia_initramfs(sys, plan)?;
+        rebuild_nvidia_initramfs(sys, plan)?
     } else {
         eprintln!(
             "   ⚠️  Leaving NVIDIA boot files unchanged. Check your driver and boot images manually."
         );
-    }
+        DriverSetup::Ready
+    };
 
     if *arch == NvidiaArch::Modern {
         enable_nvidia_sleep_services(sys)?;
     }
     create_sway_hybrid_script(sys)?;
-    Ok(())
+    Ok(result)
 }
 
 struct BootFileChange {
@@ -485,20 +616,38 @@ fn plan_nvidia_boot(arch: &NvidiaArch, sys: &impl CmdExecutor) -> std::io::Resul
     })
 }
 
-/// Only an empty regular file is a Genoa retry marker.
-fn nvidia_rebuild_pending(sys: &impl CmdExecutor) -> std::io::Result<bool> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RebuildReason {
+    Config,
+    TuringSync,
+    TuringDriver,
+}
+
+const TURING_SYNC_MARKER: &str = "turing-sync-v1\n";
+const TURING_MARKER: &str = "turing-driver-v1\n";
+
+fn nvidia_rebuild_pending(sys: &impl CmdExecutor) -> std::io::Result<Option<RebuildReason>> {
     check_rebuild_marker(sys, Path::new(NVIDIA_REBUILD_PENDING))
 }
 
-fn check_rebuild_marker(sys: &impl CmdExecutor, path: &Path) -> std::io::Result<bool> {
+fn check_rebuild_marker(
+    sys: &impl CmdExecutor,
+    path: &Path,
+) -> std::io::Result<Option<RebuildReason>> {
     if sys.is_regular_file(path)? {
         match sys.read_file_to_string(path) {
-            Ok(contents) if contents.is_empty() => return Ok(true),
+            Ok(contents) if contents.is_empty() => return Ok(Some(RebuildReason::Config)),
+            Ok(contents) if contents == TURING_SYNC_MARKER => {
+                return Ok(Some(RebuildReason::TuringSync));
+            }
+            Ok(contents) if contents == TURING_MARKER => {
+                return Ok(Some(RebuildReason::TuringDriver));
+            }
             Err(error) if error.kind() != std::io::ErrorKind::InvalidData => return Err(error),
             _ => {}
         }
     } else if !sys.is_symlink(path) && !sys.path_exists(path) {
-        return Ok(false);
+        return Ok(None);
     }
     Err(std::io::Error::other(format!(
         "Unexpected NVIDIA rebuild marker at {}. Leaving it untouched.",
@@ -506,24 +655,53 @@ fn check_rebuild_marker(sys: &impl CmdExecutor, path: &Path) -> std::io::Result<
     )))
 }
 
-fn rebuild_nvidia_initramfs(sys: &impl CmdExecutor, plan: NvidiaBootPlan) -> std::io::Result<()> {
-    let pending = Path::new(NVIDIA_REBUILD_PENDING);
-    let retry = nvidia_rebuild_pending(sys)?;
-    if !retry && plan.changes.is_empty() && !plan.retire_blacklist {
+fn set_rebuild_marker(
+    sys: &impl CmdExecutor,
+    expected: Option<RebuildReason>,
+    reason: RebuildReason,
+) -> std::io::Result<()> {
+    if expected.is_none() {
+        sys.create_root_dir_all(Path::new("/etc/genoa/migrations"))?;
+    }
+    if nvidia_rebuild_pending(sys)? != expected {
+        return Err(std::io::Error::other(
+            "NVIDIA rebuild marker changed during setup",
+        ));
+    }
+    if expected == Some(reason) {
         return Ok(());
+    }
+    let marker = match reason {
+        RebuildReason::Config => "",
+        RebuildReason::TuringSync => TURING_SYNC_MARKER,
+        RebuildReason::TuringDriver => TURING_MARKER,
+    };
+    sys.install_string_to_root_file(Path::new(NVIDIA_REBUILD_PENDING), marker, "644")?;
+    Ok(())
+}
+
+fn rebuild_nvidia_initramfs(
+    sys: &impl CmdExecutor,
+    plan: NvidiaBootPlan,
+) -> std::io::Result<DriverSetup> {
+    let pending = nvidia_rebuild_pending(sys)?;
+    if pending.is_none() && plan.changes.is_empty() && !plan.retire_blacklist {
+        return Ok(DriverSetup::Ready);
     }
 
     crate::kernel::check_rebuild_destinations(sys)?;
+    let reason = pending.unwrap_or(RebuildReason::Config);
+    set_rebuild_marker(sys, pending, reason)?;
 
-    // Record the rebuild before the first change. Once all inputs match,
-    // only the marker tells us that mkinitcpio still needs to run.
-    if !retry {
-        sys.create_root_dir_all(Path::new("/etc/genoa/migrations"))?;
-        // Directory setup may have waited for sudo authentication.
-        if !nvidia_rebuild_pending(sys)? {
-            sys.install_string_to_root_file(pending, "", "644")?;
+    let turing = match reason {
+        RebuildReason::TuringSync => {
+            return Err(std::io::Error::other(
+                "The Turing package upgrade is still pending. Retry the installer before rebuilding NVIDIA boot images.",
+            ));
         }
-    }
+        RebuildReason::TuringDriver => true,
+        RebuildReason::Config => false,
+    };
 
     for change in plan.changes {
         // An administrator may have edited the file during the sudo prompt.
@@ -547,9 +725,26 @@ fn rebuild_nvidia_initramfs(sys: &impl CmdExecutor, plan: NvidiaBootPlan) -> std
 
     println!("    🏗️  Rebuilding Initramfs...");
     crate::kernel::rebuild_all(sys)?;
-    if nvidia_rebuild_pending(sys)? {
-        sys.remove_root_regular_file(pending)?;
+    if turing {
+        // Keep the retry until the boot entry and reboot checkpoint are saved.
+        Ok(DriverSetup::RebootRequired)
+    } else {
+        clear_rebuild_marker(sys, reason)?;
+        Ok(DriverSetup::Ready)
     }
+}
+
+pub fn finish_turing_rebuild(sys: &impl CmdExecutor) -> std::io::Result<()> {
+    clear_rebuild_marker(sys, RebuildReason::TuringDriver)
+}
+
+fn clear_rebuild_marker(sys: &impl CmdExecutor, reason: RebuildReason) -> std::io::Result<()> {
+    if nvidia_rebuild_pending(sys)? != Some(reason) {
+        return Err(std::io::Error::other(
+            "NVIDIA rebuild marker changed during setup",
+        ));
+    }
+    sys.remove_root_regular_file(Path::new(NVIDIA_REBUILD_PENDING))?;
     Ok(())
 }
 
@@ -959,11 +1154,20 @@ mod tests {
         let mut files = env.mock_files.borrow_mut();
         files.insert("/etc/kernel/cmdline".into(), "rw\n".into());
         files.insert(
+            "/etc/pacman.conf".into(),
+            "[options]\nIgnorePkg = nvidia\n".into(),
+        );
+        files.insert(
             "/etc/mkinitcpio.d/linux-zen.preset".into(),
             "ALL_kver=/boot/vmlinuz-linux-zen\nPRESETS=(default)\ndefault_uki=/boot/EFI/Linux/ARCH-linux.efi\n".into(),
         );
         let original = files.clone();
         drop(files);
+
+        let error = prepare_turing_packages(&env, |_| true).unwrap_err();
+        assert!(error.to_string().contains("Multiple presets"));
+        assert_eq!(*env.mock_files.borrow(), original);
+        assert!(env.cmd_log.borrow().is_empty());
 
         for arch in [NvidiaArch::Modern, NvidiaArch::Turing] {
             let error = apply_nvidia_configs(&arch, &env).unwrap_err();
@@ -1037,7 +1241,7 @@ mod tests {
         let udev = "/etc/udev/rules.d/90-nvidia-pm.rules";
         fail_install(&env, udev);
         assert!(apply_nvidia_configs(&NvidiaArch::Turing, &env).is_err());
-        assert!(nvidia_rebuild_pending(&env).unwrap());
+        assert!(nvidia_rebuild_pending(&env).unwrap().is_some());
         assert!(env.path_exists(Path::new("/etc/modprobe.d/nvidia.conf")));
         assert!(!env.path_exists(Path::new(udev)));
         let commands = env.cmd_log.borrow();
@@ -1052,7 +1256,7 @@ mod tests {
         env.failing_commands.borrow_mut().clear();
         apply_nvidia_configs(&NvidiaArch::Turing, &env).unwrap();
         assert!(env.path_exists(Path::new(udev)));
-        assert!(!nvidia_rebuild_pending(&env).unwrap());
+        assert!(nvidia_rebuild_pending(&env).unwrap().is_none());
     }
 
     #[test]
@@ -1067,7 +1271,7 @@ mod tests {
         env.failing_commands.borrow_mut().insert(rebuild.clone());
 
         assert!(apply_nvidia_configs(&NvidiaArch::Modern, &env).is_err());
-        assert!(nvidia_rebuild_pending(&env).unwrap());
+        assert!(nvidia_rebuild_pending(&env).unwrap().is_some());
         assert_eq!(
             env.cmd_log.borrow()[0].1.last().unwrap(),
             NVIDIA_REBUILD_PENDING
@@ -1100,7 +1304,7 @@ mod tests {
                 ),
             ]
         );
-        assert!(!nvidia_rebuild_pending(&env).unwrap());
+        assert!(nvidia_rebuild_pending(&env).unwrap().is_none());
 
         env.cmd_log.borrow_mut().clear();
         apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
@@ -1121,14 +1325,14 @@ mod tests {
             .insert(path.into(), edited.into());
         assert!(rebuild_nvidia_initramfs(&env, plan).is_err());
         assert_eq!(env.mock_files.borrow()[path], edited);
-        assert!(nvidia_rebuild_pending(&env).unwrap());
+        assert!(nvidia_rebuild_pending(&env).unwrap().is_some());
 
         apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
         assert_eq!(
             env.mock_files.borrow()[path],
             "MODULES=(amdgpu nvidia nvidia_modeset nvidia_drm)\n"
         );
-        assert!(!nvidia_rebuild_pending(&env).unwrap());
+        assert!(nvidia_rebuild_pending(&env).unwrap().is_none());
     }
 
     #[test]
@@ -1205,13 +1409,13 @@ mod tests {
             ],
         ));
         assert!(apply_nvidia_configs(&NvidiaArch::Turing, &env).is_err());
-        assert!(nvidia_rebuild_pending(&env).unwrap());
+        assert!(nvidia_rebuild_pending(&env).unwrap().is_some());
 
         env.failing_commands.borrow_mut().clear();
         env.cmd_log.borrow_mut().clear();
         apply_nvidia_configs(&NvidiaArch::Turing, &env).unwrap();
         assert_eq!(env.cmd_log.borrow()[0].1, ["mkinitcpio", "-P"]);
-        assert!(!nvidia_rebuild_pending(&env).unwrap());
+        assert!(nvidia_rebuild_pending(&env).unwrap().is_none());
     }
 
     #[test]
@@ -1326,6 +1530,232 @@ mod tests {
     }
 
     #[test]
+    fn turing_removes_exact_legacy_pins_only() {
+        let input = "IgnorePkg = foo nvidia-dkms nvidia-open nvidia-580xx-dkms lib32-nvidia-utils bar # nvidia\n#IgnorePkg = nvidia\nIgnorePkg = nvidia-*\n";
+        let plan = turing_pacman_config(input);
+        assert!(plan.removed_pins);
+        let updated = plan.updated;
+        assert_eq!(
+            updated,
+            "IgnorePkg = foo nvidia-open nvidia-580xx-dkms bar # nvidia\n#IgnorePkg = nvidia\nIgnorePkg = nvidia-*\n"
+        );
+        let repeat = turing_pacman_config(&updated);
+        assert!(!repeat.removed_pins);
+        assert_eq!(repeat.updated, updated);
+        assert_eq!(
+            remove_legacy_pins("IgnorePkg = nvidia"),
+            Some(String::new())
+        );
+        assert_eq!(remove_legacy_pins("IgnorePkg = foo # nvidia"), None);
+    }
+
+    #[test]
+    fn turing_requires_a_marker_before_editing_pacman_and_only_syncs_when_needed() {
+        let env = MockEnv::with_conventional_image();
+        let path = "/etc/pacman.conf";
+        let original = "[options]\nIgnorePkg = nvidia\n";
+        env.mock_files
+            .borrow_mut()
+            .insert(path.into(), original.into());
+        fail_install(&env, NVIDIA_REBUILD_PENDING);
+        assert!(prepare_turing_packages(&env, |_| true).is_err());
+        assert_eq!(env.mock_files.borrow()[path], original);
+        assert_eq!(nvidia_rebuild_pending(&env).unwrap(), None);
+
+        env.failing_commands.borrow_mut().clear();
+        env.mock_files
+            .borrow_mut()
+            .insert(path.into(), "[options]\n".into());
+        assert!(
+            prepare_turing_packages(&env, |prompt| {
+                assert!(!prompt.contains("-Syu"));
+                true
+            })
+            .unwrap()
+        );
+        assert_eq!(
+            nvidia_rebuild_pending(&env).unwrap(),
+            Some(RebuildReason::TuringDriver)
+        );
+        assert!(
+            !env.cmd_log
+                .borrow()
+                .iter()
+                .any(|(_, args)| args == &["pacman", "-Syu"])
+        );
+    }
+
+    #[test]
+    fn interrupted_turing_upgrade_retries_even_with_dkms_and_an_updated_config() {
+        let mut env = MockEnv::with_conventional_image();
+        env.installed_packages.insert("nvidia-580xx-dkms".into());
+        let path = "/etc/pacman.conf";
+        env.mock_files
+            .borrow_mut()
+            .insert(path.into(), "[options]\nIgnorePkg = nvidia foo\n".into());
+        let sync = (
+            "sudo".to_owned(),
+            vec!["pacman".to_owned(), "-Syu".to_owned()],
+        );
+        env.failing_commands.borrow_mut().insert(sync.clone());
+        let error = prepare_turing_packages(&env, |prompt| {
+            assert!(prompt.contains("pacman -Syu"));
+            true
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("-Syu"));
+        assert_eq!(
+            env.mock_files.borrow()[path],
+            "[options]\nIgnorePkg = foo\n"
+        );
+        assert_eq!(
+            nvidia_rebuild_pending(&env).unwrap(),
+            Some(RebuildReason::TuringSync)
+        );
+        let log = env.cmd_log.borrow();
+        let marker = log
+            .iter()
+            .position(|(_, args)| args.last().is_some_and(|s| s == NVIDIA_REBUILD_PENDING))
+            .unwrap();
+        let edit = log
+            .iter()
+            .position(|(_, args)| args.last().is_some_and(|s| s == path))
+            .unwrap();
+        assert!(marker < edit);
+        drop(log);
+
+        env.cmd_log.borrow_mut().clear();
+        env.failing_commands.borrow_mut().clear();
+        assert!(apply_nvidia_configs(&NvidiaArch::Turing, &env).is_err());
+        assert!(finish_turing_rebuild(&env).is_err());
+        assert!(
+            prepare_turing_packages(&env, |prompt| {
+                assert!(prompt.contains("retry pacman -Syu"));
+                false
+            })
+            .is_err()
+        );
+        assert!(env.cmd_log.borrow().is_empty());
+        assert_eq!(
+            nvidia_rebuild_pending(&env).unwrap(),
+            Some(RebuildReason::TuringSync)
+        );
+
+        assert!(prepare_turing_packages(&env, |_| true).unwrap());
+        assert_eq!(env.cmd_log.borrow()[0], sync);
+        assert_eq!(
+            nvidia_rebuild_pending(&env).unwrap(),
+            Some(RebuildReason::TuringDriver)
+        );
+        assert!(!prepare_turing_packages(&env, |_| panic!("already synced")).unwrap());
+        assert_eq!(
+            env.cmd_log
+                .borrow()
+                .iter()
+                .filter(|cmd| **cmd == sync)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn turing_sync_preserves_a_concurrent_pacman_edit() {
+        let env = MockEnv::with_conventional_image();
+        let path = "/etc/pacman.conf";
+        env.mock_files
+            .borrow_mut()
+            .insert(path.into(), "IgnorePkg = nvidia\n".into());
+        let result = prepare_turing_packages(&env, |_| {
+            env.mock_files
+                .borrow_mut()
+                .insert(path.into(), "# admin edit".into());
+            true
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("pacman.conf changed")
+        );
+        assert_eq!(env.mock_files.borrow()[path], "# admin edit");
+        assert!(
+            !env.cmd_log
+                .borrow()
+                .iter()
+                .any(|(_, args)| args == &["pacman", "-Syu"])
+        );
+    }
+
+    #[test]
+    fn early_turing_retry_requires_the_same_hardware_and_managed_boot() {
+        let mut env = MockEnv::with_conventional_image();
+        resume_turing_upgrade(&env, KernelFlavor::Lts).unwrap();
+        set_rebuild_marker(&env, None, RebuildReason::TuringSync).unwrap();
+        env.cmd_log.borrow_mut().clear();
+        assert!(resume_turing_upgrade(&env, KernelFlavor::Lts).is_err());
+        seed_pci_device(&env, "0000:01:00.0", "0x030000", "0x10de", "0x1e02");
+        let locations = crate::kernel::inputs::GRUB_LOCATIONS;
+        env.mock_output("/usr/bin/sudo", locations, "/etc/default/grub:f");
+        let error = resume_turing_upgrade(&env, KernelFlavor::Lts).unwrap_err();
+        assert!(error.to_string().contains("systemd-boot"));
+        env.mock_output("/usr/bin/sudo", locations, "");
+        env.available_commands.insert("dracut".into());
+        assert!(resume_turing_upgrade(&env, KernelFlavor::Lts).is_err());
+        assert!(env.cmd_log.borrow().is_empty());
+        assert_eq!(
+            nvidia_rebuild_pending(&env).unwrap(),
+            Some(RebuildReason::TuringSync)
+        );
+    }
+
+    #[test]
+    fn changed_gpu_detection_cannot_consume_a_turing_retry() {
+        for reason in [RebuildReason::TuringSync, RebuildReason::TuringDriver] {
+            let env = MockEnv::with_conventional_image();
+            set_rebuild_marker(&env, None, reason).unwrap();
+            env.cmd_log.borrow_mut().clear();
+            assert!(configure_nvidia(&env, &NvidiaArch::Modern, KernelFlavor::Mainline).is_err());
+            assert!(env.cmd_log.borrow().is_empty());
+            assert_eq!(nvidia_rebuild_pending(&env).unwrap(), Some(reason));
+        }
+    }
+
+    #[test]
+    fn failed_rebuild_keeps_the_turing_reboot_pending() {
+        let env = MockEnv::with_conventional_image();
+        env.failing_commands
+            .borrow_mut()
+            .insert(("sudo".into(), vec!["mkinitcpio".into(), "-P".into()]));
+        set_rebuild_marker(&env, None, RebuildReason::TuringDriver).unwrap();
+        assert!(apply_nvidia_configs(&NvidiaArch::Turing, &env).is_err());
+        assert_eq!(
+            nvidia_rebuild_pending(&env).unwrap(),
+            Some(RebuildReason::TuringDriver)
+        );
+        env.failing_commands.borrow_mut().clear();
+        assert_eq!(
+            apply_nvidia_configs(&NvidiaArch::Turing, &env).unwrap(),
+            DriverSetup::RebootRequired
+        );
+        assert_eq!(
+            nvidia_rebuild_pending(&env).unwrap(),
+            Some(RebuildReason::TuringDriver)
+        );
+        finish_turing_rebuild(&env).unwrap();
+        assert_eq!(
+            apply_nvidia_configs(&NvidiaArch::Turing, &env).unwrap(),
+            DriverSetup::Ready
+        );
+        assert!(nvidia_rebuild_pending(&env).unwrap().is_none());
+        assert!(
+            !env.cmd_log
+                .borrow()
+                .iter()
+                .any(|(_, args)| args == &["reboot"])
+        );
+    }
+
+    #[test]
     fn nvidia_preserves_custom_files_and_changes_only_the_stock_gsp_policy() {
         let env = MockEnv::with_conventional_image();
         create_sway_hybrid_script(&env).unwrap();
@@ -1379,7 +1809,7 @@ mod tests {
         env.available_commands.insert("dracut".into());
         let original = env.mock_files.borrow().clone();
         apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
-        setup_turing_gpu(KernelFlavor::Mainline, &env).unwrap();
+        configure_nvidia(&env, &NvidiaArch::Turing, KernelFlavor::Mainline).unwrap();
         assert_eq!(*env.mock_files.borrow(), original);
         assert!(env.cmd_log.borrow().is_empty());
     }
@@ -1395,7 +1825,7 @@ mod tests {
         let original = env.mock_files.borrow().clone();
 
         crate::session::migrate_mkinitcpio_to_systemd_initramfs(&env).unwrap();
-        setup_turing_gpu(KernelFlavor::Lts, &env).unwrap();
+        configure_nvidia(&env, &NvidiaArch::Turing, KernelFlavor::Lts).unwrap();
         apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
 
         assert_eq!(*env.mock_files.borrow(), original);
@@ -1403,31 +1833,35 @@ mod tests {
     }
 
     #[test]
-    fn test_setup_turing_gpu_enables_multilib() {
-        let mut env = MockEnv::with_systemd_boot();
-        env.installed_packages
-            .insert("nvidia-580xx-dkms".to_string());
-        env.mock_files.borrow_mut().insert(
-            "/etc/pacman.conf".to_string(),
-            "[options]\nHoldPkg = pacman\n#[multilib]\n#Include = /etc/pacman.d/mirrorlist\n"
-                .to_string(),
-        );
-        let result = setup_turing_gpu(KernelFlavor::Mainline, &env);
-        assert!(result.is_ok());
-        let binding = env.mock_files.borrow();
-        let updated = binding.get("/etc/pacman.conf").unwrap();
-        assert!(updated.contains("[multilib]"));
-        assert!(updated.contains("Include = /etc/pacman.d/mirrorlist"));
+    fn installed_turing_driver_leaves_pacman_alone() {
+        let mut env = MockEnv::with_conventional_image();
+        env.installed_packages.insert("nvidia-580xx-dkms".into());
+        let original = "[options]\nIgnorePkg = nvidia-open\n#[multilib]\n#Include = /etc/pacman.d/mirrorlist\n";
+        env.mock_files
+            .borrow_mut()
+            .insert("/etc/pacman.conf".into(), original.into());
+        install_turing_packages(KernelFlavor::Mainline, &env).unwrap();
+        assert_eq!(env.mock_files.borrow()["/etc/pacman.conf"], original);
+        assert!(env.cmd_log.borrow().is_empty());
+    }
 
-        let log = env.cmd_log.borrow();
-        assert!(log.iter().any(|entry| {
-            entry.0 == "sudo"
-                && entry.1
-                    == ["pacman", "-Sy"]
-                        .iter()
-                        .map(|s| s.to_string())
-                        .collect::<Vec<_>>()
-        }));
+    #[test]
+    fn only_enable_one_stock_multilib_section_when_missing() {
+        let example = "#[multilib]\n#Include = /etc/pacman.d/mirrorlist\n";
+        let active = "[multilib]\nInclude = /etc/pacman.d/mirrorlist\n";
+        for content in [
+            format!("{active}{example}"),
+            format!("{example}  [multilib] # local\nServer = custom\n"),
+            "#[multilib]\n[extra]\n#Include = /etc/pacman.d/mirrorlist\n".into(),
+        ] {
+            let plan = turing_pacman_config(&content);
+            assert!(!plan.enabled_multilib);
+            assert_eq!(plan.updated, content);
+        }
+        let plan = turing_pacman_config(&example.repeat(2));
+        assert!(plan.enabled_multilib);
+        assert_eq!(plan.updated, format!("{active}{example}"));
+        assert!(!turing_pacman_config(&plan.updated).enabled_multilib);
     }
 
     #[test]

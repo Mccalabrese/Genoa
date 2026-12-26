@@ -16,10 +16,10 @@
 
 use colored::*;
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+mod drivers;
 mod graphics;
 mod helpers;
 mod kernel;
@@ -32,17 +32,13 @@ mod traits;
 mod update;
 mod user;
 
-use crate::graphics::{
-    GpuVendor, NvidiaArch, apply_nvidia_configs, configure_rhit_dell_pro_max_niri, detect_gpu,
-    setup_turing_gpu,
-};
+use crate::drivers::configure_session_drivers;
 use crate::helpers::{
     load_effective_packages, migrate_legacy_users, read_repo_root_from_config,
     repair_repo_symlink_targets, resolve_repo_root, write_repo_root,
 };
 use crate::kernel::{
-    KernelFlavor, finalize_lts_uki, modern_nvidia_packages, persist_kernel_flavor, prepare_lts_uki,
-    prompt_for_kernel_flavor, read_kernel_flavor,
+    KernelFlavor, persist_kernel_flavor, prompt_for_kernel_flavor, read_kernel_flavor,
 };
 use crate::live_env::LiveEnv;
 use crate::session::{
@@ -61,9 +57,6 @@ use crate::user::{
     remove_retired_gtklock_config, remove_retired_tool_sources, setup_librewolf, setup_papers,
     setup_secrets_and_geoclue, setup_waybar_configs,
 };
-
-// Hardware Specific: AMD
-const AMD_PACKAGES: &[&str] = &["vulkan-radeon", "libva-mesa-driver", "xf86-video-amdgpu"];
 
 // The installer reaches sudo after running several helpers. Restrict command
 // lookup at process entry so none of those helpers—or sudo itself—can be
@@ -487,39 +480,31 @@ fn main() {
 
     if refresh_mode {
         println!("{}", "🔄 Running in CONFIG REFRESH MODE".magenta().bold());
-        let status = Command::new("sudo").arg("-v").status().unwrap();
-        if !status.success() {
-            eprintln!("{}", "❌ Sudo required.".red());
-            std::process::exit(1);
-        }
-        if let Err(e) = migrate_mkinitcpio_to_systemd_initramfs(&live_sys) {
-            eprintln!("   ❌ Failed to migrate the initramfs configuration: {}", e);
-            std::process::exit(1);
-        }
     } else {
-        // ==========================================
-        //  FULL INSTALL MODE (Fresh Install Only)
-        // ==========================================
         println!(
             "{}",
             "🚀 Starting Rust Wayland Power Installation..."
                 .green()
                 .bold()
         );
+    }
 
-        let status = Command::new("sudo")
-            .arg("-v")
-            .status()
-            .expect("Failed to sudo");
-        if !status.success() {
-            std::process::exit(1);
-        }
+    if let Err(e) = live_sys.run_cmd("/usr/bin/sudo", &["-v"]) {
+        eprintln!("❌ Sudo required: {e}");
+        std::process::exit(1);
+    }
+    // Repair split boot inputs before any package hooks run. Finish an
+    // interrupted full upgrade before installing even the kernel packages.
+    if let Err(e) = migrate_mkinitcpio_to_systemd_initramfs(&live_sys) {
+        eprintln!("   ❌ Failed to migrate the initramfs configuration: {e}");
+        std::process::exit(1);
+    }
+    if let Err(e) = graphics::resume_turing_upgrade(&live_sys, kernel_flavor) {
+        eprintln!("   ❌ Could not resume the Turing package upgrade: {e}");
+        std::process::exit(1);
+    }
 
-        if let Err(e) = migrate_mkinitcpio_to_systemd_initramfs(&live_sys) {
-            eprintln!("   ❌ Failed to migrate the initramfs configuration: {}", e);
-            std::process::exit(1);
-        }
-
+    if !refresh_mode {
         let manage_boot = kernel::inputs::manages_boot(&live_sys);
         if manage_boot && !has_existing_install && read_kernel_flavor(&live_sys).is_none() {
             println!("\n{}", "🐧 Choosing kernel policy...".blue().bold());
@@ -530,130 +515,36 @@ fn main() {
             }
         }
 
-        let lts_uki = if manage_boot && !has_existing_install && kernel_flavor == KernelFlavor::Lts
-        {
-            println!("\n{}", "🐧 Preparing LTS kernel...".blue().bold());
-            match prepare_lts_uki(&live_sys) {
-                Ok(uki) => uki,
-                Err(e) => {
-                    eprintln!("   ❌ Failed to prepare the LTS kernel: {}", e);
+        if !has_existing_install {
+            match drivers::prepare_install(&live_sys, &home, kernel_flavor) {
+                Ok(graphics::DriverSetup::Ready) => {}
+                Ok(graphics::DriverSetup::RebootRequired) => {
+                    println!(
+                        "{}",
+                        "Please reboot and rerun the installer to finish setup."
+                            .yellow()
+                            .bold()
+                    );
+                    let reboot = inquire::Confirm::new("Reboot now?")
+                        .with_default(true)
+                        .prompt()
+                        .unwrap_or(false);
+                    if reboot
+                        && let Err(error) =
+                            live_sys.run_cmd("/usr/bin/sudo", &["/usr/bin/systemctl", "reboot"])
+                    {
+                        eprintln!(
+                            "   ❌ Reboot failed. Your checkpoint is saved. Reboot manually and rerun the installer. {error}"
+                        );
+                        std::process::exit(1);
+                    }
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("   ❌ Failed to prepare graphics drivers and boot images: {error}");
                     std::process::exit(1);
                 }
             }
-        } else {
-            None
-        };
-
-        // GPU Drivers Checkpoint & Exit Logic
-        let state_file = home.join(".cache/rust_installer_drivers_done");
-
-        if state_file.exists() {
-            println!(
-                "\n{}",
-                "✅ Drivers already installed (Checkpoint found). Skipping to prevent crash."
-                    .green()
-            );
-        } else {
-            println!(
-                "\n{}",
-                "🔍 Detecting GPU Hardware & Installing Base Drivers..."
-                    .blue()
-                    .bold()
-            );
-            let gpu = detect_gpu(&live_sys);
-            match gpu {
-                GpuVendor::Nvidia(_) if !manage_boot => {
-                    eprintln!(
-                        "   ⚠️  Install NVIDIA drivers and rebuild your boot images manually."
-                    );
-                }
-                GpuVendor::Nvidia(NvidiaArch::Turing) => {
-                    println!("   👉 NVIDIA Turing Detected (GTX 16xx / RTX 20xx).");
-                    if let Err(e) = setup_turing_gpu(kernel_flavor, &live_sys) {
-                        eprintln!("   ❌ Failed to install legacy NVIDIA drivers: {}", e);
-                        std::process::exit(1);
-                    }
-                }
-                GpuVendor::Nvidia(NvidiaArch::Modern) => {
-                    println!("   👉 Modern NVIDIA Detected (RTX 30xx/40xx/Blackwell).");
-                    if let Err(e) =
-                        install_pacman_packages(&live_sys, modern_nvidia_packages(kernel_flavor))
-                    {
-                        eprintln!("   ❌ Failed to install NVIDIA drivers: {}", e);
-                        std::process::exit(1);
-                    }
-                    // The GUI checkpoint below exits before the normal hardware
-                    // enforcement stage. Apply the boot-critical NVIDIA setup now
-                    // so the first installer pass is complete before rebooting.
-                    if let Err(e) = apply_nvidia_configs(&NvidiaArch::Modern, &live_sys) {
-                        eprintln!("   ❌ Failed to configure NVIDIA power management: {}", e);
-                        std::process::exit(1);
-                    }
-                    if let Err(e) = configure_rhit_dell_pro_max_niri(&live_sys) {
-                        eprintln!("   ❌ Failed to configure Niri GPU selection: {}", e);
-                        std::process::exit(1);
-                    }
-                }
-                GpuVendor::Amd => {
-                    println!("   👉 AMD Detected.");
-                    if let Err(e) = install_pacman_packages(&live_sys, AMD_PACKAGES) {
-                        eprintln!("   ❌ Failed to install AMD drivers: {}", e);
-                        std::process::exit(1);
-                    }
-                }
-                GpuVendor::Intel => println!("   👉 Intel Detected (Drivers in common)."),
-                GpuVendor::Unknown => println!("   ⚠️  No dedicated GPU detected."),
-            }
-
-            if let Some(uki) = &lts_uki
-                && let Err(e) = finalize_lts_uki(&live_sys, uki)
-            {
-                eprintln!(
-                    "   ❌ Failed to validate and select the LTS boot entry: {}",
-                    e
-                );
-                std::process::exit(1);
-            }
-
-            let is_gui =
-                std::env::var("WAYLAND_DISPLAY").is_ok() || std::env::var("DISPLAY").is_ok();
-
-            if is_gui && manage_boot {
-                println!("\n{}", "⚠️  GRAPHICS DRIVERS INSTALLED".yellow().bold());
-                println!("We must reboot to load the new kernel modules safely.");
-
-                if let Ok(mut file) = fs::File::create(&state_file) {
-                    writeln!(file, "Drivers installed successfully.").unwrap();
-                }
-
-                println!(
-                    "{}",
-                    "✅ Checkpoint saved. Please REBOOT and RUN THIS SCRIPT AGAIN."
-                        .green()
-                        .bold()
-                );
-                let should_reboot = inquire::Confirm::new("Reboot now?")
-                    .with_default(true)
-                    .prompt()
-                    .unwrap_or(true);
-                if should_reboot {
-                    let _ = Command::new("sudo").arg("reboot").status();
-                }
-                std::process::exit(0);
-            }
-        }
-
-        // A second installer pass skips the graphics checkpoint, but it still
-        // needs to rebuild and select the LTS image prepared above.
-        if state_file.exists()
-            && let Some(uki) = &lts_uki
-            && let Err(e) = finalize_lts_uki(&live_sys, uki)
-        {
-            eprintln!(
-                "   ❌ Failed to validate and select the LTS boot entry: {}",
-                e
-            );
-            std::process::exit(1);
         }
 
         println!("\n{}", "🦀 Setting up Rust (rustup)...".blue().bold());
@@ -832,7 +723,7 @@ fn main() {
         // Existing installations normally skip system configuration. NVIDIA
         // power-management repairs are safe and needed to migrate older runs
         // that completed the driver checkpoint without reaching that stage.
-        match configure_detected_nvidia(kernel_flavor, &live_sys) {
+        match configure_session_drivers(kernel_flavor, &live_sys, update_only_mode) {
             Ok(true) => {
                 if let Err(e) = enforce_session_order(&live_sys, true, &repo_root) {
                     eprintln!("   ❌ Failed to refresh NVIDIA session integration: {}", e);
@@ -842,7 +733,7 @@ fn main() {
             }
             Ok(false) => println!("   ✅ Hardware integration check complete."),
             Err(e) => {
-                eprintln!("   ❌ Failed to configure NVIDIA hardware: {}", e);
+                eprintln!("   ❌ Failed to configure graphics hardware: {}", e);
                 std::process::exit(1);
             }
         }
@@ -856,10 +747,11 @@ fn main() {
         }
 
         // 3. Hardware Enforcement
-        let is_nvidia = configure_detected_nvidia(kernel_flavor, &live_sys).unwrap_or_else(|e| {
-            eprintln!("   ❌ Failed to configure NVIDIA hardware: {}", e);
-            std::process::exit(1);
-        });
+        let is_nvidia = configure_session_drivers(kernel_flavor, &live_sys, update_only_mode)
+            .unwrap_or_else(|e| {
+                eprintln!("   ❌ Failed to configure graphics hardware: {}", e);
+                std::process::exit(1);
+            });
 
         if let Err(e) = enforce_session_order(&live_sys, is_nvidia, &repo_root) {
             eprintln!("   ❌ Failed to enforce session order: {}", e);
@@ -967,31 +859,11 @@ fn main() {
                 .bold()
         );
     }
-}
-
-/// Applies the NVIDIA runtime configuration whenever NVIDIA hardware is present.
-/// Kept separate from the broader system setup so update-only runs can repair
-/// the driver checkpoint safely.
-fn configure_detected_nvidia(
-    kernel_flavor: KernelFlavor,
-    sys: &impl CmdExecutor,
-) -> Result<bool, std::io::Error> {
-    let GpuVendor::Nvidia(arch) = detect_gpu(sys) else {
-        return Ok(false);
-    };
-
-    if !kernel::inputs::manages_boot(sys) {
-        eprintln!("   ⚠️  Leaving NVIDIA driver packages to your existing boot setup.");
-    } else if arch == NvidiaArch::Turing {
-        setup_turing_gpu(kernel_flavor, sys)?;
-    } else {
-        // Update runs also repair systems where older GPU detection skipped an
-        // NVIDIA 3D controller and therefore never installed its driver.
-        install_pacman_packages(sys, modern_nvidia_packages(kernel_flavor))?;
+    // Keep the checkpoint through every fallible step of the second pass.
+    // An unrelated refresh should not consume a fresh install's pending reboot.
+    if let Err(error) = drivers::clear_checkpoint(&live_sys, &home) {
+        eprintln!("   ⚠️  Could not clear the driver checkpoint: {error}");
     }
-    apply_nvidia_configs(&arch, sys)?;
-    configure_rhit_dell_pro_max_niri(sys)?;
-    Ok(true)
 }
 
 // Installs the battery life warning and exectes systemctl poweroff to protect battery
