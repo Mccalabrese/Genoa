@@ -61,7 +61,13 @@ Before converting a legacy encrypted root, the wizard requires `bootctl --print-
 
 The LUKS conversion is only recognized when the hooks match the standard layout (optionally including one `resume` hook), there is exactly one simple `cryptdevice=UUID=...:mapper` or `PARTUUID=...:mapper` argument, `root=/dev/mapper/mapper` names the same mapper, and there are no active `/etc/crypttab` entries or other LUKS options. In that case, replace the `cryptdevice=` argument with `rd.luks.name=<LUKS-UUID>=<mapper>`, preserve the remaining kernel arguments, and save the original files under `/etc/genoa/migrations/` with mode `600`. Before editing, check the whole `/etc/mkinitcpio.conf`, all presets, drop-ins, kernel command line, and crypttab against `sysScripts/install-wizard/src/session.rs`; the wizard does not attempt custom storage layouts.
 
-After an eligible edit, regenerate all images:
+The wizard also checks that the running kernel uses the same encrypted device and mapper. An `/etc/crypttab.initramfs` file requires manual review.
+
+**If the installer stops during a LUKS conversion**, rerun it before rebooting. The wizard saves both original files before creating `/etc/genoa/migrations/luks-initramfs.pending`. On retry, it checks the boot path again and accepts each file only if it matches its original or planned contents. If you already booted the new image, the running arguments must match the planned command line. The wizard clears the marker after a successful migration or complete rollback.
+
+If recovery stops for manual review, leave the marker and backups in place. Check the hooks, unlock arguments and boot images together before rebooting.
+
+After an eligible manual edit, regenerate all images:
 
 ```bash
 sudo mkinitcpio -P

@@ -13,6 +13,7 @@ pub struct MockEnv {
     pub cmd_log: RefCell<Vec<(String, Vec<String>)>>,
     pub command_outputs: RefCell<std::collections::HashMap<(String, Vec<String>), String>>,
     pub mock_files: RefCell<std::collections::HashMap<String, String>>,
+    pub edit_during_rebuild: RefCell<Option<(String, String)>>,
     pub mock_dirs: RefCell<HashSet<String>>,
     pub symlink_paths: RefCell<std::collections::HashMap<String, String>>,
 }
@@ -101,6 +102,12 @@ impl CmdExecutor for MockEnv {
             return Err(std::io::Error::other(format!(
                 "Mocked command failed: {cmd} {args:?}"
             )));
+        }
+        if cmd == "sudo"
+            && args == ["mkinitcpio", "-P"]
+            && let Some((path, text)) = self.edit_during_rebuild.take()
+        {
+            self.mock_files.borrow_mut().insert(path, text);
         }
         Ok(())
     }
