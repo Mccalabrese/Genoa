@@ -48,7 +48,6 @@ use crate::live_env::LiveEnv;
 use crate::session::{
     configure_dns, configure_printing_services, configure_quiet_boot, configure_system,
     configure_tlp, enforce_session_order, migrate_mkinitcpio_to_systemd_initramfs,
-    sanitize_mkinitcpio,
 };
 use crate::traits::CmdExecutor;
 use crate::update::{
@@ -493,10 +492,6 @@ fn main() {
             eprintln!("{}", "❌ Sudo required.".red());
             std::process::exit(1);
         }
-        if let Err(e) = sanitize_mkinitcpio(&live_sys) {
-            eprintln!("   ❌ Failed to sanitize mkinitcpio configuration: {}", e);
-            std::process::exit(1);
-        }
         if let Err(e) = migrate_mkinitcpio_to_systemd_initramfs(&live_sys) {
             eprintln!("   ❌ Failed to migrate the initramfs configuration: {}", e);
             std::process::exit(1);
@@ -520,16 +515,13 @@ fn main() {
             std::process::exit(1);
         }
 
-        if let Err(e) = sanitize_mkinitcpio(&live_sys) {
-            eprintln!("   ❌ Failed to sanitize mkinitcpio configuration: {}", e);
-            std::process::exit(1);
-        }
         if let Err(e) = migrate_mkinitcpio_to_systemd_initramfs(&live_sys) {
             eprintln!("   ❌ Failed to migrate the initramfs configuration: {}", e);
             std::process::exit(1);
         }
 
-        if !has_existing_install && read_kernel_flavor(&live_sys).is_none() {
+        let manage_boot = kernel::inputs::uses_mkinitcpio(&live_sys);
+        if manage_boot && !has_existing_install && read_kernel_flavor(&live_sys).is_none() {
             println!("\n{}", "🐧 Choosing kernel policy...".blue().bold());
             kernel_flavor = prompt_for_kernel_flavor();
             if let Err(e) = persist_kernel_flavor(&live_sys, kernel_flavor) {
@@ -538,7 +530,8 @@ fn main() {
             }
         }
 
-        let lts_uki = if !has_existing_install && kernel_flavor == KernelFlavor::Lts {
+        let lts_uki = if manage_boot && !has_existing_install && kernel_flavor == KernelFlavor::Lts
+        {
             println!("\n{}", "🐧 Preparing LTS kernel...".blue().bold());
             match prepare_lts_uki(&live_sys) {
                 Ok(uki) => uki,
@@ -569,6 +562,11 @@ fn main() {
             );
             let gpu = detect_gpu(&live_sys);
             match gpu {
+                GpuVendor::Nvidia(_) if !manage_boot => {
+                    eprintln!(
+                        "   ⚠️  Configure NVIDIA drivers and boot images with your initramfs generator."
+                    );
+                }
                 GpuVendor::Nvidia(NvidiaArch::Turing) => {
                     println!("   👉 NVIDIA Turing Detected (GTX 16xx / RTX 20xx).");
                     if let Err(e) = setup_turing_gpu(kernel_flavor, &live_sys) {
@@ -620,7 +618,7 @@ fn main() {
             let is_gui =
                 std::env::var("WAYLAND_DISPLAY").is_ok() || std::env::var("DISPLAY").is_ok();
 
-            if is_gui {
+            if is_gui && manage_boot {
                 println!("\n{}", "⚠️  GRAPHICS DRIVERS INSTALLED".yellow().bold());
                 println!("We must reboot to load the new kernel modules safely.");
 
@@ -720,7 +718,9 @@ fn main() {
         eprintln!("   ❌ Failed to configure quiet boot: {}", e);
         std::process::exit(1);
     }
-    if let Err(error) = kernel::retire_signing_hook(&live_sys) {
+    if kernel::inputs::uses_mkinitcpio(&live_sys)
+        && let Err(error) = kernel::retire_signing_hook(&live_sys)
+    {
         eprintln!("   ⚠️  Could not retire Genoa's previous signing hook: {error}");
     }
     println!("   ✅ Boot configuration ready.");
@@ -980,7 +980,9 @@ fn configure_detected_nvidia(
         return Ok(false);
     };
 
-    if arch == NvidiaArch::Turing {
+    if !kernel::inputs::uses_mkinitcpio(sys) {
+        eprintln!("   ⚠️  Leaving NVIDIA driver packages to your existing boot setup.");
+    } else if arch == NvidiaArch::Turing {
         setup_turing_gpu(kernel_flavor, sys)?;
     } else {
         // Update runs also repair systems where older GPU detection skipped an

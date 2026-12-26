@@ -161,6 +161,19 @@ fn literal(value: &str) -> Option<&str> {
 }
 
 fn preset_images(preset: &str) -> Option<Vec<(&str, Image)>> {
+    parse_images(preset, false)
+}
+
+pub(super) fn default_cmdline_images(preset: &str) -> Option<Vec<&str>> {
+    Some(
+        parse_images(preset, true)?
+            .into_iter()
+            .filter_map(|(path, kind)| (kind == Image::Uki).then_some(path))
+            .collect(),
+    )
+}
+
+fn parse_images(preset: &str, require_default_cmdline: bool) -> Option<Vec<(&str, Image)>> {
     let mut fields = BTreeMap::new();
     let mut active = None;
     for line in preset.lines().map(str::trim) {
@@ -204,8 +217,22 @@ fn preset_images(preset: &str) -> Option<Vec<(&str, Image)>> {
         if kver.is_none_or(str::is_empty) {
             return None;
         }
-        if !supported_options(field("options").unwrap_or("")) {
+        let options = field("options").unwrap_or("");
+        if !supported_options(options, require_default_cmdline) {
             return None;
+        }
+        if require_default_cmdline {
+            let cmdline = field("cmdline")
+                .filter(|s| !s.is_empty())
+                .or_else(|| fields.get("ALL_cmdline").copied());
+            let config = field("config")
+                .filter(|s| !s.is_empty())
+                .or_else(|| fields.get("ALL_config").copied());
+            if cmdline.is_some_and(|path| !path.is_empty() && path != super::inputs::CMDLINE)
+                || config.is_some_and(|path| !path.is_empty() && path != "/etc/mkinitcpio.conf")
+            {
+                return None;
+            }
         }
         // mkinitcpio accepts the legacy _efi_image only if _uki is unset.
         if let Some(path) = field("uki")
@@ -213,6 +240,8 @@ fn preset_images(preset: &str) -> Option<Vec<(&str, Image)>> {
             .filter(|s| !s.is_empty())
         {
             images.push((path, Image::Uki));
+        } else if require_default_cmdline {
+            return None;
         }
         if let Some(path) = field("image").filter(|s| !s.is_empty()) {
             images.push((path, Image::Initramfs));
@@ -221,15 +250,45 @@ fn preset_images(preset: &str) -> Option<Vec<(&str, Image)>> {
     Some(images)
 }
 
+#[test]
+fn signing_and_cmdline_discovery_agree_on_the_legacy_uki_fallback() {
+    let base = "ALL_kver=/boot/vmlinuz-linux\nPRESETS=(default)\ndefault_image=/boot/linux.img\ndefault_efi_image=/boot/legacy.efi\n";
+    for (setting, expected) in [
+        ("", Some("/boot/legacy.efi")),
+        (r#"default_uki="""#, None),
+        ("default_uki=/boot/current.efi", Some("/boot/current.efi")),
+    ] {
+        let preset = format!("{base}{setting}");
+        let images = preset_images(&preset).unwrap();
+        assert!(images.contains(&("/boot/linux.img", Image::Initramfs)));
+        let ukis: Vec<_> = images
+            .into_iter()
+            .filter_map(|(path, kind)| (kind == Image::Uki).then_some(path))
+            .collect();
+        assert_eq!(ukis, expected.into_iter().collect::<Vec<_>>());
+        assert_eq!(
+            default_cmdline_images(&preset),
+            expected.map(|path| vec![path])
+        );
+    }
+}
+
 // mkinitcpio passes these arguments to another invocation of itself. Options
 // like -U can redirect the output and --help can succeed without building it.
-fn supported_options(options: &str) -> bool {
+fn supported_options(options: &str, require_default_cmdline: bool) -> bool {
     let mut args = options.split_ascii_whitespace();
     while let Some(arg) = args.next() {
         match arg {
-            "--no-cmdline" | "--no-ukify" | "-v" | "--verbose" => {}
+            "--no-ukify" | "-v" | "--verbose" => {}
+            "--no-cmdline" if !require_default_cmdline => {}
             "--splash" | "--cmdline" | "-S" | "--skiphooks" | "-A" | "--addhooks" => {
-                if args.next().is_none_or(|value| value.starts_with('-')) {
+                let Some(value) = args.next().filter(|value| !value.starts_with('-')) else {
+                    return false;
+                };
+                // Stock fallbacks skip autodetection. Other hook overrides can
+                // drop sd-encrypt even if the main configuration is correct.
+                let fallback = matches!(arg, "-S" | "--skiphooks") && value == "autodetect";
+                if require_default_cmdline && arg != "--splash" && !fallback {
                     return false;
                 }
             }
