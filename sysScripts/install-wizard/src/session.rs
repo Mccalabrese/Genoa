@@ -2077,11 +2077,16 @@ server_names = ['cloudflare']
 
     #[test]
     fn quiet_boot_leaves_grub_alone_with_or_without_a_leftover_cmdline() {
+        use crate::kernel::inputs::{GRUB_LOCATIONS, GRUB_MENU};
+
         for path in ["/etc/default/grub", "/boot/grub/grub.cfg"] {
             let env = MockEnv::with_uki();
-            env.mock_files
-                .borrow_mut()
-                .insert(path.into(), "GRUB_CMDLINE_LINUX_DEFAULT=\"rw\"\n".into());
+            if path == "/etc/default/grub" {
+                env.mock_output("/usr/bin/sudo", GRUB_LOCATIONS, "/etc/default/grub:f");
+            } else {
+                env.mock_output("/usr/bin/sudo", GRUB_LOCATIONS, "/boot/grub:d");
+                env.mock_output("/usr/bin/sudo", GRUB_MENU, path);
+            }
             configure_quiet_boot(&env).unwrap();
             env.mock_files
                 .borrow_mut()

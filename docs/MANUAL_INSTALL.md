@@ -39,7 +39,7 @@ If `git` is not installed, the bootstrap installs it before cloning. For a verif
 
 ## 3. Review initramfs and kernel choices
 
-Genoa manages boot settings only when the firmware's `LoaderInfo` identifies systemd-boot and the wizard finds mkinitcpio without a competing generator or a local override of its install hook. If the loader is unknown, another loader started the machine, or the wizard finds `/etc/default/grub` or `/boot/grub/grub.cfg`, it skips automatic kernel selection, boot edits and NVIDIA driver installation. Desktop setup can continue. Manage those steps yourself on these systems. Genoa never replaces the bootloader or regenerates a GRUB menu.
+Genoa manages boot settings only when the firmware's `LoaderInfo` identifies systemd-boot and the wizard finds mkinitcpio without a competing generator or a local override of its install hook. If the loader is unknown, another loader started the machine, or the wizard finds `/etc/default/grub` or `/boot/grub/grub.cfg`, it skips automatic kernel selection, boot edits and NVIDIA driver installation. Desktop setup can continue. Manage those steps yourself on these systems. The wizard checks for GRUB with fixed paths through `sudo` so it can inspect a private `/boot`. A failed lookup also disables automatic boot management. Genoa never replaces the bootloader or regenerates a GRUB menu.
 
 ### 3.1 Check the mkinitcpio configuration
 

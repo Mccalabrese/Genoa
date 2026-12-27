@@ -369,13 +369,7 @@ mod tests {
     }
 
     fn mock_output(env: &MockEnv, command: &str, args: &[&str], output: &str) {
-        env.command_outputs.borrow_mut().insert(
-            (
-                command.to_string(),
-                args.iter().map(|arg| arg.to_string()).collect(),
-            ),
-            output.to_string(),
-        );
+        env.mock_output(command, args, output);
     }
 
     #[test]

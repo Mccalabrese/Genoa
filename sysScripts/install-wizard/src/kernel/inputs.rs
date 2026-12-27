@@ -21,14 +21,57 @@ fn uses_mkinitcpio(sys: &impl CmdExecutor) -> bool {
 /// An ESP can contain several loaders. LoaderInfo identifies the one used
 /// for this boot, while bootctl is-installed only checks files on the ESP.
 pub fn manages_boot(sys: &impl CmdExecutor) -> bool {
-    uses_mkinitcpio(sys)
-        && ["/etc/default/grub", "/boot/grub/grub.cfg"]
-            .into_iter()
-            .map(Path::new)
-            .all(|path| !sys.path_exists(path) && !sys.is_symlink(path))
-        && sys
+    if !uses_mkinitcpio(sys)
+        || !sys
             .read_file_bytes(Path::new(LOADER_INFO))
             .is_ok_and(|bytes| systemd_boot_loader(&bytes))
+    {
+        return false;
+    }
+    match grub_config_present(sys) {
+        Ok(present) => !present,
+        Err(error) => {
+            eprintln!(
+                "   ⚠️  Could not check for GRUB configuration. Leaving boot settings alone: {error}"
+            );
+            false
+        }
+    }
+}
+
+// The installer user may not be able to traverse /boot. Only a successful
+// search with no matches proves absence. Never follow a grub symlink.
+pub(crate) const GRUB_LOCATIONS: &[&str] = &[
+    "/usr/bin/find",
+    "-H",
+    "/etc/default",
+    "/boot",
+    "-maxdepth",
+    "1",
+    "-iname",
+    "grub",
+    "-printf",
+    "%p:%y",
+];
+pub(crate) const GRUB_MENU: &[&str] = &[
+    "/usr/bin/find",
+    "/boot/grub",
+    "-maxdepth",
+    "1",
+    "-iname",
+    "grub.cfg",
+    "-print",
+    "-quit",
+];
+
+fn grub_config_present(sys: &impl CmdExecutor) -> Result<bool> {
+    let matches = sys.command_output("/usr/bin/sudo", GRUB_LOCATIONS)?;
+    match matches.as_str() {
+        "" => Ok(false),
+        "/boot/grub:d" => Ok(!sys.command_output("/usr/bin/sudo", GRUB_MENU)?.is_empty()),
+        // /etc/default/grub, a symlink, or an unexpected layout.
+        _ => Ok(true),
+    }
 }
 
 fn systemd_boot_loader(bytes: &[u8]) -> bool {
@@ -250,6 +293,43 @@ mod tests {
             assert!(crate::kernel::prepare_lts_uki(&env).unwrap().is_none());
         }
         assert!(env.cmd_log.borrow().is_empty());
+    }
+
+    #[test]
+    fn private_boot_requires_a_successful_grub_probe() {
+        let mut env = MockEnv::with_systemd_boot();
+        env.unreadable_files.insert("/boot".into());
+        let sudo = "/usr/bin/sudo";
+        assert!(manages_boot(&env));
+
+        for result in [
+            "/etc/default/grub:l",
+            "/boot/grub:l",
+            "/boot/grub:f",
+            "unexpected",
+        ] {
+            env.mock_output(sudo, GRUB_LOCATIONS, result);
+            assert!(!manages_boot(&env), "{result}");
+        }
+        env.mock_output(sudo, GRUB_LOCATIONS, "/boot/grub:d");
+        env.mock_output(sudo, GRUB_MENU, "");
+        assert!(manages_boot(&env));
+        env.mock_output(sudo, GRUB_MENU, "/boot/grub/grub.cfg\n");
+        assert!(!manages_boot(&env));
+        env.mock_output(sudo, GRUB_MENU, "");
+
+        for args in [GRUB_MENU, GRUB_LOCATIONS] {
+            env.failing_commands.borrow_mut().insert((
+                sudo.into(),
+                args.iter().map(|arg| (*arg).to_owned()).collect(),
+            ));
+            assert!(grub_config_present(&env).is_err());
+            assert!(!manages_boot(&env));
+            assert!(crate::kernel::prepare_lts_uki(&env).unwrap().is_none());
+            assert!(crate::kernel::rebuild_all(&env).is_err());
+            assert!(env.cmd_log.borrow().is_empty());
+            env.failing_commands.borrow_mut().clear();
+        }
     }
 
     #[test]

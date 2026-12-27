@@ -27,6 +27,7 @@ impl MockEnv {
     pub fn with_systemd_boot() -> Self {
         let env = Self::with_mkinitcpio();
         crate::kernel::mock_firmware(&env, 0);
+        env.mock_output("/usr/bin/sudo", crate::kernel::inputs::GRUB_LOCATIONS, "");
         let mut bytes = vec![6, 0, 0, 0];
         bytes.extend(
             "systemd-boot 263\0"
@@ -38,6 +39,16 @@ impl MockEnv {
             String::from_utf8(bytes).unwrap(),
         );
         env
+    }
+
+    pub fn mock_output(&self, cmd: &str, args: &[&str], output: &str) {
+        self.command_outputs.borrow_mut().insert(
+            (
+                cmd.into(),
+                args.iter().map(|arg| (*arg).to_owned()).collect(),
+            ),
+            output.into(),
+        );
     }
 
     pub fn with_uki() -> Self {
@@ -86,6 +97,9 @@ impl CmdExecutor for MockEnv {
             cmd.to_string(),
             args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>(),
         );
+        if self.failing_commands.borrow().contains(&key) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
         self.command_outputs
             .borrow()
             .get(&key)
