@@ -51,8 +51,22 @@ impl MockEnv {
         );
     }
 
-    pub fn with_uki() -> Self {
+    pub fn with_conventional_image() -> Self {
         let env = Self::with_systemd_boot();
+        env.mock_files.borrow_mut().insert(
+            "/etc/mkinitcpio.d/linux.preset".into(),
+            "ALL_kver=/boot/vmlinuz-linux\nPRESETS=(default)\ndefault_image=/boot/initramfs-linux.img\n".into(),
+        );
+        env
+    }
+
+    pub fn with_uki() -> Self {
+        let mut env = Self::with_systemd_boot();
+        env.available_commands.insert("/usr/bin/bootctl".into());
+        env.mock_output("sudo", &["bootctl", "--print-boot-path"], "/boot");
+        for dir in ["/boot", "/boot/EFI/Linux"] {
+            env.mock_output("sudo", &["/usr/bin/realpath", "-e", "--", dir], dir);
+        }
         env.mock_dirs
             .borrow_mut()
             .insert("/etc/mkinitcpio.d".into());

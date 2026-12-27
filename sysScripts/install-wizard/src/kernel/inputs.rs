@@ -1,5 +1,5 @@
 //! Decide which boot inputs Genoa can manage without evaluating shell presets.
-use super::secure_boot;
+use super::secure_boot::{self, Image, Outputs};
 use crate::traits::CmdExecutor;
 use std::io::Result;
 use std::path::Path;
@@ -178,7 +178,7 @@ fn cmdline_images(sys: &impl CmdExecutor, policy: CmdlinePolicy) -> Result<Vec<S
         return Ok(Vec::new());
     }
 
-    let mut images = Vec::new();
+    let mut images = Outputs::new();
     for name in sys.list_dir_file_names(presets)? {
         if name.starts_with('.') || !name.ends_with(".preset") {
             continue;
@@ -188,12 +188,22 @@ fn cmdline_images(sys: &impl CmdExecutor, policy: CmdlinePolicy) -> Result<Vec<S
             return Ok(Vec::new());
         }
         let preset = sys.read_file_to_string(&path)?;
-        let Some(outputs) = secure_boot::default_cmdline_images(&preset, policy) else {
+        let Some(outputs) = secure_boot::parse_images(&preset, Some(policy)) else {
             return Ok(Vec::new());
         };
-        images.extend(outputs.into_iter().map(str::to_owned));
+        if let Err(error) = secure_boot::add_outputs(&mut images, outputs) {
+            eprintln!("   ⚠️  {error}");
+            return Ok(Vec::new());
+        }
     }
-    Ok(images)
+    if let Err(error) = secure_boot::validate_outputs(sys, &images) {
+        eprintln!("   ⚠️  {error}");
+        return Ok(Vec::new());
+    }
+    Ok(images
+        .into_iter()
+        .filter_map(|(path, kind)| (kind == Image::Uki).then_some(path))
+        .collect())
 }
 
 pub fn can_migrate_encrypted_root(sys: &impl CmdExecutor) -> Result<bool> {
@@ -333,6 +343,55 @@ mod tests {
     }
 
     #[test]
+    fn reject_bad_or_duplicate_uki_outputs_before_cmdline_edits() {
+        let env = MockEnv::with_uki();
+        env.mock_files
+            .borrow_mut()
+            .insert(CMDLINE.into(), "rw\n".into());
+        let secondary = "/etc/mkinitcpio.d/linux-zen.preset";
+        for output in [
+            "bad",
+            "/srv/backups/zen.efi",
+            "/boot/EFI/Linux/../zen.efi",
+            "/boot/EFI/Linux/arch-linux.efi",
+            "/boot/EFI/Linux/ARCH-linux.efi",
+        ] {
+            env.mock_files.borrow_mut().insert(
+                secondary.into(),
+                format!(
+                    "ALL_kver=/boot/vmlinuz-linux-zen\nPRESETS=(default)\ndefault_uki={output}\n"
+                ),
+            );
+            assert!(uki_default_images(&env).unwrap().is_empty(), "{output}");
+            assert!(!can_migrate_encrypted_root(&env).unwrap(), "{output}");
+            crate::session::configure_quiet_boot(&env).unwrap();
+            assert!(crate::kernel::rebuild_all(&env).is_err(), "{output}");
+            assert_eq!(env.mock_files.borrow()[CMDLINE], "rw\n");
+            assert!(env.cmd_log.borrow().is_empty(), "{output}");
+        }
+    }
+
+    #[test]
+    fn cmdline_requires_a_discovered_partition_and_a_real_uki_directory() {
+        let env = MockEnv::with_uki();
+        env.mock_files
+            .borrow_mut()
+            .insert(CMDLINE.into(), "rw".into());
+        env.mock_output("sudo", &["bootctl", "--print-boot-path"], "/other");
+        assert!(uki_default_images(&env).unwrap().is_empty());
+        env.mock_output("sudo", &["bootctl", "--print-esp-path"], "/boot");
+        assert!(can_migrate_encrypted_root(&env).unwrap());
+
+        env.mock_output(
+            "sudo",
+            &["/usr/bin/realpath", "-e", "--", "/boot/EFI/Linux"],
+            "/redirected",
+        );
+        assert!(uki_default_images(&env).unwrap().is_empty());
+        assert!(!can_migrate_encrypted_root(&env).unwrap());
+    }
+
+    #[test]
     fn a_conventional_fallback_still_needs_an_unambiguous_preset() {
         let env = MockEnv::with_uki();
         env.mock_files
@@ -424,8 +483,8 @@ mod tests {
             .insert(CMDLINE.into(), "rw".into());
         let path = "/etc/mkinitcpio.d/linux.preset";
         let stock = env.mock_files.borrow()[path].clone();
-        assert!(secure_boot::default_cmdline_images(
-            "ALL_kver=/boot/vmlinuz-linux\nPRESETS=(default fallback)\ndefault_uki=/boot/EFI/Linux/linux.efi\nfallback_uki=/boot/EFI/Linux/fallback.efi\nfallback_options='-S autodetect'", CmdlinePolicy::EncryptedRoot
+        assert!(secure_boot::parse_images(
+            "ALL_kver=/boot/vmlinuz-linux\nPRESETS=(default fallback)\ndefault_uki=/boot/EFI/Linux/linux.efi\nfallback_uki=/boot/EFI/Linux/fallback.efi\nfallback_options='-S autodetect'", Some(CmdlinePolicy::EncryptedRoot)
         ).is_some());
         assert!(can_migrate_encrypted_root(&env).unwrap());
         for extra in [

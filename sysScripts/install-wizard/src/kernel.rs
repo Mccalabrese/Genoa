@@ -239,6 +239,12 @@ impl From<RebuildError> for std::io::Error {
     }
 }
 
+/// Check before writing driver settings. Rebuild checks again in case a
+/// preset changes while the installer is waiting for authentication.
+pub fn check_rebuild_destinations(sys: &impl CmdExecutor) -> std::io::Result<()> {
+    secure_boot::targets(sys, &Rebuild::All).map(|_| ())
+}
+
 pub fn rebuild_all(sys: &impl CmdExecutor) -> Result<(), RebuildError> {
     rebuild(sys, Rebuild::All)
 }
@@ -254,12 +260,12 @@ fn rebuild(sys: &impl CmdExecutor, scope: Rebuild<'_>) -> Result<(), RebuildErro
         Rebuild::Lts(_) => &["mkinitcpio", "-p", LTS_PRESET_NAME],
     };
     let build = || sys.run_cmd("sudo", args);
-    // Skip the signing inventory when Secure Boot is off.
-    if secure_boot::enabled(sys).map_err(RebuildError::preflight)? {
-        let images = secure_boot::targets(sys, &scope).map_err(RebuildError::preflight)?;
-        if images.values().any(|kind| *kind == secure_boot::Image::Uki) {
-            return secure_boot::rebuild_signed(sys, &images, build);
-        }
+    // A driver or hook change can trigger a rebuild without a cmdline edit.
+    // Recheck destinations here, even if no signatures are needed.
+    let signing = secure_boot::enabled(sys).map_err(RebuildError::preflight)?;
+    let images = secure_boot::targets(sys, &scope).map_err(RebuildError::preflight)?;
+    if signing && images.values().any(|kind| *kind == secure_boot::Image::Uki) {
+        return secure_boot::rebuild_signed(sys, &images, build);
     }
     build().map_err(|error| RebuildError {
         recovery: RecoveryState::RebuildRequired,
@@ -311,6 +317,7 @@ mod tests {
         mock_output(env, "sudo", &["bootctl", "is-installed"], "yes\n");
         mock_output(env, "sudo", &["bootctl", option], root);
         let directory = format!("{root}/EFI/Linux");
+        env.mock_output("sudo", &["/usr/bin/realpath", "-e", "--", root], root);
         for mode in ["-e", "-m"] {
             mock_output(
                 env,
@@ -552,7 +559,7 @@ mod tests {
 
     #[test]
     fn absent_secure_boot_variable_allows_rebuild_only_on_mounted_efivarfs() {
-        let mut env = MockEnv::with_systemd_boot();
+        let mut env = MockEnv::with_conventional_image();
         env.mock_files
             .borrow_mut()
             .remove(secure_boot::SECURE_BOOT_VAR);
@@ -705,6 +712,8 @@ mod tests {
         let mut env = MockEnv::with_systemd_boot();
         env.available_commands
             .insert("/usr/bin/bootctl".to_string());
+        mock_boot_path(&env, "--print-boot-path", "/boot");
+        mock_uki(&env, "linux-lts", "/boot/EFI/Linux/genoa-linux-lts.efi");
         mock_output(
             &env,
             "sudo",
@@ -1106,18 +1115,28 @@ mod tests {
     }
 
     #[test]
+    fn unsigned_rebuilds_stop_before_an_unknown_or_missing_output() {
+        let env = MockEnv::with_systemd_boot();
+        assert_eq!(
+            rebuild_all(&env).unwrap_err().recovery,
+            RecoveryState::Unmodified
+        );
+        env.mock_files.borrow_mut().insert(
+            LTS_PRESET_PATH.into(),
+            "source /etc/custom-presets.sh\n".into(),
+        );
+        assert_eq!(
+            rebuild_all(&env).unwrap_err().recovery,
+            RecoveryState::Unmodified
+        );
+        assert!(env.cmd_log.borrow().is_empty());
+    }
+
+    #[test]
     fn conventional_build_failure_needs_recovery() {
         for firmware in [0, 1] {
-            let env = MockEnv::with_systemd_boot();
+            let env = MockEnv::with_conventional_image();
             mock_firmware(&env, firmware);
-            let preset = if firmware == 1 {
-                "ALL_kver=/boot/vmlinuz-linux\nPRESETS=(default)\ndefault_image=/boot/initramfs-linux.img\n"
-            } else {
-                "source /etc/custom-presets.sh\n"
-            };
-            env.mock_files
-                .borrow_mut()
-                .insert(LTS_PRESET_PATH.into(), preset.into());
             env.failing_commands
                 .borrow_mut()
                 .insert(("sudo".into(), vec!["mkinitcpio".into(), "-P".into()]));

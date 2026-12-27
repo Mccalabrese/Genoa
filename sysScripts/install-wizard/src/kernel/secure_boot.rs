@@ -1,4 +1,4 @@
-//! Secure Boot checks for installer-initiated mkinitcpio builds.
+//! Output validation and Secure Boot signing for installer-initiated mkinitcpio builds.
 //! Never source a preset, scan the ESP for files to sign, or infer an image
 //! name from the running kernel. Only active outputs of this build qualify.
 
@@ -90,29 +90,25 @@ pub(super) fn targets(sys: &impl CmdExecutor, scope: &Rebuild<'_>) -> Result<Out
             .map(|name| Path::new(PRESETS).join(name))
             .collect(),
     };
-    if paths.is_empty() {
-        return Err(Error::other(
-            "No mkinitcpio presets found. Refusing to guess Secure Boot outputs.",
-        ));
-    }
     let mut images = Outputs::new();
     for path in paths {
-        let preset = sys.read_file_to_string(&path)?;
-        let outputs = preset_images(&preset).ok_or_else(|| Error::other(format!(
-            "Cannot safely determine the active images in {}. Review this preset before rebuilding with Secure Boot.",
-            path.display()
-        )))?;
-        for (output, kind) in outputs {
-            if images
-                .keys()
-                .any(|existing| existing.eq_ignore_ascii_case(output))
-            {
-                return Err(Error::other(format!(
-                    "Multiple presets write the same image: {output}"
-                )));
-            }
-            images.insert(output.to_owned(), kind);
+        if !sys.is_regular_file(&path)? {
+            return Err(Error::other(format!(
+                "Expected a regular preset at {}",
+                path.display()
+            )));
         }
+        let preset = sys.read_file_to_string(&path)?;
+        let Some(outputs) = preset_images(&preset) else {
+            return Err(Error::other(format!(
+                "Cannot safely determine the active images in {}. Review this preset before rebuilding.",
+                path.display()
+            )));
+        };
+        add_outputs(&mut images, outputs)?;
+    }
+    if images.is_empty() {
+        return Err(Error::other("No active boot image destinations found."));
     }
     if let Rebuild::Lts(uki) = scope
         && !uki
@@ -124,11 +120,33 @@ pub(super) fn targets(sys: &impl CmdExecutor, scope: &Rebuild<'_>) -> Result<Out
             "The active LTS preset does not produce the requested boot entry.",
         ));
     }
+    validate_outputs(sys, &images)?;
+    Ok(images)
+}
+
+// A duplicate can overwrite another kernel during mkinitcpio -P, even
+// without Secure Boot. Compare case-insensitively for FAT partitions.
+pub(super) fn add_outputs(images: &mut Outputs, outputs: Vec<(&str, Image)>) -> Result<()> {
+    for (output, kind) in outputs {
+        if images
+            .keys()
+            .any(|existing| existing.eq_ignore_ascii_case(output))
+        {
+            return Err(Error::other(format!(
+                "Multiple presets write the same image: {output}"
+            )));
+        }
+        images.insert(output.to_owned(), kind);
+    }
+    Ok(())
+}
+
+pub(super) fn validate_outputs(sys: &impl CmdExecutor, images: &Outputs) -> Result<()> {
     // With no UKIs we use the conventional mkinitcpio recovery path.
     if images.values().any(|kind| *kind == Image::Uki) {
         let roots = boot_paths::roots(sys)?;
         let mut checked = BTreeSet::new();
-        for (path, kind) in &images {
+        for (path, kind) in images {
             match kind {
                 Image::Uki => boot_paths::validate_uki(path, &roots)?,
                 Image::Initramfs => boot_paths::validate_initramfs(path, &roots)?,
@@ -141,7 +159,7 @@ pub(super) fn targets(sys: &impl CmdExecutor, scope: &Rebuild<'_>) -> Result<Out
             }
         }
     }
-    Ok(images)
+    Ok(())
 }
 
 // The stock presets are shell assignments. Accept literal values only. A
@@ -165,17 +183,11 @@ fn preset_images(preset: &str) -> Option<Vec<(&str, Image)>> {
     parse_images(preset, None)
 }
 
-pub(super) fn default_cmdline_images(preset: &str, policy: CmdlinePolicy) -> Option<Vec<&str>> {
-    Some(
-        parse_images(preset, Some(policy))?
-            .into_iter()
-            .filter_map(|(path, kind)| (kind == Image::Uki).then_some(path))
-            .collect(),
-    )
-}
-
 // Signing inventories all outputs regardless of their command line source.
-fn parse_images(preset: &str, policy: Option<CmdlinePolicy>) -> Option<Vec<(&str, Image)>> {
+pub(super) fn parse_images(
+    preset: &str,
+    policy: Option<CmdlinePolicy>,
+) -> Option<Vec<(&str, Image)>> {
     let require_default_cmdline = policy.is_some();
     let mut fields = BTreeMap::new();
     let mut active = None;
@@ -270,16 +282,13 @@ fn signing_and_cmdline_discovery_agree_on_the_legacy_uki_fallback() {
     ] {
         let preset = format!("{base}{setting}");
         let images = preset_images(&preset).unwrap();
+        assert!(parse_images(&preset, Some(CmdlinePolicy::UkiDefaults)).as_ref() == Some(&images));
         assert!(images.contains(&("/boot/linux.img", Image::Initramfs)));
         let ukis: Vec<_> = images
             .into_iter()
             .filter_map(|(path, kind)| (kind == Image::Uki).then_some(path))
             .collect();
         assert_eq!(ukis, expected.into_iter().collect::<Vec<_>>());
-        assert_eq!(
-            default_cmdline_images(&preset, CmdlinePolicy::UkiDefaults),
-            Some(expected.into_iter().collect::<Vec<_>>())
-        );
     }
 }
 

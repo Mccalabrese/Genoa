@@ -509,6 +509,8 @@ fn rebuild_nvidia_initramfs(sys: &impl CmdExecutor, plan: NvidiaBootPlan) -> std
         return Ok(());
     }
 
+    crate::kernel::check_rebuild_destinations(sys)?;
+
     // Record the rebuild before the first change. Once all inputs match,
     // only the marker tells us that mkinitcpio still needs to run.
     if !retry {
@@ -931,6 +933,26 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_ukis_stop_driver_setup_before_the_marker_or_any_boot_writes() {
+        let env = legacy_nvidia_env();
+        let mut files = env.mock_files.borrow_mut();
+        files.insert("/etc/kernel/cmdline".into(), "rw\n".into());
+        files.insert(
+            "/etc/mkinitcpio.d/linux-zen.preset".into(),
+            "ALL_kver=/boot/vmlinuz-linux-zen\nPRESETS=(default)\ndefault_uki=/boot/EFI/Linux/ARCH-linux.efi\n".into(),
+        );
+        let original = files.clone();
+        drop(files);
+
+        for arch in [NvidiaArch::Modern, NvidiaArch::Turing] {
+            let error = apply_nvidia_configs(&arch, &env).unwrap_err();
+            assert!(error.to_string().contains("Multiple presets"));
+            assert_eq!(*env.mock_files.borrow(), original);
+            assert!(env.cmd_log.borrow().is_empty());
+        }
+    }
+
+    #[test]
     fn failed_rebuild_retries_once_then_leaves_the_system_alone() {
         for arch in [NvidiaArch::Modern, NvidiaArch::Turing] {
             let env = legacy_nvidia_env();
@@ -990,7 +1012,7 @@ mod tests {
 
     #[test]
     fn second_write_failure_keeps_marker_without_a_legacy_blacklist() {
-        let env = MockEnv::with_systemd_boot();
+        let env = MockEnv::with_conventional_image();
         let udev = "/etc/udev/rules.d/90-nvidia-pm.rules";
         fail_install(&env, udev);
         assert!(apply_nvidia_configs(&NvidiaArch::Turing, &env).is_err());
@@ -1127,7 +1149,7 @@ mod tests {
 
     #[test]
     fn customized_blacklist_does_not_trigger_a_rebuild() {
-        let env = MockEnv::with_systemd_boot();
+        let env = MockEnv::with_conventional_image();
         apply_nvidia_configs(&NvidiaArch::Turing, &env).unwrap();
         env.cmd_log.borrow_mut().clear();
         let custom = "blacklist nvidia_uvm\n# local policy\n";
@@ -1152,7 +1174,7 @@ mod tests {
 
     #[test]
     fn failed_marker_cleanup_leaves_a_retry_for_the_next_pass() {
-        let env = MockEnv::with_systemd_boot();
+        let env = MockEnv::with_conventional_image();
         env.failing_commands.borrow_mut().insert((
             "sudo".into(),
             vec![
@@ -1284,7 +1306,7 @@ mod tests {
 
     #[test]
     fn nvidia_preserves_custom_files_and_changes_only_the_stock_gsp_policy() {
-        let env = MockEnv::with_systemd_boot();
+        let env = MockEnv::with_conventional_image();
         create_sway_hybrid_script(&env).unwrap();
         env.cmd_log.borrow_mut().clear();
         let options = "/etc/modprobe.d/nvidia.conf";

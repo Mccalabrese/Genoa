@@ -1555,7 +1555,7 @@ server_names = ['cloudflare']
 
     #[test]
     fn systemd_initramfs_migration_builds_after_saving_a_root_backup() {
-        let env = MockEnv::with_systemd_boot();
+        let env = MockEnv::with_conventional_image();
         env.mock_files.borrow_mut().insert(
             "/etc/mkinitcpio.conf".to_string(),
             STANDARD_LEGACY_HOOKS.to_string(),
@@ -1723,7 +1723,7 @@ server_names = ['cloudflare']
 
     #[test]
     fn systemd_initramfs_migration_restores_the_prior_config_and_retries_its_build() {
-        let env = MockEnv::with_systemd_boot();
+        let env = MockEnv::with_conventional_image();
         env.mock_files.borrow_mut().insert(
             "/etc/mkinitcpio.conf".to_string(),
             STANDARD_LEGACY_HOOKS.to_string(),
