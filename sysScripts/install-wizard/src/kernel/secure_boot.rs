@@ -2,6 +2,7 @@
 //! Never source a preset, scan the ESP for files to sign, or infer an image
 //! name from the running kernel. Only active outputs of this build qualify.
 
+use super::inputs::CmdlinePolicy;
 use super::{LTS_PRESET_PATH, Rebuild, RebuildError, boot_paths, rollback};
 use crate::traits::CmdExecutor;
 use serde_json::Value;
@@ -161,19 +162,21 @@ fn literal(value: &str) -> Option<&str> {
 }
 
 fn preset_images(preset: &str) -> Option<Vec<(&str, Image)>> {
-    parse_images(preset, false)
+    parse_images(preset, None)
 }
 
-pub(super) fn default_cmdline_images(preset: &str) -> Option<Vec<&str>> {
+pub(super) fn default_cmdline_images(preset: &str, policy: CmdlinePolicy) -> Option<Vec<&str>> {
     Some(
-        parse_images(preset, true)?
+        parse_images(preset, Some(policy))?
             .into_iter()
             .filter_map(|(path, kind)| (kind == Image::Uki).then_some(path))
             .collect(),
     )
 }
 
-fn parse_images(preset: &str, require_default_cmdline: bool) -> Option<Vec<(&str, Image)>> {
+// Signing inventories all outputs regardless of their command line source.
+fn parse_images(preset: &str, policy: Option<CmdlinePolicy>) -> Option<Vec<(&str, Image)>> {
+    let require_default_cmdline = policy.is_some();
     let mut fields = BTreeMap::new();
     let mut active = None;
     for line in preset.lines().map(str::trim) {
@@ -235,15 +238,22 @@ fn parse_images(preset: &str, require_default_cmdline: bool) -> Option<Vec<(&str
             }
         }
         // mkinitcpio accepts the legacy _efi_image only if _uki is unset.
-        if let Some(path) = field("uki")
+        let uki = field("uki")
             .or_else(|| field("efi_image"))
-            .filter(|s| !s.is_empty())
-        {
-            images.push((path, Image::Uki));
-        } else if require_default_cmdline {
+            .filter(|s| !s.is_empty());
+        let image = field("image").filter(|s| !s.is_empty());
+        if require_default_cmdline && uki.is_none() && image.is_none() {
             return None;
         }
-        if let Some(path) = field("image").filter(|s| !s.is_empty()) {
+        // A separate .img may also be booted with external arguments, even
+        // when the same preset writes a UKI. Don't change its unlock hooks.
+        if policy == Some(CmdlinePolicy::EncryptedRoot) && image.is_some() {
+            return None;
+        }
+        if let Some(path) = uki {
+            images.push((path, Image::Uki));
+        }
+        if let Some(path) = image {
             images.push((path, Image::Initramfs));
         }
     }
@@ -267,8 +277,8 @@ fn signing_and_cmdline_discovery_agree_on_the_legacy_uki_fallback() {
             .collect();
         assert_eq!(ukis, expected.into_iter().collect::<Vec<_>>());
         assert_eq!(
-            default_cmdline_images(&preset),
-            expected.map(|path| vec![path])
+            default_cmdline_images(&preset, CmdlinePolicy::UkiDefaults),
+            Some(expected.into_iter().collect::<Vec<_>>())
         );
     }
 }

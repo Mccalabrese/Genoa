@@ -520,7 +520,7 @@ fn main() {
             std::process::exit(1);
         }
 
-        let manage_boot = kernel::inputs::uses_mkinitcpio(&live_sys);
+        let manage_boot = kernel::inputs::manages_boot(&live_sys);
         if manage_boot && !has_existing_install && read_kernel_flavor(&live_sys).is_none() {
             println!("\n{}", "🐧 Choosing kernel policy...".blue().bold());
             kernel_flavor = prompt_for_kernel_flavor();
@@ -564,7 +564,7 @@ fn main() {
             match gpu {
                 GpuVendor::Nvidia(_) if !manage_boot => {
                     eprintln!(
-                        "   ⚠️  Configure NVIDIA drivers and boot images with your initramfs generator."
+                        "   ⚠️  Install NVIDIA drivers and rebuild your boot images manually."
                     );
                 }
                 GpuVendor::Nvidia(NvidiaArch::Turing) => {
@@ -713,17 +713,17 @@ fn main() {
     }
     println!("   ✅ Printing services ready.");
 
-    println!("\n{}", "🔇 Configuring quiet boot...".blue().bold());
-    if let Err(e) = configure_quiet_boot(&live_sys) {
-        eprintln!("   ❌ Failed to configure quiet boot: {}", e);
-        std::process::exit(1);
+    if kernel::inputs::manages_boot(&live_sys) {
+        println!("\n{}", "🔇 Configuring quiet boot...".blue().bold());
+        if let Err(e) = configure_quiet_boot(&live_sys) {
+            eprintln!("   ❌ Failed to configure quiet boot: {e}");
+            std::process::exit(1);
+        }
+        if let Err(error) = kernel::retire_signing_hook(&live_sys) {
+            eprintln!("   ⚠️  Could not retire Genoa's previous signing hook: {error}");
+        }
+        println!("   ✅ Boot configuration check complete.");
     }
-    if kernel::inputs::uses_mkinitcpio(&live_sys)
-        && let Err(error) = kernel::retire_signing_hook(&live_sys)
-    {
-        eprintln!("   ⚠️  Could not retire Genoa's previous signing hook: {error}");
-    }
-    println!("   ✅ Boot configuration ready.");
 
     // 2. Re-compile Rust Apps (Ensures updates to your tools are applied)
     println!("\n{}", "🦀 Syncing Custom Rust Apps...".blue().bold());
@@ -980,7 +980,7 @@ fn configure_detected_nvidia(
         return Ok(false);
     };
 
-    if !kernel::inputs::uses_mkinitcpio(sys) {
+    if !kernel::inputs::manages_boot(sys) {
         eprintln!("   ⚠️  Leaving NVIDIA driver packages to your existing boot setup.");
     } else if arch == NvidiaArch::Turing {
         setup_turing_gpu(kernel_flavor, sys)?;

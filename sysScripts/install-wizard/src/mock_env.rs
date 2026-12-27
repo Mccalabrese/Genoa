@@ -24,8 +24,24 @@ impl MockEnv {
         env
     }
 
-    pub fn with_uki() -> Self {
+    pub fn with_systemd_boot() -> Self {
         let env = Self::with_mkinitcpio();
+        crate::kernel::mock_firmware(&env, 0);
+        let mut bytes = vec![6, 0, 0, 0];
+        bytes.extend(
+            "systemd-boot 263\0"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        );
+        env.mock_files.borrow_mut().insert(
+            crate::kernel::inputs::LOADER_INFO.into(),
+            String::from_utf8(bytes).unwrap(),
+        );
+        env
+    }
+
+    pub fn with_uki() -> Self {
+        let env = Self::with_systemd_boot();
         env.mock_dirs
             .borrow_mut()
             .insert("/etc/mkinitcpio.d".into());

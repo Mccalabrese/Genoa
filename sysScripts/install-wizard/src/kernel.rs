@@ -113,11 +113,9 @@ pub struct LtsUki {
     entry_id: String,
 }
 
-/// Installs LTS and configures its preset to write a dedicated UKI when this
-/// system exposes a boot-loader-specification $BOOT partition. GRUB systems
-/// still receive LTS, but retain their own menu/default policy.
+/// Configure the LTS preset only on a managed systemd-boot installation.
 pub fn prepare_lts_uki(sys: &impl CmdExecutor) -> Result<Option<LtsUki>, std::io::Error> {
-    if !inputs::uses_mkinitcpio(sys) {
+    if !inputs::manages_boot(sys) {
         eprintln!(
             "   ⚠️  Skipping automatic LTS setup. Manage your kernel and boot images manually."
         );
@@ -135,7 +133,7 @@ pub fn prepare_lts_uki(sys: &impl CmdExecutor) -> Result<Option<LtsUki>, std::io
     }
     // bootctl consults the ESP's backing block device.  On a normal system
     // that check can require root even when the ESP is mounted, so an
-    // unprivileged probe would mistake an installed systemd-boot for GRUB.
+    // unprivileged probe would mistake an installed systemd-boot for a missing one.
     let Some(installed) = sys.bootctl_probe("is-installed")? else {
         println!(
             "   ℹ️  systemd-boot is not installed; installed LTS without changing the boot default."
@@ -246,9 +244,9 @@ pub fn rebuild_all(sys: &impl CmdExecutor) -> Result<(), RebuildError> {
 }
 
 fn rebuild(sys: &impl CmdExecutor, scope: Rebuild<'_>) -> Result<(), RebuildError> {
-    if !inputs::uses_mkinitcpio(sys) {
+    if !inputs::manages_boot(sys) {
         return Err(RebuildError::preflight(std::io::Error::other(
-            "Cannot confirm mkinitcpio is the active generator. Rebuild boot images manually.",
+            "Cannot confirm systemd-boot and mkinitcpio. Rebuild boot images manually.",
         )));
     }
     let args: &[&str] = match scope {
@@ -256,7 +254,7 @@ fn rebuild(sys: &impl CmdExecutor, scope: Rebuild<'_>) -> Result<(), RebuildErro
         Rebuild::Lts(_) => &["mkinitcpio", "-p", LTS_PRESET_NAME],
     };
     let build = || sys.run_cmd("sudo", args);
-    // Do not parse shell presets on BIOS or Secure Boot-off systems.
+    // Skip the signing inventory when Secure Boot is off.
     if secure_boot::enabled(sys).map_err(RebuildError::preflight)? {
         let images = secure_boot::targets(sys, &scope).map_err(RebuildError::preflight)?;
         if images.values().any(|kind| *kind == secure_boot::Image::Uki) {
@@ -324,7 +322,7 @@ mod tests {
     }
 
     fn secure_env() -> MockEnv {
-        let mut env = MockEnv::with_mkinitcpio();
+        let mut env = MockEnv::with_systemd_boot();
         mock_firmware(&env, 1);
         mock_boot_path(&env, "--print-boot-path", "/boot");
         mock_boot_path(&env, "--print-esp-path", "/efi");
@@ -410,8 +408,7 @@ mod tests {
 
     #[test]
     fn prepares_lts_uki_at_the_discovered_boot_path() {
-        let mut env = MockEnv::default();
-        mock_firmware(&env, 0);
+        let mut env = MockEnv::with_systemd_boot();
         env.available_commands
             .insert("/usr/bin/bootctl".to_string());
         env.mock_files.borrow_mut().insert(
@@ -421,7 +418,6 @@ mod tests {
         );
         mock_boot_path(&env, "--print-boot-path", "/boot");
 
-        env.available_commands.insert("mkinitcpio".into());
         let uki = prepare_lts_uki(&env).unwrap().expect("BLS UKI expected");
 
         assert!(
@@ -463,7 +459,48 @@ mod tests {
     }
 
     #[test]
-    fn bios_installs_lts_without_probing_bootctl() {
+    fn new_lts_uki_gets_defaults_alongside_conventional_kernels() {
+        let mut env = MockEnv::with_systemd_boot();
+        env.available_commands.insert("/usr/bin/bootctl".into());
+        mock_boot_path(&env, "--print-boot-path", "/boot");
+        let mut files = env.mock_files.borrow_mut();
+        files.insert(LTS_PRESET_PATH.into(), concat!(
+            "ALL_kver=/boot/vmlinuz-linux-lts\nPRESETS=('default' 'fallback')\n",
+            "default_image=/boot/initramfs-linux-lts.img\n",
+            "fallback_image=/boot/initramfs-linux-lts-fallback.img\nfallback_options='-S autodetect'\n"
+        ).into());
+        files.insert("/etc/mkinitcpio.d/linux.preset".into(),
+            "ALL_kver=/boot/vmlinuz-linux\nPRESETS=(default)\ndefault_image=/boot/initramfs-linux.img\n".into());
+        files.insert("/etc/mkinitcpio.conf".into(), "MODULES=()\n".into());
+        files.insert(inputs::CMDLINE.into(), "rw\n".into());
+        files.insert("/proc/cmdline".into(), "rw\n".into());
+        drop(files);
+
+        prepare_lts_uki(&env).unwrap().unwrap();
+        assert_eq!(
+            inputs::uki_default_images(&env).unwrap(),
+            ["/boot/EFI/Linux/genoa-linux-lts.efi"]
+        );
+        crate::graphics::apply_nvidia_configs(&crate::graphics::NvidiaArch::Modern, &env).unwrap();
+        crate::session::configure_quiet_boot(&env).unwrap();
+        let args = env.mock_files.borrow()[inputs::CMDLINE].clone();
+        for flag in [
+            "quiet",
+            "loglevel=3",
+            "nvidia-drm.modeset=1",
+            "nvidia.NVreg_PreserveVideoMemoryAllocations=1",
+        ] {
+            assert!(args.split_whitespace().any(|arg| arg == flag), "{flag}");
+        }
+
+        // The machine is still running the conventional kernel.
+        env.cmd_log.borrow_mut().clear();
+        crate::session::configure_quiet_boot(&env).unwrap();
+        assert!(env.cmd_log.borrow().is_empty());
+    }
+
+    #[test]
+    fn bios_skips_lts_and_bootctl() {
         let mut env = MockEnv::with_mkinitcpio();
         env.available_commands.insert("/usr/bin/bootctl".into());
         env.failing_commands
@@ -471,10 +508,8 @@ mod tests {
             .insert(("sudo".into(), vec!["bootctl".into(), "is-installed".into()]));
 
         assert!(prepare_lts_uki(&env).unwrap().is_none());
-        let log = env.cmd_log.borrow();
-        assert_eq!(log.len(), 1);
-        assert_eq!(log[0].1[0], "pacman");
-        assert!(log[0].1.iter().any(|arg| arg == "linux-lts"));
+        assert!(rebuild_all(&env).is_err());
+        assert!(env.cmd_log.borrow().is_empty());
     }
 
     #[test]
@@ -523,7 +558,10 @@ mod tests {
 
     #[test]
     fn absent_secure_boot_variable_allows_rebuild_only_on_mounted_efivarfs() {
-        let mut env = MockEnv::with_mkinitcpio();
+        let mut env = MockEnv::with_systemd_boot();
+        env.mock_files
+            .borrow_mut()
+            .remove(secure_boot::SECURE_BOOT_VAR);
         let vars = "/sys/firmware/efi/efivars";
         env.mock_dirs
             .borrow_mut()
@@ -576,7 +614,7 @@ mod tests {
 
     #[test]
     fn malformed_secure_boot_values_stop_before_build() {
-        let env = MockEnv::with_mkinitcpio();
+        let env = MockEnv::with_systemd_boot();
         for value in ["", "\x06\0\0\0", "\x06\0\0\0\x02", "\x06\0\0\0\0\0"] {
             env.mock_files
                 .borrow_mut()
@@ -670,10 +708,9 @@ mod tests {
 
     #[test]
     fn selects_lts_only_after_bootctl_discovers_it() {
-        let mut env = MockEnv::default();
+        let mut env = MockEnv::with_systemd_boot();
         env.available_commands
             .insert("/usr/bin/bootctl".to_string());
-        mock_firmware(&env, 0);
         mock_output(
             &env,
             "sudo",
@@ -685,7 +722,6 @@ mod tests {
             entry_id: "genoa-linux-lts.efi".to_string(),
         };
 
-        env.available_commands.insert("mkinitcpio".into());
         finalize_lts_uki(&env, &uki).unwrap();
 
         assert!(env.cmd_log.borrow().iter().any(|entry| {
@@ -808,12 +844,10 @@ mod tests {
     }
 
     #[test]
-    fn bios_disabled_and_image_only_builds_do_not_need_a_signer() {
-        for firmware in [None, Some(0), Some(1)] {
-            let env = MockEnv::with_mkinitcpio();
-            if let Some(state) = firmware {
-                mock_firmware(&env, state);
-            }
+    fn image_only_builds_do_not_need_a_signer() {
+        for firmware in [0, 1] {
+            let env = MockEnv::with_systemd_boot();
+            mock_firmware(&env, firmware);
             env.mock_files.borrow_mut().insert("/etc/mkinitcpio.d/linux-zen.preset".into(),
                 "PRESETS=(default)\nALL_kver=/boot/vmlinuz-linux-zen\ndefault_image=/boot/initramfs-linux-zen.img\n#default_uki=/efi/EFI/Linux/unused.efi\n".into());
             rebuild_all(&env).unwrap();
@@ -1078,13 +1112,11 @@ mod tests {
     }
 
     #[test]
-    fn conventional_build_failure_needs_recovery_without_parsing_shell_on_bios() {
-        for firmware in [None, Some(0), Some(1)] {
-            let env = MockEnv::with_mkinitcpio();
-            if let Some(value) = firmware {
-                mock_firmware(&env, value);
-            }
-            let preset = if firmware == Some(1) {
+    fn conventional_build_failure_needs_recovery() {
+        for firmware in [0, 1] {
+            let env = MockEnv::with_systemd_boot();
+            mock_firmware(&env, firmware);
+            let preset = if firmware == 1 {
                 "ALL_kver=/boot/vmlinuz-linux\nPRESETS=(default)\ndefault_image=/boot/initramfs-linux.img\n"
             } else {
                 "source /etc/custom-presets.sh\n"

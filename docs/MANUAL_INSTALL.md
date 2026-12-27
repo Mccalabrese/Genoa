@@ -39,9 +39,11 @@ If `git` is not installed, the bootstrap installs it before cloning. For a verif
 
 ## 3. Review initramfs and kernel choices
 
+Genoa manages boot settings only when the firmware's `LoaderInfo` identifies systemd-boot and the wizard finds mkinitcpio without a competing generator or a local override of its install hook. If the loader is unknown, another loader started the machine, or the wizard finds `/etc/default/grub` or `/boot/grub/grub.cfg`, it skips automatic kernel selection, boot edits and NVIDIA driver installation. Desktop setup can continue. Manage those steps yourself on these systems. Genoa never replaces the bootloader or regenerates a GRUB menu.
+
 ### 3.1 Check the mkinitcpio configuration
 
-Before other system configuration, the wizard checks `/etc/mkinitcpio.conf` for the known Archinstall corruption where the file ends in `o"` or `o”`. It removes only those trailing characters.
+Before other system configuration, the wizard checks `/etc/mkinitcpio.conf` for the known Archinstall corruption where the final nonempty line contains only `o"` or `o”`. It removes just that line.
 
 It then considers changing the standard hook set from legacy `base udev` hooks to systemd initramfs hooks. For a plain root filesystem, the standard replacement is:
 
@@ -55,6 +57,8 @@ For a recognized standard LUKS root setup, the replacement includes `sd-encrypt`
 HOOKS=(systemd autodetect microcode modconf kms keyboard sd-vconsole block sd-encrypt filesystems fsck)
 ```
 
+Before converting a legacy encrypted root, the wizard requires `bootctl --print-stub-path` to match a configured unified kernel image (UKI). All active presets must use the shared command line and produce only UKIs. A separate `.img` output, even alongside a UKI, requires manual review because its boot entry may still pass the old unlock arguments.
+
 The LUKS conversion is only recognized when the hooks match the standard layout (optionally including one `resume` hook), there is exactly one simple `cryptdevice=UUID=...:mapper` or `PARTUUID=...:mapper` argument, `root=/dev/mapper/mapper` names the same mapper, and there are no active `/etc/crypttab` entries or other LUKS options. In that case, replace the `cryptdevice=` argument with `rd.luks.name=<LUKS-UUID>=<mapper>`, preserve the remaining kernel arguments, and save the original files under `/etc/genoa/migrations/` with mode `600`. Before editing, check the whole `/etc/mkinitcpio.conf`, all presets, drop-ins, kernel command line, and crypttab against `sysScripts/install-wizard/src/session.rs`; the wizard does not attempt custom storage layouts.
 
 After an eligible edit, regenerate all images:
@@ -65,6 +69,8 @@ sudo mkinitcpio -P
 
 Do not apply that hook conversion blindly. The wizard leaves nonstandard setups for manual review when there are mkinitcpio drop-ins, custom preset configs, unfamiliar hooks, or an encryption layout it cannot identify. A successful image build does not prove that a custom encrypted system will boot. Review `sysScripts/install-wizard/src/session.rs` and your boot recovery options before changing these files.
 
+Quiet boot and modern NVIDIA flags can still be added when there are conventional fallback images or other kernels. At least one active UKI must use a regular `/etc/kernel/cmdline` file. The wizard skips these edits for symlinks, nonempty `/etc/cmdline.d/`, custom command line or configuration paths, and presets it cannot interpret safely. It leaves conventional boot entry arguments alone.
+
 In `/etc/kernel/cmdline`, start comments with `#` in the first column. The wizard preserves comments and unrelated arguments. It accepts double quotes around a complete argument (`"key=value"`) or its value (`key="value"`). Indented comments and ambiguous quoting stop automatic edits.
 
 Use `quiet` on its own. Supply a value for `loglevel` and `nvidia.NVreg_PreserveVideoMemoryAllocations`. A bare `nvidia-drm.modeset` means enabled. Empty values, conflicting definitions and valued forms such as `quiet=0` stop the corresponding edit.
@@ -73,12 +79,12 @@ LUKS migration requires exactly one `cryptdevice=` and one matching `root=`. The
 
 ### 3.2 Choose a kernel policy
 
-On a fresh install, the wizard defaults to the LTS kernel. It records the choice in `/etc/genoa/kernel-policy` as `lts` or `mainline`.
+On a fresh install that passes the boot checks above, the wizard defaults to the LTS kernel. It records the choice in `/etc/genoa/kernel-policy` as `lts` or `mainline`.
 
-- **LTS (default):** Install `linux`, `linux-headers`, `linux-lts`, and `linux-lts-headers`. If systemd-boot and a BLS `$BOOT` partition are detected, the wizard configures a separate `genoa-linux-lts.efi` UKI, builds it, and selects it as the default while keeping mainline available. If systemd-boot or a BLS boot partition is not found, it installs LTS without changing the bootloader default.
+- **LTS (default):** Install `linux`, `linux-headers`, `linux-lts`, and `linux-lts-headers`. If systemd-boot and a BLS `$BOOT` partition are detected, the wizard configures a separate `genoa-linux-lts.efi` UKI, builds it, and selects it as the default while keeping mainline available. If `bootctl` is unavailable or reports no installation or boot partition at this stage, the LTS packages remain installed and the default stays unchanged.
 - **Mainline:** Keep the existing `linux` and `linux-headers` packages and record `mainline` as the policy.
 
-The LTS UKI setup edits `/etc/mkinitcpio.d/linux-lts.preset`, runs `mkinitcpio -p linux-lts`, and, when supported, uses `bootctl` to validate and select the new entry. Read `sysScripts/install-wizard/src/kernel.rs` before reproducing this on a different bootloader.
+The LTS UKI setup edits `/etc/mkinitcpio.d/linux-lts.preset`, runs `mkinitcpio -p linux-lts`, and, when supported, uses `bootctl` to validate and select the new entry.
 
 ### 3.3 Secure Boot and unified kernel images
 
@@ -103,7 +109,7 @@ For NVIDIA, the wizard writes `options nvidia NVreg_EnableGpuFirmware=1 NVreg_Dy
 
 On modern NVIDIA systems, the wizard adds missing `nvidia`, `nvidia_modeset`, and `nvidia_drm` entries to a single, literal, one-line `MODULES=(...)` array in `/etc/mkinitcpio.conf`. It preserves existing entries, including `nvidia_uvm`. If the array is missing, spans multiple lines, or uses unsupported syntax, the wizard warns and continues without editing it. Check those three modules manually if you see this warning.
 
-The wizard also preserves existing kernel options while adding missing `nvidia-drm.modeset=1` and `nvidia.NVreg_PreserveVideoMemoryAllocations=1` parameters, and enables available suspend, hibernate, and resume units.
+On a confirmed UKI command line, the wizard preserves existing kernel options while adding missing `nvidia-drm.modeset=1` and `nvidia.NVreg_PreserveVideoMemoryAllocations=1` parameters. It enables available NVIDIA suspend, hibernate and resume units independently of the bootloader.
 
 During upgrades, the wizard removes `/etc/modprobe.d/99-nvidia-uvm-blacklist.conf` only if it is a regular file containing just `blacklist nvidia_uvm` apart from surrounding whitespace.
 
@@ -111,7 +117,7 @@ Before changing any of these NVIDIA boot files or removing the old blacklist, th
 
 The wizard creates `/usr/local/bin/sway-hybrid` from the detected iGPU. On one specifically matched Dell Pro Max 16 hardware pair, it also writes the iGPU render-device marker used by the Niri launcher.
 
-When the wizard detects AMD or NVIDIA hardware in a graphical session, it saves a driver checkpoint at `~/.cache/rust_installer_drivers_done`, offers to reboot, and exits so the kernel modules can load safely. The next wizard run sees the checkpoint and continues past driver installation. The Turing path also rebuilds initramfs and GRUB configuration when present, then exits for reboot. If you are following this guide manually, reboot after driver and initramfs changes before proceeding with the desktop session setup.
+When the wizard detects AMD or NVIDIA hardware in a graphical session, it saves a driver checkpoint at `~/.cache/rust_installer_drivers_done`, offers to reboot, and exits so the kernel modules can load safely. The next wizard run sees the checkpoint and continues past driver installation. After installing a missing Turing driver, the wizard rebuilds the initramfs and requests a reboot. If you are following this guide manually, reboot after driver and initramfs changes before proceeding with the desktop session setup.
 
 After a Turing approval, the AUR package set is `nvidia-580xx-dkms`, `nvidia-580xx-utils`, `nvidia-580xx-settings`, and `libva-nvidia-driver`; it also attempts to install `lib32-nvidia-580xx-utils`. The installer enables the multilib repository and removes installed conflicting official NVIDIA packages before installing these packages. If Yay is not already installed, its installer initializes a temporary checkout of `https://aur.archlinux.org/yay.git`, fetches commit `cb43f84828ab4f9700f7c6f9c6d7a923d4cfaff0`, verifies that exact commit, and runs `makepkg --syncdeps --install --noconfirm` as the normal user after a separate confirmation. AUR build files run as your user; inspect the pinned revision before choosing to build it.
 
@@ -145,7 +151,7 @@ These system changes happen after package synchronization and before the Rust bu
 
 1. **DNS proxy:** Set the top-level `server_names` in `/etc/dnscrypt-proxy/dnscrypt-proxy.toml` to `['cloudflare']`, set `listen_addresses` to `['127.0.0.1:53', '[::1]:53']`, then enable and start `dnscrypt-proxy.service`. Disable and remove the retired `cloudflared-dns` unit if present, then reload systemd.
 2. **Printing and mDNS:** Ensure `nss-mdns` is installed. Add `mdns_minimal [NOTFOUND=return]` to the `hosts:` line in `/etc/nsswitch.conf`, before `resolve` or `dns` when either is present. Enable and start `cups.service` and `avahi-daemon.service`.
-3. **Quiet boot:** Add `quiet` and, if no `loglevel=` is already set, `loglevel=3` to `/etc/kernel/cmdline`. Rebuild with `sudo mkinitcpio -P` when the source changed or the running kernel command line does not yet contain `quiet`. If `/etc/kernel/cmdline` is absent but GRUB is installed, append the missing flags to `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub` and regenerate `/boot/grub/grub.cfg`.
+3. **Quiet boot** applies to the shared UKI command line described in section 3.1. Add `quiet` and, if no `loglevel=` is already set, `loglevel=3`. The wizard rebuilds when the source changes or when it confirms the machine booted one of those UKIs without `quiet`.
 
 ## 7. Install the pinned sidebar dependency
 

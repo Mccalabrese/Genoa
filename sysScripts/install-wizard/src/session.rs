@@ -145,145 +145,55 @@ pub fn configure_printing_services(sys: &impl CmdExecutor) -> Result<(), std::io
     Ok(())
 }
 
-/// Silences routine kernel and systemd status messages so they cannot draw over tuigreet.
-///
-/// Genoa's normal boot path is managed by kernel-install through `/etc/kernel/cmdline`. GRUB is
-/// supported as a fallback for existing installations. In both cases, only missing parameters are
-/// added; a user's existing kernel log level is deliberately preserved.
-pub fn configure_quiet_boot(sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
-    if !crate::kernel::inputs::uses_mkinitcpio(sys) {
+/// Add optional flags only to a confirmed mkinitcpio UKI source.
+pub fn configure_quiet_boot(sys: &impl CmdExecutor) -> std::io::Result<()> {
+    let images = crate::kernel::inputs::uki_default_images(sys)?;
+    if images.is_empty() {
+        eprintln!("   ⚠️  Cannot confirm the UKI command line source. Leaving quiet boot alone.");
         return Ok(());
     }
-    const GRUB_DEFAULT_PATH: &str = "/etc/default/grub";
-
     let kernel_cmdline_path = Path::new(KERNEL_CMDLINE_PATH);
-    if sys.path_exists(kernel_cmdline_path) {
-        let content = sys.read_file_to_string(kernel_cmdline_path)?;
-        let modified = match add_quiet_boot_parameters(&content) {
-            Ok(Some(updated)) => {
-                println!("   🔇 Adding quiet boot parameters to /etc/kernel/cmdline...");
-                sys.install_string_to_root_file(kernel_cmdline_path, &updated, "644")?
-            }
-            Ok(None) => false,
-            Err(warning) => {
-                eprintln!("   ⚠️  {warning}");
-                return Ok(());
-            }
-        };
-
-        // mkinitcpio embeds /etc/kernel/cmdline in a Unified Kernel Image. Rebuild after a
-        // source change, and also repair systems updated by an earlier installer version that
-        // wrote the source file without rebuilding the image. After the next reboot, `/proc/cmdline`
-        // confirms the flags are active and this remains a no-op.
-        if modified || !active_kernel_has_quiet_parameter(sys) {
-            println!("   🏗️  Rebuilding boot image with the updated command line...");
-            if let Err(build_error) = crate::kernel::rebuild_all(sys) {
-                if build_error.recovery == crate::kernel::RecoveryState::RecoveryFailed {
-                    return Err(build_error.into());
-                }
-                // If the running kernel already has "quiet", leaving the edit
-                // in place would hide a failed rebuild on the next pass.
-                if modified {
-                    sys.install_string_to_root_file(kernel_cmdline_path, &content, "644")
-                        .map_err(|e| {
-                            std::io::Error::other(format!(
-                                "{build_error}. Failed to restore {KERNEL_CMDLINE_PATH}: {e}"
-                            ))
-                        })?;
-                }
-                return Err(build_error.into());
-            }
+    let content = sys.read_file_to_string(kernel_cmdline_path)?;
+    let modified = match add_quiet_boot_parameters(&content) {
+        Ok(Some(updated)) => {
+            println!("   🔇 Adding quiet boot parameters to /etc/kernel/cmdline...");
+            sys.install_string_to_root_file(kernel_cmdline_path, &updated, "644")?
         }
-        return Ok(());
-    }
-
-    let grub_default_path = Path::new(GRUB_DEFAULT_PATH);
-    if !sys.path_exists(grub_default_path) {
-        println!("   ℹ️  No supported bootloader command line found; leaving it unchanged.");
-        return Ok(());
-    }
-
-    let content = sys.read_file_to_string(grub_default_path)?;
-    let Some(updated) = add_quiet_boot_parameters_to_grub(&content) else {
-        return Ok(());
+        Ok(None) => false,
+        Err(warning) => {
+            eprintln!("   ⚠️  {warning}");
+            return Ok(());
+        }
     };
 
-    println!("   🔇 Adding quiet boot parameters to GRUB's default command line...");
-    sys.install_string_to_root_file(grub_default_path, &updated, "644")?;
-    if sys.path_exists(Path::new("/boot/grub/grub.cfg")) {
-        sys.run_cmd("sudo", &["grub-mkconfig", "-o", "/boot/grub/grub.cfg"])?;
-    } else {
-        eprintln!(
-            "   ⚠️  GRUB config was updated, but /boot/grub/grub.cfg was not found to regenerate."
-        );
+    // Older installs sometimes wrote the flags without rebuilding. A separate
+    // loader entry can legitimately have different arguments from these UKIs.
+    if modified || running_uki_missing_quiet(sys, &images) {
+        println!("   🏗️  Rebuilding boot image with the updated command line...");
+        if let Err(build_error) = crate::kernel::rebuild_all(sys) {
+            if build_error.recovery == crate::kernel::RecoveryState::RecoveryFailed {
+                return Err(build_error.into());
+            }
+            // If the running kernel already has "quiet", leaving the edit
+            // in place would hide a failed rebuild on the next pass.
+            if modified {
+                sys.install_string_to_root_file(kernel_cmdline_path, &content, "644")
+                    .map_err(|e| {
+                        std::io::Error::other(format!(
+                            "{build_error}. Failed to restore {KERNEL_CMDLINE_PATH}: {e}"
+                        ))
+                    })?;
+            }
+            return Err(build_error.into());
+        }
     }
     Ok(())
 }
 
-fn active_kernel_has_quiet_parameter(sys: &impl CmdExecutor) -> bool {
+fn running_uki_missing_quiet(sys: &impl CmdExecutor, images: &[String]) -> bool {
     sys.read_file_to_string(Path::new("/proc/cmdline"))
-        .is_ok_and(|content| crate::kernel_cmdline::live_has_quiet(&content))
-}
-
-// GRUB shell assignments have their own quoting and comment rules.
-fn quiet_grub_value(content: &str) -> Option<String> {
-    let arguments: Vec<&str> = content.split_whitespace().collect();
-    let mut missing = Vec::new();
-
-    if !arguments.contains(&"quiet") {
-        missing.push("quiet");
-    }
-    if !arguments
-        .iter()
-        .any(|argument| argument.starts_with("loglevel="))
-    {
-        missing.push("loglevel=3");
-    }
-    if missing.is_empty() {
-        return None;
-    }
-
-    let existing = content.trim();
-    Some(match existing {
-        "" => format!("{}\n", missing.join(" ")),
-        _ => format!("{existing} {}\n", missing.join(" ")),
-    })
-}
-
-/// Updates the normal GRUB boot command line while retaining comments and every existing option.
-fn add_quiet_boot_parameters_to_grub(content: &str) -> Option<String> {
-    let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
-    let had_trailing_newline = content.ends_with('\n');
-
-    for line in &mut lines {
-        let replacement = {
-            let trimmed = line.trim_start();
-            let Some(value) = trimmed.strip_prefix("GRUB_CMDLINE_LINUX_DEFAULT=") else {
-                continue;
-            };
-            let Some(value) = value.strip_prefix('"') else {
-                continue;
-            };
-            let Some((command_line, suffix)) = value.split_once('"') else {
-                continue;
-            };
-            let updated_command_line = quiet_grub_value(command_line)?;
-            let indentation = &line[..line.len() - trimmed.len()];
-            format!(
-                "{indentation}GRUB_CMDLINE_LINUX_DEFAULT=\"{}\"{suffix}",
-                updated_command_line.trim()
-            )
-        };
-        *line = replacement;
-
-        let mut updated = lines.join("\n");
-        if had_trailing_newline {
-            updated.push('\n');
-        }
-        return Some(updated);
-    }
-
-    None
+        .is_ok_and(|content| !crate::kernel_cmdline::live_has_quiet(&content))
+        && crate::kernel::inputs::booted_from_uki(sys, images)
 }
 
 /// Adds the Avahi NSS resolver to the active `hosts:` lookup chain without disturbing the
@@ -339,7 +249,7 @@ fn enable_mdns_hostname_resolution(content: &str) -> Option<String> {
 /// assignment can end in the same two characters.
 fn sanitize_mkinitcpio(sys: &impl CmdExecutor) -> std::io::Result<()> {
     let path = Path::new(MKINITCPIO_CONFIG_PATH);
-    if !crate::kernel::inputs::uses_mkinitcpio(sys) || !sys.is_regular_file(path)? {
+    if !crate::kernel::inputs::manages_boot(sys) || !sys.is_regular_file(path)? {
         return Ok(());
     }
     let original = sys.read_file_to_string(path)?;
@@ -368,9 +278,9 @@ fn sanitize_mkinitcpio(sys: &impl CmdExecutor) -> std::io::Result<()> {
 pub fn migrate_mkinitcpio_to_systemd_initramfs(
     sys: &impl CmdExecutor,
 ) -> Result<(), std::io::Error> {
-    if !crate::kernel::inputs::uses_mkinitcpio(sys) {
+    if !crate::kernel::inputs::manages_boot(sys) {
         eprintln!(
-            "   ⚠️  Missing or nonstandard initramfs generator. Manage boot images and kernel settings manually."
+            "   ⚠️  Couldn't confirm systemd-boot and mkinitcpio. Leaving kernel and boot configuration to you."
         );
         return Ok(());
     }
@@ -650,7 +560,8 @@ fn standard_luks_command_line_migration(
     sys: &impl CmdExecutor,
 ) -> Result<Option<LuksCommandLineMigration>, std::io::Error> {
     let command_line_path = Path::new(KERNEL_CMDLINE_PATH);
-    if !sys.path_exists(command_line_path) || has_active_crypttab_entries(sys)? {
+    if !crate::kernel::inputs::can_migrate_encrypted_root(sys)? || has_active_crypttab_entries(sys)?
+    {
         return Ok(None);
     }
 
@@ -1293,7 +1204,7 @@ server_names = ['cloudflare']
 
     #[test]
     fn test_mkinit() {
-        let env = MockEnv::with_mkinitcpio();
+        let env = MockEnv::with_systemd_boot();
         env.mock_files.borrow_mut().insert(
             "/etc/mkinitcpio.conf".to_string(),
             "\ntest config content\no\"".to_string(),
@@ -1326,14 +1237,14 @@ server_names = ['cloudflare']
             "HOOKS=()o”",
             "o\" \n",
         ] {
-            let env = MockEnv::with_mkinitcpio();
+            let env = MockEnv::with_systemd_boot();
             env.mock_files
                 .borrow_mut()
                 .insert(MKINITCPIO_CONFIG_PATH.into(), value.into());
             sanitize_mkinitcpio(&env).unwrap();
             assert!(env.cmd_log.borrow().is_empty(), "{value}");
         }
-        let mut env = MockEnv::with_mkinitcpio();
+        let mut env = MockEnv::with_systemd_boot();
         env.mock_files
             .borrow_mut()
             .insert(MKINITCPIO_CONFIG_PATH.into(), "# keep\r\no”\r\n\r\n".into());
@@ -1350,7 +1261,7 @@ server_names = ['cloudflare']
 
     #[test]
     fn test_mkinit_clean_config() {
-        let env = MockEnv::with_mkinitcpio();
+        let env = MockEnv::with_systemd_boot();
         env.mock_files.borrow_mut().insert(
             "/etc/mkinitcpio.conf".to_string(),
             "\ntest config content\n".to_string(),
@@ -1510,7 +1421,7 @@ server_names = ['cloudflare']
 
     #[test]
     fn ambiguous_quiet_settings_are_neither_written_nor_rebuilt() {
-        let env = MockEnv::with_mkinitcpio();
+        let env = MockEnv::with_uki();
         env.mock_files.borrow_mut().insert(
             KERNEL_CMDLINE_PATH.into(),
             "loglevel=2\nloglevel=7\n".into(),
@@ -1644,8 +1555,7 @@ server_names = ['cloudflare']
 
     #[test]
     fn systemd_initramfs_migration_builds_after_saving_a_root_backup() {
-        let mut env = MockEnv::default();
-        env.available_commands.insert("mkinitcpio".to_string());
+        let env = MockEnv::with_systemd_boot();
         env.mock_files.borrow_mut().insert(
             "/etc/mkinitcpio.conf".to_string(),
             STANDARD_LEGACY_HOOKS.to_string(),
@@ -1691,8 +1601,7 @@ server_names = ['cloudflare']
 
     #[test]
     fn standard_luks_migration_backs_up_and_updates_the_kernel_command_line() {
-        let mut env = MockEnv::default();
-        env.available_commands.insert("mkinitcpio".to_string());
+        let env = MockEnv::with_uki();
         env.mock_files.borrow_mut().insert(
             "/etc/mkinitcpio.conf".to_string(),
             "HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block encrypt filesystems fsck)\n"
@@ -1729,7 +1638,7 @@ server_names = ['cloudflare']
 
     #[test]
     fn standard_luks_migration_resolves_an_archinstall_partuuid() {
-        let env = MockEnv::default();
+        let env = MockEnv::with_uki();
         env.mock_files.borrow_mut().insert(
             KERNEL_CMDLINE_PATH.to_string(),
             "cryptdevice=PARTUUID=01234567-89ab-cdef-0123-456789abcdef:cryptroot root=/dev/mapper/cryptroot rw\n"
@@ -1761,8 +1670,31 @@ server_names = ['cloudflare']
     }
 
     #[test]
+    fn luks_migration_requires_uki_only_outputs_even_when_the_booted_uki_matches() {
+        let env = MockEnv::with_uki();
+        env.mock_files.borrow_mut().insert(KERNEL_CMDLINE_PATH.into(),
+            "cryptdevice=UUID=01234567-89ab-cdef-0123-456789abcdef:vault root=/dev/mapper/vault rw\n".into());
+        assert!(
+            standard_luks_command_line_migration(&env)
+                .unwrap()
+                .is_some()
+        );
+        env.mock_files
+            .borrow_mut()
+            .get_mut("/etc/mkinitcpio.d/linux.preset")
+            .unwrap()
+            .push_str("default_image=/boot/initramfs-linux.img\n");
+        assert!(
+            standard_luks_command_line_migration(&env)
+                .unwrap()
+                .is_none()
+        );
+        assert!(env.cmd_log.borrow().is_empty());
+    }
+
+    #[test]
     fn standard_luks_migration_refuses_an_active_root_only_crypttab() {
-        let env = MockEnv::default();
+        let env = MockEnv::with_uki();
         env.mock_files.borrow_mut().insert(
             KERNEL_CMDLINE_PATH.to_string(),
             "cryptdevice=UUID=01234567-89ab-cdef-0123-456789abcdef:cryptroot root=/dev/mapper/cryptroot rw\n"
@@ -1791,7 +1723,7 @@ server_names = ['cloudflare']
 
     #[test]
     fn systemd_initramfs_migration_restores_the_prior_config_and_retries_its_build() {
-        let env = MockEnv::with_mkinitcpio();
+        let env = MockEnv::with_systemd_boot();
         env.mock_files.borrow_mut().insert(
             "/etc/mkinitcpio.conf".to_string(),
             STANDARD_LEGACY_HOOKS.to_string(),
@@ -2144,8 +2076,56 @@ server_names = ['cloudflare']
     }
 
     #[test]
+    fn quiet_boot_leaves_grub_alone_with_or_without_a_leftover_cmdline() {
+        for path in ["/etc/default/grub", "/boot/grub/grub.cfg"] {
+            let env = MockEnv::with_uki();
+            env.mock_files
+                .borrow_mut()
+                .insert(path.into(), "GRUB_CMDLINE_LINUX_DEFAULT=\"rw\"\n".into());
+            configure_quiet_boot(&env).unwrap();
+            env.mock_files
+                .borrow_mut()
+                .insert(KERNEL_CMDLINE_PATH.into(), "rw\n".into());
+            configure_quiet_boot(&env).unwrap();
+            assert!(env.cmd_log.borrow().is_empty(), "{path}");
+        }
+    }
+
+    #[test]
+    fn quiet_boot_requires_a_regular_cmdline_and_an_unambiguous_uki() {
+        let mut env = MockEnv::with_uki();
+        env.mock_files
+            .borrow_mut()
+            .insert(KERNEL_CMDLINE_PATH.into(), "rw\n".into());
+        env.symlink_paths
+            .borrow_mut()
+            .insert(KERNEL_CMDLINE_PATH.into(), "/etc/custom".into());
+        configure_quiet_boot(&env).unwrap();
+        env.symlink_paths.borrow_mut().clear();
+
+        let drop_in = "/etc/cmdline.d/custom.conf";
+        env.mock_files
+            .borrow_mut()
+            .insert(drop_in.into(), "debug".into());
+        configure_quiet_boot(&env).unwrap();
+        env.unreadable_files.insert("/etc/cmdline.d".into());
+        assert!(configure_quiet_boot(&env).is_err());
+        env.unreadable_files.clear();
+        env.mock_files.borrow_mut().remove(drop_in);
+
+        env.mock_files.borrow_mut().insert(
+            "/etc/mkinitcpio.d/linux.preset".into(),
+            "ALL_kver=/boot/vmlinuz-linux\nPRESETS=(default)\ndefault_image=/boot/linux.img\n"
+                .into(),
+        );
+        configure_quiet_boot(&env).unwrap();
+        assert_eq!(env.mock_files.borrow()[KERNEL_CMDLINE_PATH], "rw\n");
+        assert!(env.cmd_log.borrow().is_empty());
+    }
+
+    #[test]
     fn test_configure_quiet_boot_updates_kernel_cmdline_once() {
-        let env = MockEnv::with_mkinitcpio();
+        let env = MockEnv::with_uki();
         env.mock_files.borrow_mut().insert(
             "/etc/kernel/cmdline".to_string(),
             "root=UUID=example rw\n".to_string(),
@@ -2177,7 +2157,7 @@ server_names = ['cloudflare']
 
     #[test]
     fn failed_quiet_boot_rebuild_retries_even_when_quiet_is_already_active() {
-        let env = MockEnv::with_mkinitcpio();
+        let env = MockEnv::with_uki();
         let original = "root=UUID=example rw quiet\n";
         for path in ["/etc/kernel/cmdline", "/proc/cmdline"] {
             env.mock_files
@@ -2203,7 +2183,7 @@ server_names = ['cloudflare']
 
     #[test]
     fn test_configure_quiet_boot_rebuilds_stale_uki_from_existing_cmdline() {
-        let env = MockEnv::with_mkinitcpio();
+        let env = MockEnv::with_uki();
         env.mock_files.borrow_mut().insert(
             "/etc/kernel/cmdline".to_string(),
             "root=UUID=example rw quiet loglevel=3\n".to_string(),
@@ -2221,40 +2201,6 @@ server_names = ['cloudflare']
                 "sudo".to_string(),
                 vec!["mkinitcpio".to_string(), "-P".to_string()],
             )]
-        );
-    }
-
-    #[test]
-    fn test_configure_quiet_boot_updates_and_regenerates_grub() {
-        let env = MockEnv::with_mkinitcpio();
-        env.mock_files.borrow_mut().insert(
-            "/etc/default/grub".to_string(),
-            "GRUB_CMDLINE_LINUX_DEFAULT=\"root=UUID=example rw\"\n".to_string(),
-        );
-        env.mock_files
-            .borrow_mut()
-            .insert("/boot/grub/grub.cfg".to_string(), String::new());
-
-        configure_quiet_boot(&env).expect("GRUB quiet boot configuration should succeed");
-
-        assert_eq!(
-            env.mock_files.borrow().get("/etc/default/grub"),
-            Some(
-                &"GRUB_CMDLINE_LINUX_DEFAULT=\"root=UUID=example rw quiet loglevel=3\"\n"
-                    .to_string()
-            )
-        );
-        assert_eq!(env.cmd_log.borrow().len(), 2);
-        assert_eq!(
-            env.cmd_log.borrow()[1],
-            (
-                "sudo".to_string(),
-                vec![
-                    "grub-mkconfig".to_string(),
-                    "-o".to_string(),
-                    "/boot/grub/grub.cfg".to_string(),
-                ],
-            )
         );
     }
 

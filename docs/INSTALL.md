@@ -8,6 +8,12 @@ stale.
 
 ## Normal installation
 
+For automatic kernel, boot image and NVIDIA driver setup, start from Arch
+booted with **systemd-boot and mkinitcpio**. If the wizard cannot confirm
+that setup, it leaves those steps to you and continues with desktop setup.
+It never installs a replacement bootloader. See the
+[boot checks](MANUAL_INSTALL.md#3-review-initramfs-and-kernel-choices).
+
 Start from a basic, networked Arch Linux installation and run this as a normal
 user, not root. This downloads the bootstrap asset from Genoa's current stable
 GitHub Release. The generated bootstrap asset embeds both the release tag and

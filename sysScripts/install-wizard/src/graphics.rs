@@ -177,10 +177,8 @@ pub fn setup_turing_gpu(
     kernel_flavor: KernelFlavor,
     sys: &impl CmdExecutor,
 ) -> Result<(), std::io::Error> {
-    if !crate::kernel::inputs::uses_mkinitcpio(sys) {
-        eprintln!(
-            "   ⚠️  Manage the Turing driver and boot images manually with your initramfs generator."
-        );
+    if !crate::kernel::inputs::manages_boot(sys) {
+        eprintln!("   ⚠️  Install the Turing driver and rebuild your boot images manually.");
         return Ok(());
     }
     let pacman_conf = Path::new("/etc/pacman.conf");
@@ -252,9 +250,6 @@ pub fn setup_turing_gpu(
     }
     if needs_legacy_driver {
         crate::kernel::rebuild_all(sys)?; // Regenerate initramfs
-        if sys.path_exists(Path::new("/boot/grub/grub.cfg")) {
-            let _ = sys.run_cmd_ignore_err("sudo", &["grub-mkconfig", "-o", "/boot/grub/grub.cfg"]); // Regenerate GRUB config if GRUB is present
-        }
         let _ = sys.run_cmd_ignore_err("sudo", &["reboot"]); // Reboot to load new drivers safely
         std::process::exit(0); // In case reboot command fails, we still want to exit to prevent further issues
     }
@@ -351,11 +346,13 @@ exec sway
 /// Finish boot configuration before touching services or the session wrapper.
 pub fn apply_nvidia_configs(arch: &NvidiaArch, sys: &impl CmdExecutor) -> std::io::Result<()> {
     println!("    Applying NVIDIA configs for {arch:?} hardware...");
-    if crate::kernel::inputs::uses_mkinitcpio(sys) {
+    if crate::kernel::inputs::manages_boot(sys) {
         let plan = plan_nvidia_boot(arch, sys)?;
         rebuild_nvidia_initramfs(sys, plan)?;
     } else {
-        eprintln!("   ⚠️  Skipping NVIDIA boot files. Check your initramfs generator manually.");
+        eprintln!(
+            "   ⚠️  Leaving NVIDIA boot files unchanged. Check your driver and boot images manually."
+        );
     }
 
     if *arch == NvidiaArch::Modern {
@@ -457,9 +454,8 @@ fn plan_nvidia_boot(arch: &NvidiaArch, sys: &impl CmdExecutor) -> std::io::Resul
             ),
         }
 
-        // Bootloaders such as GRUB may not use this file. Never create it.
-        let path = Path::new("/etc/kernel/cmdline");
-        if sys.path_exists(path) && crate::kernel::inputs::cmdline_images(sys)?.is_empty() {
+        let path = Path::new(crate::kernel::inputs::CMDLINE);
+        if crate::kernel::inputs::uki_default_images(sys)?.is_empty() {
             eprintln!(
                 "   ⚠️  Cannot confirm the kernel command line source. Review NVIDIA parameters manually."
             );
@@ -994,7 +990,7 @@ mod tests {
 
     #[test]
     fn second_write_failure_keeps_marker_without_a_legacy_blacklist() {
-        let env = MockEnv::with_mkinitcpio();
+        let env = MockEnv::with_systemd_boot();
         let udev = "/etc/udev/rules.d/90-nvidia-pm.rules";
         fail_install(&env, udev);
         assert!(apply_nvidia_configs(&NvidiaArch::Turing, &env).is_err());
@@ -1131,7 +1127,7 @@ mod tests {
 
     #[test]
     fn customized_blacklist_does_not_trigger_a_rebuild() {
-        let env = MockEnv::with_mkinitcpio();
+        let env = MockEnv::with_systemd_boot();
         apply_nvidia_configs(&NvidiaArch::Turing, &env).unwrap();
         env.cmd_log.borrow_mut().clear();
         let custom = "blacklist nvidia_uvm\n# local policy\n";
@@ -1156,7 +1152,7 @@ mod tests {
 
     #[test]
     fn failed_marker_cleanup_leaves_a_retry_for_the_next_pass() {
-        let env = MockEnv::with_mkinitcpio();
+        let env = MockEnv::with_systemd_boot();
         env.failing_commands.borrow_mut().insert((
             "sudo".into(),
             vec![
@@ -1288,7 +1284,7 @@ mod tests {
 
     #[test]
     fn nvidia_preserves_custom_files_and_changes_only_the_stock_gsp_policy() {
-        let env = MockEnv::with_mkinitcpio();
+        let env = MockEnv::with_systemd_boot();
         create_sway_hybrid_script(&env).unwrap();
         env.cmd_log.borrow_mut().clear();
         let options = "/etc/modprobe.d/nvidia.conf";
@@ -1346,8 +1342,26 @@ mod tests {
     }
 
     #[test]
+    fn unknown_loader_leaves_nvidia_and_initramfs_inputs_alone() {
+        let env = legacy_nvidia_env();
+        env.mock_files
+            .borrow_mut()
+            .remove(crate::kernel::inputs::LOADER_INFO);
+        create_sway_hybrid_script(&env).unwrap();
+        env.cmd_log.borrow_mut().clear();
+        let original = env.mock_files.borrow().clone();
+
+        crate::session::migrate_mkinitcpio_to_systemd_initramfs(&env).unwrap();
+        setup_turing_gpu(KernelFlavor::Lts, &env).unwrap();
+        apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
+
+        assert_eq!(*env.mock_files.borrow(), original);
+        assert!(env.cmd_log.borrow().is_empty());
+    }
+
+    #[test]
     fn test_setup_turing_gpu_enables_multilib() {
-        let mut env = MockEnv::with_mkinitcpio();
+        let mut env = MockEnv::with_systemd_boot();
         env.installed_packages
             .insert("nvidia-580xx-dkms".to_string());
         env.mock_files.borrow_mut().insert(

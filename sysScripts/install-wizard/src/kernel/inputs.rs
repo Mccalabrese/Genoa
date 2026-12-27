@@ -6,14 +6,46 @@ use std::path::Path;
 
 pub const CMDLINE: &str = "/etc/kernel/cmdline";
 const PRESETS: &str = "/etc/mkinitcpio.d";
+pub(crate) const LOADER_INFO: &str =
+    "/sys/firmware/efi/efivars/LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
 
-pub fn uses_mkinitcpio(sys: &impl CmdExecutor) -> bool {
+fn uses_mkinitcpio(sys: &impl CmdExecutor) -> bool {
     let hook = Path::new("/etc/pacman.d/hooks/90-mkinitcpio-install.hook");
     sys.command_exists("mkinitcpio")
         && !sys.command_exists("dracut")
         && !sys.command_exists("booster")
         && !sys.is_symlink(hook)
         && !sys.path_exists(hook)
+}
+
+/// An ESP can contain several loaders. LoaderInfo identifies the one used
+/// for this boot, while bootctl is-installed only checks files on the ESP.
+pub fn manages_boot(sys: &impl CmdExecutor) -> bool {
+    uses_mkinitcpio(sys)
+        && ["/etc/default/grub", "/boot/grub/grub.cfg"]
+            .into_iter()
+            .map(Path::new)
+            .all(|path| !sys.path_exists(path) && !sys.is_symlink(path))
+        && sys
+            .read_file_bytes(Path::new(LOADER_INFO))
+            .is_ok_and(|bytes| systemd_boot_loader(&bytes))
+}
+
+fn systemd_boot_loader(bytes: &[u8]) -> bool {
+    // efivarfs adds four attribute bytes before the NUL-terminated UTF-16LE value.
+    let [_, _, _, _, name @ .., 0, 0] = bytes else {
+        return false;
+    };
+    let (units, []) = name.as_chunks::<2>() else {
+        return false;
+    };
+    let words = units.iter().copied().map(u16::from_le_bytes);
+    let Ok(loader) = char::decode_utf16(words).collect::<std::result::Result<String, _>>() else {
+        return false;
+    };
+    loader
+        .strip_prefix("systemd-boot ")
+        .is_some_and(|version| !version.is_empty() && !version.contains(char::is_control))
 }
 
 /// mkinitcpio.conf is sourced by Bash. Only edit a single, literal array
@@ -78,19 +110,27 @@ pub fn initcpio_array(contents: &str, target: &str) -> Option<std::ops::Range<us
     found
 }
 
-/// Return the UKIs built from the single editable file. A conventional image
-/// alongside a UKI is fine, but a standalone initramfs has an external cmdline.
-pub fn cmdline_images(sys: &impl CmdExecutor) -> Result<Vec<String>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CmdlinePolicy {
+    /// Only UKIs consume these optional flags. Leave conventional entries alone.
+    UkiDefaults,
+    /// Changing the unlock hook affects every initramfs rebuilt by mkinitcpio.
+    EncryptedRoot,
+}
+
+pub fn uki_default_images(sys: &impl CmdExecutor) -> Result<Vec<String>> {
+    cmdline_images(sys, CmdlinePolicy::UkiDefaults)
+}
+
+fn cmdline_images(sys: &impl CmdExecutor, policy: CmdlinePolicy) -> Result<Vec<String>> {
     let drop_ins = Path::new("/etc/cmdline.d");
     let presets = Path::new(PRESETS);
-    if !uses_mkinitcpio(sys)
+    if !manages_boot(sys)
         || !sys.is_regular_file(Path::new(CMDLINE))?
-        || sys.path_exists(Path::new("/etc/default/grub"))
         || sys.is_symlink(drop_ins)
-        || (sys.path_exists(drop_ins)
-            && (!sys.path_is_dir(drop_ins) || !sys.list_dir_file_names(drop_ins)?.is_empty()))
-        || !sys.path_is_dir(presets)
+        || (sys.directory_present(drop_ins)? && !sys.list_dir_file_names(drop_ins)?.is_empty())
         || sys.is_symlink(presets)
+        || !sys.directory_present(presets)?
     {
         return Ok(Vec::new());
     }
@@ -105,7 +145,7 @@ pub fn cmdline_images(sys: &impl CmdExecutor) -> Result<Vec<String>> {
             return Ok(Vec::new());
         }
         let preset = sys.read_file_to_string(&path)?;
-        let Some(outputs) = secure_boot::default_cmdline_images(&preset) else {
+        let Some(outputs) = secure_boot::default_cmdline_images(&preset, policy) else {
             return Ok(Vec::new());
         };
         images.extend(outputs.into_iter().map(str::to_owned));
@@ -113,10 +153,188 @@ pub fn cmdline_images(sys: &impl CmdExecutor) -> Result<Vec<String>> {
     Ok(images)
 }
 
+pub fn can_migrate_encrypted_root(sys: &impl CmdExecutor) -> Result<bool> {
+    let images = cmdline_images(sys, CmdlinePolicy::EncryptedRoot)?;
+    Ok(booted_from_uki(sys, &images))
+}
+
+pub fn booted_from_uki(sys: &impl CmdExecutor, images: &[String]) -> bool {
+    if images.is_empty() {
+        return false;
+    }
+    let Ok(path) = sys.command_output("sudo", &["/usr/bin/bootctl", "--print-stub-path"]) else {
+        return false;
+    };
+    // bootctl resolves the stub to a Linux path. Never infer a mount from
+    // an EFI suffix, which may exist on both the ESP and XBOOTLDR.
+    let path = path.strip_suffix('\n').unwrap_or(&path);
+    if !path.starts_with('/')
+        || path.contains(['\n', '\r'])
+        || path[1..]
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+    {
+        return false;
+    }
+    if images.iter().any(|image| image == path) {
+        return true;
+    }
+    let mut candidates = images
+        .iter()
+        .filter(|image| image.eq_ignore_ascii_case(path));
+    let Some(image) = candidates.next() else {
+        return false;
+    };
+    candidates.next().is_none() && same_fat_image(sys, path, image)
+}
+
+fn same_fat_image(sys: &impl CmdExecutor, stub: &str, image: &str) -> bool {
+    let Ok(mount) = sys.command_output(
+        "sudo",
+        &[
+            "/usr/bin/findmnt",
+            "--noheadings",
+            "--raw",
+            "--output",
+            "TARGET,FSTYPE",
+            "--target",
+            stub,
+        ],
+    ) else {
+        return false;
+    };
+    let mut fields = mount.split_ascii_whitespace();
+    let (Some(root), Some("vfat" | "exfat"), None) = (fields.next(), fields.next(), fields.next())
+    else {
+        return false;
+    };
+    // Only the part below the mount point can be case-insensitive.
+    Path::new(stub).starts_with(root)
+        && Path::new(image).starts_with(root)
+        && sys
+            .command_output("sudo", &["/usr/bin/test", stub, "-ef", image])
+            .is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mock_env::MockEnv;
+
+    #[test]
+    fn only_manage_the_loader_that_started_this_boot() {
+        let mut env = MockEnv::with_systemd_boot();
+        assert!(manages_boot(&env));
+        env.available_commands.insert("/usr/bin/bootctl".into());
+        env.command_outputs.borrow_mut().insert(
+            ("sudo".into(), vec!["bootctl".into(), "is-installed".into()]),
+            "yes\n".into(),
+        );
+        env.unreadable_files.insert(LOADER_INFO.into());
+        assert!(!manages_boot(&env));
+        env.unreadable_files.clear();
+        env.mock_files.borrow_mut().remove(LOADER_INFO);
+        assert!(!manages_boot(&env));
+        for name in [
+            "GRUB 2.12\0",
+            "systemd-boot 261",
+            "systemd-boot \0",
+            "systemd-boot 261\0x\0",
+        ] {
+            let mut bytes = vec![6, 0, 0, 0];
+            bytes.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+            env.mock_files
+                .borrow_mut()
+                .insert(LOADER_INFO.into(), String::from_utf8(bytes).unwrap());
+            assert!(!manages_boot(&env), "{name:?}");
+            assert!(crate::kernel::prepare_lts_uki(&env).unwrap().is_none());
+        }
+        assert!(env.cmd_log.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_conventional_fallback_still_needs_an_unambiguous_preset() {
+        let env = MockEnv::with_uki();
+        env.mock_files
+            .borrow_mut()
+            .insert(CMDLINE.into(), "rw".into());
+        let path = "/etc/mkinitcpio.d/linux.preset";
+        let preset = "ALL_kver=/boot/vmlinuz-linux\nPRESETS=(default fallback)\ndefault_uki=/boot/EFI/Linux/arch-linux.efi\n";
+        let fallback = "fallback_image=/boot/initramfs-linux-fallback.img\n";
+        for extra in [
+            "",
+            "fallback_config=/etc/custom.conf",
+            "fallback_cmdline=/etc/other",
+            "fallback_options='--cmdline /etc/other'",
+        ] {
+            let output = if extra.is_empty() { "" } else { fallback };
+            env.mock_files
+                .borrow_mut()
+                .insert(path.into(), format!("{preset}{output}{extra}"));
+            assert!(uki_default_images(&env).unwrap().is_empty(), "{extra}");
+        }
+        env.mock_files.borrow_mut().insert(
+            path.into(),
+            format!("{preset}{fallback}fallback_options='-S autodetect'"),
+        );
+        assert_eq!(
+            uki_default_images(&env).unwrap(),
+            ["/boot/EFI/Linux/arch-linux.efi"]
+        );
+        assert!(!can_migrate_encrypted_root(&env).unwrap());
+    }
+
+    #[test]
+    fn stub_case_variants_require_the_same_file_on_a_fat_mount() {
+        let env = MockEnv::with_uki();
+        env.mock_files
+            .borrow_mut()
+            .insert(CMDLINE.into(), "rw".into());
+        let stub = "/boot/efi/linux/ARCH-linux.EFI";
+        let image = "/boot/EFI/Linux/arch-linux.efi";
+        let output = |args: &[&str], value: &str| {
+            env.command_outputs.borrow_mut().insert(
+                (
+                    "sudo".into(),
+                    args.iter().map(|s| (*s).to_owned()).collect(),
+                ),
+                value.into(),
+            );
+        };
+        let bootctl = ["/usr/bin/bootctl", "--print-stub-path"];
+        let findmnt = [
+            "/usr/bin/findmnt",
+            "--noheadings",
+            "--raw",
+            "--output",
+            "TARGET,FSTYPE",
+            "--target",
+            stub,
+        ];
+        output(&bootctl, stub);
+        output(&findmnt, "/boot vfat\n");
+        assert!(!can_migrate_encrypted_root(&env).unwrap());
+        output(&["/usr/bin/test", stub, "-ef", image], "");
+        assert!(can_migrate_encrypted_root(&env).unwrap());
+        for mount in [
+            "/boot ext4",
+            "/BOOT vfat",
+            "/boot vfat\n/efi vfat",
+            "/boot/efi vfat",
+        ] {
+            output(&findmnt, mount);
+            assert!(!can_migrate_encrypted_root(&env).unwrap(), "{mount}");
+        }
+        output(&findmnt, "/boot vfat");
+        for path in [
+            "/efi/EFI/Linux/arch-linux.efi",
+            "/EFI/Linux/arch-linux.efi",
+            "EFI/Linux/arch-linux.efi",
+        ] {
+            output(&bootctl, path);
+            assert!(!can_migrate_encrypted_root(&env).unwrap(), "{path}");
+        }
+    }
 
     #[test]
     fn only_confirm_a_shared_source_for_all_active_entries() {
@@ -127,9 +345,9 @@ mod tests {
         let path = "/etc/mkinitcpio.d/linux.preset";
         let stock = env.mock_files.borrow()[path].clone();
         assert!(secure_boot::default_cmdline_images(
-            "ALL_kver=/boot/vmlinuz-linux\nPRESETS=(default fallback)\ndefault_uki=/boot/EFI/Linux/linux.efi\nfallback_uki=/boot/EFI/Linux/fallback.efi\nfallback_options='-S autodetect'"
+            "ALL_kver=/boot/vmlinuz-linux\nPRESETS=(default fallback)\ndefault_uki=/boot/EFI/Linux/linux.efi\nfallback_uki=/boot/EFI/Linux/fallback.efi\nfallback_options='-S autodetect'", CmdlinePolicy::EncryptedRoot
         ).is_some());
-        assert_eq!(cmdline_images(&env).unwrap().len(), 1);
+        assert!(can_migrate_encrypted_root(&env).unwrap());
         for extra in [
             "ALL_cmdline='/etc/alternate'",
             "default_cmdline=/etc/alternate",
@@ -141,7 +359,7 @@ mod tests {
             env.mock_files
                 .borrow_mut()
                 .insert(path.into(), format!("{stock}{extra}\n"));
-            assert!(cmdline_images(&env).unwrap().is_empty(), "{extra}");
+            assert!(uki_default_images(&env).unwrap().is_empty(), "{extra}");
         }
         env.mock_files.borrow_mut().insert(
             path.into(),
@@ -149,13 +367,14 @@ mod tests {
                 "{stock}fallback_cmdline=/etc/unused\ndefault_options='--splash /boot/splash.bmp'"
             ),
         );
-        assert_eq!(cmdline_images(&env).unwrap().len(), 1);
+        assert!(can_migrate_encrypted_root(&env).unwrap());
         env.mock_files.borrow_mut().insert(
             "/etc/mkinitcpio.d/linux-zen.preset".into(),
             "ALL_kver=/boot/vmlinuz-linux-zen\nPRESETS=(default)\ndefault_image=/boot/zen.img"
                 .into(),
         );
-        assert!(cmdline_images(&env).unwrap().is_empty());
+        assert!(!uki_default_images(&env).unwrap().is_empty());
+        assert!(!can_migrate_encrypted_root(&env).unwrap());
     }
 
     #[test]
