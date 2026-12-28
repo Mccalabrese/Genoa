@@ -28,6 +28,11 @@ impl MockEnv {
         let env = Self::with_mkinitcpio();
         crate::kernel::mock_firmware(&env, 0);
         env.mock_output("/usr/bin/sudo", crate::kernel::inputs::GRUB_LOCATIONS, "");
+        env.mock_output(
+            "/usr/bin/sha256sum",
+            &["--", crate::kernel::inputs::CMDLINE],
+            &"a".repeat(64),
+        );
         let mut bytes = vec![6, 0, 0, 0];
         bytes.extend(
             "systemd-boot 263\0"
@@ -70,13 +75,6 @@ impl MockEnv {
         env.mock_dirs
             .borrow_mut()
             .insert("/etc/mkinitcpio.d".into());
-        env.command_outputs.borrow_mut().insert(
-            (
-                "/usr/bin/sha256sum".into(),
-                vec!["--".into(), "/etc/kernel/cmdline".into()],
-            ),
-            "a".repeat(64),
-        );
         env.mock_files.borrow_mut().insert(
             "/etc/mkinitcpio.d/linux.preset".into(),
             "ALL_kver=/boot/vmlinuz-linux\nPRESETS=('default')\ndefault_uki=/boot/EFI/Linux/arch-linux.efi\n".into(),
@@ -180,6 +178,13 @@ impl CmdExecutor for MockEnv {
     }
     fn read_file_bytes(&self, path: &std::path::Path) -> std::io::Result<Vec<u8>> {
         self.read_file_to_string(path).map(String::into_bytes)
+    }
+    fn read_small_file(&self, path: &std::path::Path, max_bytes: usize) -> std::io::Result<String> {
+        let contents = self.read_file_to_string(path)?;
+        if contents.len() > max_bytes {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok(contents)
     }
     fn get_env_var(&self, key: &str) -> Option<String> {
         self.env_vars.get(key).cloned()

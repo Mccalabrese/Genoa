@@ -152,14 +152,10 @@ pub fn configure_quiet_boot(sys: &impl CmdExecutor) -> std::io::Result<()> {
         eprintln!("   ⚠️  Cannot confirm the UKI command line source. Leaving quiet boot alone.");
         return Ok(());
     }
-    let kernel_cmdline_path = Path::new(KERNEL_CMDLINE_PATH);
-    let content = sys.read_file_to_string(kernel_cmdline_path)?;
-    let modified = match add_quiet_boot_parameters(&content) {
-        Ok(Some(updated)) => {
-            println!("   🔇 Adding quiet boot parameters to /etc/kernel/cmdline...");
-            sys.install_string_to_root_file(kernel_cmdline_path, &updated, "644")?
-        }
-        Ok(None) => false,
+    let path = Path::new(KERNEL_CMDLINE_PATH);
+    let original = sys.read_file_to_string(path)?;
+    let updated = match add_quiet_boot_parameters(&original) {
+        Ok(value) => value,
         Err(warning) => {
             eprintln!("   ⚠️  {warning}");
             return Ok(());
@@ -168,26 +164,24 @@ pub fn configure_quiet_boot(sys: &impl CmdExecutor) -> std::io::Result<()> {
 
     // Older installs sometimes wrote the flags without rebuilding. A separate
     // loader entry can legitimately have different arguments from these UKIs.
-    if modified || running_uki_missing_quiet(sys, &images) {
-        println!("   🏗️  Rebuilding boot image with the updated command line...");
-        if let Err(build_error) = crate::kernel::rebuild_all(sys) {
-            if build_error.recovery == crate::kernel::RecoveryState::RecoveryFailed {
-                return Err(build_error.into());
-            }
-            // If the running kernel already has "quiet", leaving the edit
-            // in place would hide a failed rebuild on the next pass.
-            if modified {
-                sys.install_string_to_root_file(kernel_cmdline_path, &content, "644")
-                    .map_err(|e| {
-                        std::io::Error::other(format!(
-                            "{build_error}. Failed to restore {KERNEL_CMDLINE_PATH}: {e}"
-                        ))
-                    })?;
-            }
-            return Err(build_error.into());
-        }
+    if updated.is_none() && !running_uki_missing_quiet(sys, &images) {
+        return Ok(());
     }
-    Ok(())
+    if !quiet::needs_rebuild(sys, updated.is_some())? {
+        return Ok(());
+    }
+
+    let expected = updated.as_deref().unwrap_or(&original);
+    let modified = updated.is_some() && sys.install_string_to_root_file(path, expected, "644")?;
+    println!("   🏗️  Rebuilding boot image with the updated command line...");
+    if let Err(error) = crate::kernel::rebuild_all(sys) {
+        // Leave the source alone if the boot images could not be recovered.
+        if modified && error.recovery != crate::kernel::RecoveryState::RecoveryFailed {
+            quiet::restore_input(sys, expected, &original, &error)?;
+        }
+        return Err(error.into());
+    }
+    quiet::record_build(sys, expected)
 }
 
 fn running_uki_missing_quiet(sys: &impl CmdExecutor, images: &[String]) -> bool {
@@ -1421,13 +1415,62 @@ server_names = ['cloudflare']
 
     #[test]
     fn ambiguous_quiet_settings_are_neither_written_nor_rebuilt() {
+        for input in [
+            "loglevel=2\nloglevel=7\n",
+            "loglevel",
+            "loglevel=",
+            "loglevel=\"\"",
+            "root=/dev/sda\n  # quiet\n",
+            "quiet=0 loglevel=3",
+            "quiet=1",
+            "quiet=",
+            "quiet quiet=\"0\" loglevel=3",
+        ] {
+            let env = MockEnv::with_uki();
+            for path in [KERNEL_CMDLINE_PATH, "/proc/cmdline"] {
+                env.mock_files
+                    .borrow_mut()
+                    .insert(path.into(), input.into());
+            }
+            assert!(add_quiet_boot_parameters(input).is_err(), "{input}");
+            configure_quiet_boot(&env).unwrap();
+            configure_quiet_boot(&env).unwrap();
+            assert_eq!(env.mock_files.borrow()[KERNEL_CMDLINE_PATH], input);
+            assert!(env.cmd_log.borrow().is_empty(), "{input}");
+        }
+    }
+
+    #[test]
+    fn quiet_boot_only_repairs_a_confirmed_missing_live_flag() {
         let env = MockEnv::with_uki();
-        env.mock_files.borrow_mut().insert(
-            KERNEL_CMDLINE_PATH.into(),
-            "loglevel=2\nloglevel=7\n".into(),
-        );
-        configure_quiet_boot(&env).unwrap();
-        assert!(env.cmd_log.borrow().is_empty());
+        env.mock_files
+            .borrow_mut()
+            .insert(KERNEL_CMDLINE_PATH.into(), "quiet loglevel=3".into());
+        for live in [
+            "# quiet",
+            "quiet=0",
+            "\"quiet\"",
+            "bad=\"a\"b quiet",
+            "root=LABEL=O'Brien quiet",
+        ] {
+            env.mock_files
+                .borrow_mut()
+                .insert("/proc/cmdline".into(), live.into());
+            configure_quiet_boot(&env).unwrap();
+            assert!(env.cmd_log.borrow().is_empty(), "{live}");
+        }
+        for live in [
+            "root=/dev/sda -- quiet",
+            "tag=\"a quiet\"",
+            "root=LABEL=O'Brien",
+            "bad=\"a\"b",
+        ] {
+            env.mock_files
+                .borrow_mut()
+                .insert("/proc/cmdline".into(), live.into());
+            let images = crate::kernel::inputs::uki_default_images(&env).unwrap();
+            assert!(running_uki_missing_quiet(&env, &images), "{live}");
+        }
     }
 
     #[test]
@@ -2142,7 +2185,7 @@ server_names = ['cloudflare']
             env.mock_files.borrow().get("/etc/kernel/cmdline"),
             Some(&"root=UUID=example rw quiet loglevel=3\n".to_string())
         );
-        assert_eq!(env.cmd_log.borrow().len(), 2);
+        assert_eq!(env.cmd_log.borrow().len(), 3);
         assert_eq!(
             env.cmd_log.borrow()[1],
             (
@@ -2157,7 +2200,7 @@ server_names = ['cloudflare']
         );
 
         configure_quiet_boot(&env).expect("quiet boot configuration should be idempotent");
-        assert_eq!(env.cmd_log.borrow().len(), 2);
+        assert_eq!(env.cmd_log.borrow().len(), 3);
     }
 
     #[test]
@@ -2200,13 +2243,22 @@ server_names = ['cloudflare']
 
         configure_quiet_boot(&env).expect("stale UKI should be rebuilt");
 
-        assert_eq!(
-            *env.cmd_log.borrow(),
-            vec![(
-                "sudo".to_string(),
-                vec!["mkinitcpio".to_string(), "-P".to_string()],
-            )]
+        let commands = env.cmd_log.borrow().clone();
+        assert_eq!(commands[0].1, ["mkinitcpio", "-P"]);
+        assert_eq!(commands.len(), 2);
+        configure_quiet_boot(&env).unwrap();
+        assert_eq!(*env.cmd_log.borrow(), commands);
+        env.mock_files.borrow_mut().insert(
+            KERNEL_CMDLINE_PATH.into(),
+            "root=UUID=example rw quiet loglevel=5\n".into(),
         );
+        env.mock_output(
+            "/usr/bin/sha256sum",
+            &["--", KERNEL_CMDLINE_PATH],
+            &"b".repeat(64),
+        );
+        configure_quiet_boot(&env).unwrap();
+        assert_eq!(env.cmd_log.borrow().len(), 4);
     }
 
     #[test]

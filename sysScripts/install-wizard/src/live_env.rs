@@ -83,6 +83,17 @@ impl CmdExecutor for LiveEnv {
     fn read_file_bytes(&self, path: &Path) -> Result<Vec<u8>, Error> {
         read(path)
     }
+    fn read_small_file(&self, path: &Path, max_bytes: usize) -> std::io::Result<String> {
+        use std::io::Read;
+        let mut contents = String::new();
+        File::open(path)?
+            .take(max_bytes.saturating_add(1) as u64)
+            .read_to_string(&mut contents)?;
+        if contents.len() > max_bytes {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(contents)
+    }
     fn get_env_var(&self, key: &str) -> Option<String> {
         var(key).ok()
     }
