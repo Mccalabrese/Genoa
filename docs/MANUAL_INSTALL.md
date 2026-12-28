@@ -153,7 +153,7 @@ These system changes happen after package synchronization and before the Rust bu
 
 1. **DNS proxy:** Set the top-level `server_names` in `/etc/dnscrypt-proxy/dnscrypt-proxy.toml` to `['cloudflare']`, set `listen_addresses` to `['127.0.0.1:53', '[::1]:53']`, then enable and start `dnscrypt-proxy.service`. Disable and remove the retired `cloudflared-dns` unit if present, then reload systemd.
 2. **Printing and mDNS:** Ensure `nss-mdns` is installed. Add `mdns_minimal [NOTFOUND=return]` to the `hosts:` line in `/etc/nsswitch.conf`, before `resolve` or `dns` when either is present. Enable and start `cups.service` and `avahi-daemon.service`.
-3. **Quiet boot** applies to the shared UKI command line described in section 3.1. Add `quiet` and, if no `loglevel=` is already set, `loglevel=3`. The wizard rebuilds when the source changes or when it confirms the machine booted one of those UKIs without `quiet`.
+3. **Quiet boot** applies to the shared UKI command line described in section 3.1. Add `quiet` and, if no `loglevel=` is already set, `loglevel=3`. The wizard rebuilds when the source changes or when it confirms the machine booted one of those UKIs without `quiet`. After a successful rebuild, the wizard saves the command line’s SHA-256 digest in `/run/genoa-quiet-boot.sha256` so another refresh before reboot skips the same repair. The record expires at reboot.
 
 ## 7. Install the pinned sidebar dependency
 
