@@ -10,10 +10,14 @@ reliability.
 
 ## What the installer does
 
-For a modern NVIDIA GPU, Genoa installs the Arch `nvidia-open` stack for the
+Automatic driver installation and boot edits require a confirmed systemd-boot
+and mkinitcpio setup. On other systems, manage drivers and boot images yourself.
+Genoa can still enable available NVIDIA sleep services and set up the hybrid session.
+
+For a modern NVIDIA GPU on a managed system, Genoa installs the Arch `nvidia-open` stack for the
 selected kernel, configures NVIDIA modesetting and runtime power management,
 and enables the packaged NVIDIA suspend, hibernate, and resume units when they
-exist. On installations that use `/etc/kernel/cmdline`, it also ensures the
+exist. When a UKI uses the shared `/etc/kernel/cmdline`, it checks that the
 NVIDIA modesetting and video-memory-preservation parameters are present before
 rebuilding the initramfs.
 
@@ -50,9 +54,8 @@ or firmware does not allow a deeper runtime state.
 
 ## Important boundaries
 
-- Genoa does not silently rewrite a GRUB configuration. The automatic kernel
-  command-line update is limited to the `/etc/kernel/cmdline` layout it can
-  validate.
+- Genoa leaves GRUB alone. See the [boot checks](MANUAL_INSTALL.md#3-review-initramfs-and-kernel-choices)
+  for how it handles mixed UKI and conventional initramfs setups.
 - Kernel, firmware, NVIDIA driver, and compositor updates can all affect power
   and suspend behavior. Re-test after major changes.
 - s2idle/modern standby is primarily a firmware and platform concern. Genoa

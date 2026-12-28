@@ -21,9 +21,7 @@ fn discover(sys: &impl CmdExecutor, option: &str) -> Result<Option<String>> {
 
 pub(super) fn roots(sys: &impl CmdExecutor) -> Result<Vec<String>> {
     if !sys.command_exists("/usr/bin/bootctl") {
-        return Err(Error::other(
-            "Secure Boot requires /usr/bin/bootctl to locate UKIs. No images rebuilt.",
-        ));
+        return Err(Error::other("UKI discovery requires /usr/bin/bootctl."));
     }
     let boot = preferred(sys)?;
     let esp = discover(sys, "--print-esp-path")?;

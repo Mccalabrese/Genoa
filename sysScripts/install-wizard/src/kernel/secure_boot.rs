@@ -1,7 +1,8 @@
-//! Secure Boot checks for installer-initiated mkinitcpio builds.
+//! Output validation and Secure Boot signing for installer-initiated mkinitcpio builds.
 //! Never source a preset, scan the ESP for files to sign, or infer an image
 //! name from the running kernel. Only active outputs of this build qualify.
 
+use super::inputs::CmdlinePolicy;
 use super::{LTS_PRESET_PATH, Rebuild, RebuildError, boot_paths, rollback};
 use crate::traits::CmdExecutor;
 use serde_json::Value;
@@ -89,29 +90,25 @@ pub(super) fn targets(sys: &impl CmdExecutor, scope: &Rebuild<'_>) -> Result<Out
             .map(|name| Path::new(PRESETS).join(name))
             .collect(),
     };
-    if paths.is_empty() {
-        return Err(Error::other(
-            "No mkinitcpio presets found. Refusing to guess Secure Boot outputs.",
-        ));
-    }
     let mut images = Outputs::new();
     for path in paths {
-        let preset = sys.read_file_to_string(&path)?;
-        let outputs = preset_images(&preset).ok_or_else(|| Error::other(format!(
-            "Cannot safely determine the active images in {}. Review this preset before rebuilding with Secure Boot.",
-            path.display()
-        )))?;
-        for (output, kind) in outputs {
-            if images
-                .keys()
-                .any(|existing| existing.eq_ignore_ascii_case(output))
-            {
-                return Err(Error::other(format!(
-                    "Multiple presets write the same image: {output}"
-                )));
-            }
-            images.insert(output.to_owned(), kind);
+        if !sys.is_regular_file(&path)? {
+            return Err(Error::other(format!(
+                "Expected a regular preset at {}",
+                path.display()
+            )));
         }
+        let preset = sys.read_file_to_string(&path)?;
+        let Some(outputs) = preset_images(&preset) else {
+            return Err(Error::other(format!(
+                "Cannot safely determine the active images in {}. Review this preset before rebuilding.",
+                path.display()
+            )));
+        };
+        add_outputs(&mut images, outputs)?;
+    }
+    if images.is_empty() {
+        return Err(Error::other("No active boot image destinations found."));
     }
     if let Rebuild::Lts(uki) = scope
         && !uki
@@ -123,11 +120,33 @@ pub(super) fn targets(sys: &impl CmdExecutor, scope: &Rebuild<'_>) -> Result<Out
             "The active LTS preset does not produce the requested boot entry.",
         ));
     }
+    validate_outputs(sys, &images)?;
+    Ok(images)
+}
+
+// A duplicate can overwrite another kernel during mkinitcpio -P, even
+// without Secure Boot. Compare case-insensitively for FAT partitions.
+pub(super) fn add_outputs(images: &mut Outputs, outputs: Vec<(&str, Image)>) -> Result<()> {
+    for (output, kind) in outputs {
+        if images
+            .keys()
+            .any(|existing| existing.eq_ignore_ascii_case(output))
+        {
+            return Err(Error::other(format!(
+                "Multiple presets write the same image: {output}"
+            )));
+        }
+        images.insert(output.to_owned(), kind);
+    }
+    Ok(())
+}
+
+pub(super) fn validate_outputs(sys: &impl CmdExecutor, images: &Outputs) -> Result<()> {
     // With no UKIs we use the conventional mkinitcpio recovery path.
     if images.values().any(|kind| *kind == Image::Uki) {
         let roots = boot_paths::roots(sys)?;
         let mut checked = BTreeSet::new();
-        for (path, kind) in &images {
+        for (path, kind) in images {
             match kind {
                 Image::Uki => boot_paths::validate_uki(path, &roots)?,
                 Image::Initramfs => boot_paths::validate_initramfs(path, &roots)?,
@@ -140,7 +159,7 @@ pub(super) fn targets(sys: &impl CmdExecutor, scope: &Rebuild<'_>) -> Result<Out
             }
         }
     }
-    Ok(images)
+    Ok(())
 }
 
 // The stock presets are shell assignments. Accept literal values only. A
@@ -161,6 +180,15 @@ fn literal(value: &str) -> Option<&str> {
 }
 
 fn preset_images(preset: &str) -> Option<Vec<(&str, Image)>> {
+    parse_images(preset, None)
+}
+
+// Signing inventories all outputs regardless of their command line source.
+pub(super) fn parse_images(
+    preset: &str,
+    policy: Option<CmdlinePolicy>,
+) -> Option<Vec<(&str, Image)>> {
+    let require_default_cmdline = policy.is_some();
     let mut fields = BTreeMap::new();
     let mut active = None;
     for line in preset.lines().map(str::trim) {
@@ -204,32 +232,82 @@ fn preset_images(preset: &str) -> Option<Vec<(&str, Image)>> {
         if kver.is_none_or(str::is_empty) {
             return None;
         }
-        if !supported_options(field("options").unwrap_or("")) {
+        let options = field("options").unwrap_or("");
+        if !supported_options(options, require_default_cmdline) {
             return None;
         }
+        if require_default_cmdline {
+            let cmdline = field("cmdline")
+                .filter(|s| !s.is_empty())
+                .or_else(|| fields.get("ALL_cmdline").copied());
+            let config = field("config")
+                .filter(|s| !s.is_empty())
+                .or_else(|| fields.get("ALL_config").copied());
+            if cmdline.is_some_and(|path| !path.is_empty() && path != super::inputs::CMDLINE)
+                || config.is_some_and(|path| !path.is_empty() && path != "/etc/mkinitcpio.conf")
+            {
+                return None;
+            }
+        }
         // mkinitcpio accepts the legacy _efi_image only if _uki is unset.
-        if let Some(path) = field("uki")
+        let uki = field("uki")
             .or_else(|| field("efi_image"))
-            .filter(|s| !s.is_empty())
-        {
+            .filter(|s| !s.is_empty());
+        let image = field("image").filter(|s| !s.is_empty());
+        if require_default_cmdline && uki.is_none() && image.is_none() {
+            return None;
+        }
+        // A separate .img may also be booted with external arguments, even
+        // when the same preset writes a UKI. Don't change its unlock hooks.
+        if policy == Some(CmdlinePolicy::EncryptedRoot) && image.is_some() {
+            return None;
+        }
+        if let Some(path) = uki {
             images.push((path, Image::Uki));
         }
-        if let Some(path) = field("image").filter(|s| !s.is_empty()) {
+        if let Some(path) = image {
             images.push((path, Image::Initramfs));
         }
     }
     Some(images)
 }
 
+#[test]
+fn signing_and_cmdline_discovery_agree_on_the_legacy_uki_fallback() {
+    let base = "ALL_kver=/boot/vmlinuz-linux\nPRESETS=(default)\ndefault_image=/boot/linux.img\ndefault_efi_image=/boot/legacy.efi\n";
+    for (setting, expected) in [
+        ("", Some("/boot/legacy.efi")),
+        (r#"default_uki="""#, None),
+        ("default_uki=/boot/current.efi", Some("/boot/current.efi")),
+    ] {
+        let preset = format!("{base}{setting}");
+        let images = preset_images(&preset).unwrap();
+        assert!(parse_images(&preset, Some(CmdlinePolicy::UkiDefaults)).as_ref() == Some(&images));
+        assert!(images.contains(&("/boot/linux.img", Image::Initramfs)));
+        let ukis: Vec<_> = images
+            .into_iter()
+            .filter_map(|(path, kind)| (kind == Image::Uki).then_some(path))
+            .collect();
+        assert_eq!(ukis, expected.into_iter().collect::<Vec<_>>());
+    }
+}
+
 // mkinitcpio passes these arguments to another invocation of itself. Options
 // like -U can redirect the output and --help can succeed without building it.
-fn supported_options(options: &str) -> bool {
+fn supported_options(options: &str, require_default_cmdline: bool) -> bool {
     let mut args = options.split_ascii_whitespace();
     while let Some(arg) = args.next() {
         match arg {
-            "--no-cmdline" | "--no-ukify" | "-v" | "--verbose" => {}
+            "--no-ukify" | "-v" | "--verbose" => {}
+            "--no-cmdline" if !require_default_cmdline => {}
             "--splash" | "--cmdline" | "-S" | "--skiphooks" | "-A" | "--addhooks" => {
-                if args.next().is_none_or(|value| value.starts_with('-')) {
+                let Some(value) = args.next().filter(|value| !value.starts_with('-')) else {
+                    return false;
+                };
+                // Stock fallbacks skip autodetection. Other hook overrides can
+                // drop sd-encrypt even if the main configuration is correct.
+                let fallback = matches!(arg, "-S" | "--skiphooks") && value == "autodetect";
+                if require_default_cmdline && arg != "--splash" && !fallback {
                     return false;
                 }
             }

@@ -17,6 +17,81 @@ pub struct MockEnv {
     pub symlink_paths: RefCell<std::collections::HashMap<String, String>>,
 }
 
+impl MockEnv {
+    pub fn with_mkinitcpio() -> Self {
+        let mut env = Self::default();
+        env.available_commands.insert("mkinitcpio".into());
+        env
+    }
+
+    pub fn with_systemd_boot() -> Self {
+        let env = Self::with_mkinitcpio();
+        crate::kernel::mock_firmware(&env, 0);
+        env.mock_output("/usr/bin/sudo", crate::kernel::inputs::GRUB_LOCATIONS, "");
+        let mut bytes = vec![6, 0, 0, 0];
+        bytes.extend(
+            "systemd-boot 263\0"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        );
+        env.mock_files.borrow_mut().insert(
+            crate::kernel::inputs::LOADER_INFO.into(),
+            String::from_utf8(bytes).unwrap(),
+        );
+        env
+    }
+
+    pub fn mock_output(&self, cmd: &str, args: &[&str], output: &str) {
+        self.command_outputs.borrow_mut().insert(
+            (
+                cmd.into(),
+                args.iter().map(|arg| (*arg).to_owned()).collect(),
+            ),
+            output.into(),
+        );
+    }
+
+    pub fn with_conventional_image() -> Self {
+        let env = Self::with_systemd_boot();
+        env.mock_files.borrow_mut().insert(
+            "/etc/mkinitcpio.d/linux.preset".into(),
+            "ALL_kver=/boot/vmlinuz-linux\nPRESETS=(default)\ndefault_image=/boot/initramfs-linux.img\n".into(),
+        );
+        env
+    }
+
+    pub fn with_uki() -> Self {
+        let mut env = Self::with_systemd_boot();
+        env.available_commands.insert("/usr/bin/bootctl".into());
+        env.mock_output("sudo", &["bootctl", "--print-boot-path"], "/boot");
+        for dir in ["/boot", "/boot/EFI/Linux"] {
+            env.mock_output("sudo", &["/usr/bin/realpath", "-e", "--", dir], dir);
+        }
+        env.mock_dirs
+            .borrow_mut()
+            .insert("/etc/mkinitcpio.d".into());
+        env.command_outputs.borrow_mut().insert(
+            (
+                "/usr/bin/sha256sum".into(),
+                vec!["--".into(), "/etc/kernel/cmdline".into()],
+            ),
+            "a".repeat(64),
+        );
+        env.mock_files.borrow_mut().insert(
+            "/etc/mkinitcpio.d/linux.preset".into(),
+            "ALL_kver=/boot/vmlinuz-linux\nPRESETS=('default')\ndefault_uki=/boot/EFI/Linux/arch-linux.efi\n".into(),
+        );
+        env.command_outputs.borrow_mut().insert(
+            (
+                "sudo".into(),
+                vec!["/usr/bin/bootctl".into(), "--print-stub-path".into()],
+            ),
+            "/boot/EFI/Linux/arch-linux.efi\n".into(),
+        );
+        env
+    }
+}
+
 impl CmdExecutor for MockEnv {
     fn run_cmd(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error> {
         let command = (
@@ -36,6 +111,9 @@ impl CmdExecutor for MockEnv {
             cmd.to_string(),
             args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>(),
         );
+        if self.failing_commands.borrow().contains(&key) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
         self.command_outputs
             .borrow()
             .get(&key)
