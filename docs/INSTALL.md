@@ -35,7 +35,7 @@ does not match the embedded commit, bootstrap asks before using that checkout:
 ```bash
 cd ~
 curl --fail --location --remote-name \
-  https://github.com/Mccalabrese/Genoa/releases/latest/download/bootstrap.sh
+  https://github.com/genoa-linux/Genoa/releases/latest/download/bootstrap.sh
 chmod +x bootstrap.sh
 ./bootstrap.sh
 ```
@@ -50,7 +50,7 @@ bootstrap asset's signing key. The embedded commit check detects a tag that
 now resolves to a different commit, but it does not authenticate the asset
 itself. For a release candidate, use its explicit tag asset URL instead, for
 example
-`https://github.com/Mccalabrese/Genoa/releases/download/genoa-vX.Y.Z-rcN/bootstrap.sh`.
+`https://github.com/genoa-linux/Genoa/releases/download/genoa-vX.Y.Z-rcN/bootstrap.sh`.
 
 Graphics changes can require a reboot. If the installer asks for one during a
 normal installation, reboot and re-run `cd ~ && ./bootstrap.sh` to continue;
@@ -68,7 +68,7 @@ To begin the install on the first pass:
     set -e
     # Select the exact release before running.
     TAG="genoa-vX.Y.Z"
-    REPO_URL="https://github.com/Mccalabrese/Genoa.git"
+    REPO_URL="https://github.com/genoa-linux/Genoa.git"
     EXPECTED_FINGERPRINT="744CD469098D940E32A519F44E957FACF379B7A8"
     if [[ ! "$TAG" =~ ^genoa-v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
         echo "Invalid Genoa release tag: $TAG" >&2

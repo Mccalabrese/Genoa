@@ -1,6 +1,6 @@
 # Genoa website
 
-Astro and Starlight publish the site at [mccalabrese.github.io/Genoa/](https://mccalabrese.github.io/Genoa/).
+Astro and Starlight publish the site at [genoa-linux.github.io/Genoa/](https://genoa-linux.github.io/Genoa/).
 
 ## Local development
 
@@ -26,12 +26,12 @@ Open the preview URL with `/Genoa/` appended. For live editing, run `npm run dev
 
 ## Publishing
 
-In [Settings → Pages](https://github.com/Mccalabrese/Genoa/settings/pages), set **Build and deployment → Source** to **GitHub Actions**. Branch publishing can overwrite the Astro site with the root README on any push to main.
+In [Settings → Pages](https://github.com/genoa-linux/Genoa/settings/pages), set **Build and deployment → Source** to **GitHub Actions**. Branch publishing can overwrite the Astro site with the root README on any push to main.
 
-[Deploy Website](https://github.com/Mccalabrese/Genoa/actions/workflows/deploy-site.yml) checks the publishing source and deploys the built site when website inputs change on main. After changing the Pages setting, run the workflow on main or merge the website PR. Verify that the project root shows the desktop gallery and that About contains the README.
+[Deploy Website](https://github.com/genoa-linux/Genoa/actions/workflows/deploy-site.yml) checks the publishing source and deploys the built site when website inputs change on main. After changing the Pages setting, run the workflow on main or merge the website PR. Verify that the project root shows the desktop gallery and that About contains the README.
 
 ### Google Search favicon
 
-[Google uses one favicon per hostname](https://developers.google.com/search/docs/appearance/favicon-in-search). The project publishes its logo at `/Genoa/favicon.png`. To use it across `mccalabrese.github.io`, the [account Pages site](https://docs.github.com/en/pages/getting-started-with-github-pages/what-is-github-pages#types-of-github-pages-sites) must also declare it on its homepage.
+[Google uses one favicon per hostname](https://developers.google.com/search/docs/appearance/favicon-in-search). The project publishes its logo at `/Genoa/favicon.png`. To use it across `genoa-linux.github.io`, the [organization Pages site](https://docs.github.com/en/pages/getting-started-with-github-pages/what-is-github-pages#types-of-github-pages-sites) must also declare it on its homepage.
 
-After deploying Genoa, the account owner can publish [this example homepage](github-pages-root/index.html) from the separate `Mccalabrese.github.io` repository. If a homepage already exists, add just its icon link. Verify that both the root page and the PNG load publicly, then request a recrawl of the root URL in Search Console. The project stays at `/Genoa/`.
+After deploying Genoa, an organization owner can publish [this example homepage](github-pages-root/index.html) from the separate `genoa-linux.github.io` repository. If a homepage already exists, add just its icon link. Verify that both the root page and the PNG load publicly, then request a recrawl of the root URL in Search Console. The project stays at `/Genoa/`.

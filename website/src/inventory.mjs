@@ -24,7 +24,7 @@ export function inventory(root) {
         files: cargo ? [...bins.keys()] : services,
         name: cargo?.package.name,
         description: cargo?.package.description,
-        href: `https://github.com/Mccalabrese/Genoa/tree/main/sysScripts/${encodeURIComponent(id)}`,
+        href: `https://github.com/genoa-linux/Genoa/tree/main/sysScripts/${encodeURIComponent(id)}`,
       }];
     });
 }

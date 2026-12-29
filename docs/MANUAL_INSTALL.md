@@ -179,7 +179,7 @@ The release URL and checksum are defined in `sysScripts/install-wizard/src/updat
 ```bash
 mkdir -p "$HOME/.cache/genoa"
 cd "$HOME/.cache/genoa"
-curl --fail --location --retry 3 --retry-delay 2 --proto '=https' --tlsv1.2 --output clepsydre-git-r.head-2-x86_64.pkg.tar.zst https://github.com/Mccalabrese/Genoa/releases/download/v0.2.0/clepsydre-git-r.head-2-x86_64.pkg.tar.zst
+curl --fail --location --retry 3 --retry-delay 2 --proto '=https' --tlsv1.2 --output clepsydre-git-r.head-2-x86_64.pkg.tar.zst https://github.com/genoa-linux/Genoa/releases/download/v0.2.0/clepsydre-git-r.head-2-x86_64.pkg.tar.zst
 printf '%s  %s\n' 3676fbf63c049f0989486ac586c803907682d2cd5f7141c93ce5a81e2d4fec4f "$HOME/.cache/genoa/clepsydre-git-r.head-2-x86_64.pkg.tar.zst" > clepsydre-git-r.head-2-x86_64.pkg.tar.zst.sha256
 sha256sum --check clepsydre-git-r.head-2-x86_64.pkg.tar.zst.sha256
 sudo pacman -U --needed --noconfirm "$HOME/.cache/genoa/clepsydre-git-r.head-2-x86_64.pkg.tar.zst"

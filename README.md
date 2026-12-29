@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/Mccalabrese/Genoa/main/logo.svg" width="200" height="200" alt="Genoa logo">
+  <img src="https://raw.githubusercontent.com/genoa-linux/Genoa/main/logo.svg" width="200" height="200" alt="Genoa logo">
 </p>
 
 <h1 align="center">Genoa</h1>
@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Mccalabrese/Genoa/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License"></a>
+  <a href="https://github.com/genoa-linux/Genoa/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License"></a>
   <a href="https://archlinux.org/"><img src="https://img.shields.io/badge/Arch%20Linux-1793D1?logo=arch-linux&logoColor=white" alt="Arch Linux"></a>
   <a href="https://wayland.freedesktop.org/"><img src="https://img.shields.io/badge/Wayland-34BE5B?logo=wayland&logoColor=white" alt="Wayland"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-000000?logo=rust&logoColor=white" alt="Rust"></a>
@@ -38,7 +38,7 @@ you can often read your files and change what starts at login.
 Read the [threat model](docs/THREAT_MODEL.md) for current protections and
 [which features send or store data](docs/THREAT_MODEL.md#privacy-and-data-use).
 See the [security policy](SECURITY.md) or
-[report a vulnerability privately](https://github.com/Mccalabrese/Genoa/security/advisories/new).
+[report a vulnerability privately](https://github.com/genoa-linux/Genoa/security/advisories/new).
 
 > Genoa makes real system changes and is actively developed. Read the
 > [hardware guide](docs/HARDWARE.md) and [manual installation guide](docs/MANUAL_INSTALL.md)
@@ -110,7 +110,7 @@ exists at a different commit, bootstrap asks before using it:
 ```bash
 cd ~
 curl --fail --location --remote-name \
-  https://github.com/Mccalabrese/Genoa/releases/latest/download/bootstrap.sh
+  https://github.com/genoa-linux/Genoa/releases/latest/download/bootstrap.sh
 chmod +x bootstrap.sh
 ./bootstrap.sh
 ```
@@ -123,7 +123,7 @@ verification step for the downloaded bootstrap asset. It follows the stable
 release selected by GitHub and checks the fetched source against the commit
 embedded in that asset; release candidates use their explicit tag asset URL
 instead. For an RC, use
-`https://github.com/Mccalabrese/Genoa/releases/download/genoa-vX.Y.Z-rcN/bootstrap.sh`.
+`https://github.com/genoa-linux/Genoa/releases/download/genoa-vX.Y.Z-rcN/bootstrap.sh`.
 
 ### Verified installation
 
@@ -138,7 +138,7 @@ To begin the install on the first pass, run the following command:
     set -e
     # Select the exact release before running.
     TAG="genoa-vX.Y.Z"
-    REPO_URL="https://github.com/Mccalabrese/Genoa.git"
+    REPO_URL="https://github.com/genoa-linux/Genoa.git"
     EXPECTED_FINGERPRINT="744CD469098D940E32A519F44E957FACF379B7A8"
     if [[ ! "$TAG" =~ ^genoa-v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
         echo "Invalid Genoa release tag: $TAG" >&2

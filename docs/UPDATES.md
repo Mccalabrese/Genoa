@@ -54,7 +54,19 @@ verification keyring. It does not download a key or alter the user's normal
 GPG keyring.
 
 Keep your workspace available. The updater reads its Git `origin` URL to
-find releases, then checks signatures against the pinned key.
+find releases, then checks signatures against the pinned key. If your checkout
+still points at the former personal repository, you can update the remote
+directly. Run `git remote -v` in the checkout first. Keep a custom fork or
+mirror if you intentionally use it.
+
+```bash
+# For an HTTPS checkout
+git remote set-url origin https://github.com/genoa-linux/Genoa.git
+
+# Or for an SSH checkout
+git remote set-url origin git@github.com:genoa-linux/Genoa.git
+```
+
 The refresh can update recognized startup, idle and lock commands in linked
 files, including links into your checkout. Keep your edits outside generated
 fragments. See [Required Config Changes](CONFIG_CHANGES.md) for manual steps

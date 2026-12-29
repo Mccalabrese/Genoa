@@ -7,7 +7,7 @@ const policy = source
   .replace(/^# (.+)\r?\n/, `---
 title: "$1"
 description: "Report vulnerabilities privately and verify Genoa’s release signing key."
-editUrl: "https://github.com/Mccalabrese/Genoa/edit/main/SECURITY.md"
+editUrl: "https://github.com/genoa-linux/Genoa/edit/main/SECURITY.md"
 ---\n`)
   .replaceAll('(docs/INSTALL.md', '(/Genoa/start/install/')
   .replaceAll('(docs/UPDATES.md', '(/Genoa/reference/updates/')
