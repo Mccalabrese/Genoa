@@ -45,7 +45,7 @@ export default defineConfig({
         Hero: './src/components/Hero.astro',
       },
       description:
-        'Set up and maintain an Arch Linux desktop with signed Genoa updates, session locking and configurable Niri and Sway integration.',
+        'Genoa sets up Niri, Sway and GNOME on Arch Linux. All three Wayland sessions share one user profile, GNOME applications and calendar data. Genoa provides signed updates and session locking.',
       customCss: ['./src/styles/custom.css'],
       social: [
         { icon: 'github', label: 'GitHub', href: 'https://github.com/genoa-linux/Genoa' },

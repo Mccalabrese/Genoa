@@ -3,10 +3,10 @@
 </p>
 
 <h1 align="center">Genoa</h1>
-<h2 align="center">Lean, security-conscious tooling for a maintainable Arch Linux desktop</h2>
+<h2 align="center">Niri, Sway and GNOME on one Arch Linux installation</h2>
 
 <p align="center">
-  <strong>Niri · Sway · GNOME · Wayland · Rust</strong>
+  <strong>Wayland · Rust · Signed releases</strong>
 </p>
 
 <p align="center">
@@ -18,10 +18,43 @@
 
 <!-- Genoa website content starts here -->
 
-Genoa adds Niri, Sway and GNOME to an existing Arch Linux installation. Its
-Rust tools handle everyday tasks such as locking your session, managing power
-and updating packages. `sys-update` verifies signed Genoa releases and stages
-them separately from your editable `~/Genoa` checkout.
+Genoa gives you three Wayland sessions on Arch Linux. Choose **Niri** for
+coding, **Sway** for a minimal setup on battery, or **GNOME** for video editing
+and calls. Sign back in with the same account to keep your files, applications
+and calendar appointments.
+
+Genoa’s Rust tools handle session locking, power management and updates.
+`sys-update` verifies signed Genoa releases and stages them separately from
+your editable `~/Genoa` checkout.
+
+[Explore the desktop sessions](https://genoa-linux.github.io/Genoa/#desktops)
+or [read the installation guide](docs/INSTALL.md).
+
+## Why three sessions?
+
+Niri’s scrollable tiling lets us keep an editor, a terminal and documentation
+side by side. That same layout can get in the way during a Zoom or Microsoft
+Teams call when a new chat window squeezes the screen share. In GNOME we
+can move the chat aside. When editing video, we can position a detached
+preview wherever we want without resizing the timeline.
+
+We keep Sway deliberately lean for battery use. Its default Waybar skips
+the live CPU and memory readings. On supported hybrid NVIDIA laptops,
+Genoa can run Sway on the integrated GPU. Actual power use depends on
+hardware and workload.
+
+### Why we share GNOME services
+
+All three sessions use the same home directory. In Niri and Sway, Genoa’s
+sidebar reads appointments from Evolution Data Server (EDS) and opens events
+in GNOME Calendar. Both tiling sessions use GNOME Calculator and start
+GNOME’s date and time service. Genoa’s weather tool talks to GeoClue over
+D-Bus. We can reuse these components without starting GNOME Shell in either
+tiling session.
+
+GNOME’s long history in enterprise Linux, including
+[Red Hat Enterprise Linux](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/getting_started_with_the_gnome_desktop_environment/),
+weighed heavily in our decision. So did our familiarity with the project.
 
 ## Our goals
 
