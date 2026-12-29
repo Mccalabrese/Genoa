@@ -1137,45 +1137,77 @@ pub fn link_dotfiles_and_copy_resources(
     Ok(())
 }
 
-/// Surgical rewrite of Genoa-owned Waybar commands in ModulesCustom.
+const WAYBAR_DRAWER_INCLUDE: &str = "$HOME/.config/genoa/waybar-drawer.jsonc";
+const WAYBAR_USER_MODULES_INCLUDE: &str = "$HOME/.config/waybar/UserModules";
+const LEGACY_DRAWER_GROUP_LINE: &str = "      \"group/apps\"";
+const GENOA_DRAWER_GROUP_LINE: &str = "      \"group/genoa-apps\"";
+
+/// Surgical rewrite of known Genoa-owned Waybar integration.
 ///
 /// Users are free to keep their own modules and commands. These replacements
-/// are deliberately limited to the exact legacy command values Genoa shipped.
+/// are deliberately limited to exact legacy values and the shipped config layout.
 pub fn patch_waybar_known_genoa_commands(sys: &impl CmdExecutor, home: &Path) {
     let modules_path = home.join(".config/waybar/ModulesCustom");
-    let Ok(content) = sys.read_file_to_string(&modules_path) else {
-        return;
-    };
+    if let Ok(content) = sys.read_file_to_string(&modules_path) {
+        let mut updated = content.clone();
+        let mut changed = false;
+        if let Some(patched) = update_sidebar_toggle_path(&updated) {
+            updated = patched;
+            changed = true;
+        }
+        if let Some(patched) = update_waybar_lock_command(&updated) {
+            updated = patched;
+            changed = true;
+        }
+        if changed && let Some(modules_path_str) = modules_path.to_str() {
+            match sys.write_string_to_file(modules_path_str, &updated) {
+                Ok(()) => println!(
+                    "   ✅ Updated known Genoa Waybar commands in {}",
+                    modules_path.display()
+                ),
+                Err(e) => eprintln!(
+                    "   ⚠️ Failed to update Waybar sidebar_toggle path in {}: {}",
+                    modules_path.display(),
+                    e
+                ),
+            }
+        }
+    }
 
-    let mut updated = content.clone();
-    let mut changed = false;
-    if let Some(patched) = update_sidebar_toggle_path(&updated) {
-        updated = patched;
-        changed = true;
+    for config in ["niriConfig.jsonc", "swayConfig.jsonc"] {
+        let path = home.join(".config/waybar").join(config);
+        let Ok(content) = sys.read_file_to_string(&path) else {
+            continue;
+        };
+        let Some(updated) = migrate_waybar_app_drawer(&content) else {
+            continue;
+        };
+        let Some(path) = path.to_str() else {
+            continue;
+        };
+        if let Err(error) = sys.write_string_to_file(path, &updated) {
+            eprintln!("   ⚠️ Failed to enable the Genoa app drawer: {error}");
+        }
     }
-    if let Some(patched) = update_waybar_lock_command(&updated) {
-        updated = patched;
-        changed = true;
-    }
-    if !changed {
-        return;
-    }
+}
 
-    let Some(modules_path_str) = modules_path.to_str() else {
-        return;
-    };
-
-    match sys.write_string_to_file(modules_path_str, &updated) {
-        Ok(()) => println!(
-            "   ✅ Updated known Genoa Waybar commands in {}",
-            modules_path.display()
-        ),
-        Err(e) => eprintln!(
-            "   ⚠️ Failed to update Waybar sidebar_toggle path in {}: {}",
-            modules_path.display(),
-            e
-        ),
+fn add_waybar_drawer_include(content: &str) -> Option<String> {
+    if content.contains(WAYBAR_DRAWER_INCLUDE) {
+        return None;
     }
+    let user_modules = format!("\"{WAYBAR_USER_MODULES_INCLUDE}\"");
+    let insertion = format!("\"{WAYBAR_DRAWER_INCLUDE}\",\n      {user_modules}");
+    content
+        .contains(&user_modules)
+        .then(|| content.replacen(&user_modules, &insertion, 1))
+}
+
+fn migrate_waybar_app_drawer(content: &str) -> Option<String> {
+    let mut updated = add_waybar_drawer_include(content).unwrap_or_else(|| content.to_string());
+    if updated.contains(LEGACY_DRAWER_GROUP_LINE) {
+        updated = updated.replacen(LEGACY_DRAWER_GROUP_LINE, GENOA_DRAWER_GROUP_LINE, 1);
+    }
+    (updated != content).then_some(updated)
 }
 
 fn update_waybar_lock_command(content: &str) -> Option<String> {
@@ -1891,6 +1923,36 @@ url = https://location.services.mozilla.com/v1/geolocate
 "#;
 
         assert!(update_waybar_lock_command(original).is_none());
+    }
+
+    #[test]
+    fn app_drawer_migration_preserves_user_modules() {
+        let original = r#"{
+  "include": [
+      "$HOME/.config/waybar/ModulesGroups",
+      "$HOME/.config/waybar/UserModules"
+  ],
+  "modules-left": [
+      "group/apps"
+  ]
+}
+"#;
+
+        let updated = migrate_waybar_app_drawer(original).expect("no update");
+        assert!(updated.contains(WAYBAR_DRAWER_INCLUDE));
+        assert!(updated.contains(WAYBAR_USER_MODULES_INCLUDE));
+        assert!(updated.contains("\"group/genoa-apps\""));
+        assert!(migrate_waybar_app_drawer(&updated).is_none());
+    }
+
+    #[test]
+    fn app_drawer_migration_leaves_custom_layouts_alone() {
+        let custom = r#"{
+  "modules-left": ["group/apps"]
+}
+"#;
+
+        assert!(migrate_waybar_app_drawer(custom).is_none());
     }
 
     #[test]

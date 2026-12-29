@@ -8,7 +8,9 @@
 
 mod settings;
 
-use genoa_settings::managed_config::render_managed_compositor_config;
+use genoa_settings::{
+    drawer::ensure_waybar_fragment, managed_config::render_managed_compositor_config,
+};
 use gtk4::prelude::*;
 use gtk4::{Align, Application, ApplicationWindow, Box as GtkBox, Button, Label, Orientation};
 
@@ -17,6 +19,10 @@ fn main() {
     if arguments.as_slice() == ["--render-managed-config"] {
         if let Err(error) = render_managed_compositor_config() {
             eprintln!("genoa-settings: could not render managed compositor config: {error}");
+            std::process::exit(1);
+        }
+        if let Err(error) = ensure_waybar_fragment() {
+            eprintln!("genoa-settings: could not render the app drawer: {error}");
             std::process::exit(1);
         }
         return;

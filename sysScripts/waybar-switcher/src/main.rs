@@ -15,6 +15,9 @@ use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
+const DRAWER_FRAGMENT_INCLUDE: &str = "$HOME/.config/genoa/waybar-drawer.jsonc";
+const USER_MODULES_INCLUDE: &str = "$HOME/.config/waybar/UserModules";
+
 /// Expands the tilde (`~`) in file paths to the user's home directory.
 /// Rust's standard library `Path` does not handle shell expansions automatically.
 fn expand_path(path: &str) -> PathBuf {
@@ -85,6 +88,21 @@ fn get_compositor() -> Option<String> {
     }
     None
 }
+
+fn render_active_config(source: &str) -> String {
+    let drawer_include = format!("\"{DRAWER_FRAGMENT_INCLUDE}\"");
+    let user_modules_include = format!("\"{USER_MODULES_INCLUDE}\"");
+    let mut rendered = source.to_string();
+    if !rendered.contains(&drawer_include) {
+        let replacement = format!("{drawer_include},\n      {user_modules_include}");
+        rendered = rendered.replacen(&user_modules_include, &replacement, 1);
+    }
+    if rendered.contains(&drawer_include) {
+        rendered = rendered.replacen("\"group/apps\"", "\"group/genoa-apps\"", 1);
+    }
+    rendered
+}
+
 fn main() -> Result<()> {
     // 1. Load User Preferences
     let global_config = load_config()?;
@@ -111,11 +129,13 @@ fn main() -> Result<()> {
         source_path, target_path
     );
 
-    // 4. Overwrite Active Configuration
-    // We overwrite the target file rather than symlinking to avoid issues
-    // where file watchers might track the link target instead of the link itself.
-    fs::copy(&source_path, &target_path)
-        .with_context(|| format!("Failed to copy {:?} to {:?}", source_path, target_path))?;
+    // 4. Render the active configuration
+    // The source remains personal configuration. The managed drawer include is
+    // added only to the temporary active copy Waybar reads.
+    let source = fs::read_to_string(&source_path)
+        .with_context(|| format!("Failed to read {:?}", source_path))?;
+    fs::write(&target_path, render_active_config(&source))
+        .with_context(|| format!("Failed to write {:?}", target_path))?;
 
     // 5. Restart Waybar Process
     println!("Restarting Waybar...");
@@ -133,4 +153,27 @@ fn main() -> Result<()> {
 
     println!("Waybar restarted successfully.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DRAWER_FRAGMENT_INCLUDE, USER_MODULES_INCLUDE, render_active_config};
+
+    #[test]
+    fn active_config_adds_the_drawer_before_user_modules() {
+        let source = format!(
+            "{{\n  \"include\": [\n      \"$HOME/.config/waybar/ModulesGroups\",\n      \"{USER_MODULES_INCLUDE}\"\n  ],\n  \"modules-left\": [\"group/apps\"]\n}}"
+        );
+
+        let rendered = render_active_config(&source);
+        assert!(rendered.contains(DRAWER_FRAGMENT_INCLUDE));
+        assert!(rendered.contains("\"group/genoa-apps\""));
+        assert_eq!(rendered.matches(DRAWER_FRAGMENT_INCLUDE).count(), 1);
+    }
+
+    #[test]
+    fn active_config_leaves_an_unrelated_layout_alone() {
+        let source = "{\n  \"modules-left\": [\"group/apps\"]\n}";
+        assert_eq!(render_active_config(source), source);
+    }
 }
