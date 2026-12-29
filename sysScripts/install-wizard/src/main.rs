@@ -499,8 +499,8 @@ fn main() {
         eprintln!("   ❌ Failed to migrate the initramfs configuration: {e}");
         std::process::exit(1);
     }
-    if let Err(e) = graphics::resume_turing_upgrade(&live_sys, kernel_flavor) {
-        eprintln!("   ❌ Could not resume the Turing package upgrade: {e}");
+    if let Err(e) = graphics::resume_driver_upgrade(&live_sys, kernel_flavor) {
+        eprintln!("   ❌ Could not resume NVIDIA setup: {e}");
         std::process::exit(1);
     }
 
