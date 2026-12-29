@@ -1,11 +1,13 @@
 # Required Config Changes
 
-Genoa's updater deliberately does not overwrite user-owned dotfiles. It updates
-the verified runtime tools and their known, managed integration; personal
-configuration remains intact unless the user has explicitly adopted a
-Genoa-managed compositor snippet. The GTKLock retirement below is a narrow
-exception: it rewrites only Genoa's former, known lock commands, and leaves
-GTKLock installed if it finds a custom active command it cannot safely migrate.
+Genoa stages signed releases separately from your checkout. During a refresh,
+the installer can migrate known startup, idle and lock commands in linked
+files. This includes replacing recognized Niri and Sway integration with a
+managed include. Keep your customizations outside generated fragments.
+
+Genoa Settings previews and backs up changes when you add or remove an
+include. After switching to manual configuration, check that your session
+locks on idle and before suspend.
 
 This guide records important changes. It is not an exhaustive changelog; the configs in this repository are always the complete, current examples.
 

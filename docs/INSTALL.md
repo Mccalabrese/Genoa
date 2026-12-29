@@ -6,13 +6,21 @@ decisions that need an explicit confirmation. Reproducing that work as a long
 list of `sed`, `rm`, and driver commands is both less safe and quickly becomes
 stale.
 
+Before you install, review [what Genoa stores and sends](THREAT_MODEL.md#privacy-and-data-use).
+For example, the installer can enable location services, and the managed Niri
+and Sway sessions keep a history of copied text and images. To check the
+source signature before running any Genoa code, use the
+[verified installation](#verified-installation).
+
 ## Normal installation
 
-For automatic kernel, boot image and NVIDIA driver setup, start from Arch
+**Boot requirements on the development branch.** For automatic kernel,
+boot image and NVIDIA driver setup, start from Arch
 booted with **systemd-boot and mkinitcpio**. If the wizard cannot confirm
 that setup, it leaves those steps to you and continues with desktop setup.
 It never installs a replacement bootloader. See the
-[boot checks](MANUAL_INSTALL.md#3-review-initramfs-and-kernel-choices).
+[boot checks](MANUAL_INSTALL.md#3-review-initramfs-and-kernel-choices)
+and [how these differ from 0.4.6](THREAT_MODEL.md#boot-and-recovery).
 
 Start from a basic, networked Arch Linux installation and run this as a normal
 user, not root. This downloads the bootstrap asset from Genoa's current stable
@@ -175,8 +183,8 @@ catalogue and should not contain AUR package names.
 
 Use `sys-update` from the desktop or terminal. It updates Pacman packages,
 uses Yay only when Yay is already installed, checks for firmware updates, and
-offers newer verified Genoa releases. It does not overwrite `~/Genoa` or
-personal compositor configuration.
+offers verified Genoa releases. It stages them outside `~/Genoa`. A refresh
+can migrate recognized startup and lock commands in linked configuration files.
 
 See [Updates, packages, and firmware](UPDATES.md) for the exact order,
 confirmation points, and signed-release model.

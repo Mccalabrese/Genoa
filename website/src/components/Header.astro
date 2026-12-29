@@ -8,6 +8,7 @@ import { Menu, X } from '@lucide/astro';
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 const links = [
   ['Desktops', '#desktops'],
+  ['Goals', '#goals'],
   ['Tools', '#tools'],
   ['Docs', '#docs'],
   ['Contribute', `${base}/contributing/`],
@@ -79,7 +80,7 @@ const links = [
   .utilities :global(button[data-open-modal] svg) { font-size: 1.28rem; }
   .utilities :global(button[data-open-modal] :is(kbd, span)) { display: none; }
   button { display: none; border: 0; padding: .4rem; background: none; color: inherit; }
-  @media (max-width: 48rem) {
+  @media (max-width: 57rem) {
     .home-nav { gap: .5rem; }
     nav {
       display: none;

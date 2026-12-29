@@ -1,5 +1,5 @@
 ---
-import { ArrowRight, ArrowUpRight, BookOpen, Cpu, RefreshCw, Terminal, GitPullRequest, Laptop } from '@lucide/astro';
+import { ArrowRight, ArrowUpRight, BookOpen, Cpu, RefreshCw, Terminal, GitPullRequest, Laptop, ShieldCheck, Lock } from '@lucide/astro';
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 const guides = [
   ['New to Arch Linux', 'start/new-to-arch', BookOpen],
@@ -7,6 +7,8 @@ const guides = [
   ['Manual installation', 'reference/manual-install', Terminal],
   ['Hardware and graphics', 'reference/hardware', Cpu],
   ['Updates and releases', 'reference/updates', RefreshCw],
+  ['Privacy and threat model', 'reference/threat-model', ShieldCheck],
+  ['Security policy and reporting', 'security', Lock],
   ['Contribute to Genoa', 'contributing', GitPullRequest],
 ] as const;
 ---
@@ -29,6 +31,9 @@ const guides = [
     <a href={`${base}/about/`}>About</a>
     <a href={`${base}/about/#support-the-project`}>Support the project</a>
     <a href="https://github.com/Mccalabrese/Genoa">GitHub <ArrowUpRight size={16} /></a>
+    <a href="https://x.com/GenoaLinux">X <ArrowUpRight size={16} /></a>
+    <a href="https://discord.gg/nF6uqfTYYw">Discord <ArrowUpRight size={16} /></a>
+    <a href="https://www.reddit.com/r/GenoaLinux/">Reddit <ArrowUpRight size={16} /></a>
   </footer>
 </div>
 
