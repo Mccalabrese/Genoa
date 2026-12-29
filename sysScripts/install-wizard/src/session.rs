@@ -1,3 +1,4 @@
+mod migration;
 mod quiet;
 use crate::CmdExecutor;
 use crate::kernel::inputs::CMDLINE as KERNEL_CMDLINE_PATH;
@@ -85,6 +86,7 @@ struct LuksCommandLineMigration {
     updated: String,
 }
 
+#[derive(PartialEq, Eq)]
 enum LegacyLuksDevice<'a> {
     Uuid(&'a str),
     PartUuid(&'a str),
@@ -272,150 +274,46 @@ fn sanitize_mkinitcpio(sys: &impl CmdExecutor) -> std::io::Result<()> {
 pub fn migrate_mkinitcpio_to_systemd_initramfs(
     sys: &impl CmdExecutor,
 ) -> Result<(), std::io::Error> {
+    let pending = migration::pending(sys)?;
     if !crate::kernel::inputs::manages_boot(sys) {
+        if pending {
+            return Err(migration::manual_recovery());
+        }
         eprintln!(
             "   ⚠️  Couldn't confirm systemd-boot and mkinitcpio. Leaving kernel and boot configuration to you."
         );
         return Ok(());
     }
-    let config_path = Path::new(MKINITCPIO_CONFIG_PATH);
-    if !sys.is_regular_file(config_path)? || !mkinitcpio_uses_unambiguous_main_config(sys)? {
+    let path = Path::new(MKINITCPIO_CONFIG_PATH);
+    if !sys.is_regular_file(path)? || !mkinitcpio_uses_unambiguous_main_config(sys)? {
+        if pending {
+            return Err(migration::manual_recovery());
+        }
         return acknowledge_manual_initramfs_review();
     }
+    if pending {
+        return migration::resume(sys);
+    }
     sanitize_mkinitcpio(sys)?;
-    let contents = sys.read_file_to_string(config_path)?;
+    let contents = sys.read_file_to_string(path)?;
     match inspect_systemd_hook_migration(&contents) {
         SystemdHookMigration::AlreadyConfigured => Ok(()),
         SystemdHookMigration::NeedsManualReview => acknowledge_manual_initramfs_review(),
         SystemdHookMigration::Upgrade {
-            config: updated_config,
+            config,
             migrates_luks_command_line,
         } => {
-            let luks_command_line = if migrates_luks_command_line {
-                match standard_luks_command_line_migration(sys)? {
-                    Some(migration) => Some(migration),
-                    None => return acknowledge_manual_initramfs_review(),
-                }
+            let luks = if migrates_luks_command_line {
+                let Some(plan) = standard_luks_command_line_migration(sys)? else {
+                    return acknowledge_manual_initramfs_review();
+                };
+                Some(plan)
             } else {
                 None
             };
-
-            if luks_command_line.is_some() {
-                println!(
-                    "   🔐 Moving the standard LUKS root configuration to systemd's sd-encrypt format..."
-                );
-            }
-
-            // Confirm the installed mkinitcpio actually provides both systemd
-            // hooks before changing the source configuration.
-            let required_hooks: &[&str] = if luks_command_line.is_some() {
-                &["systemd", "sd-vconsole", "sd-encrypt"]
-            } else {
-                &["systemd", "sd-vconsole"]
-            };
-            for hook in required_hooks {
-                sys.command_output("mkinitcpio", &["-H", hook])
-                    .map_err(|error| {
-                        std::io::Error::other(format!(
-                            "mkinitcpio does not support the required '{hook}' hook: {error}"
-                        ))
-                    })?;
-            }
-
-            println!("   🔄 Moving the standard initramfs layout to systemd...");
-            sys.create_root_dir_all(Path::new("/etc/genoa/migrations"))?;
-            sys.install_string_to_root_file(
-                Path::new(MKINITCPIO_MIGRATION_BACKUP_PATH),
-                &contents,
-                "600",
-            )?;
-
-            if let Some(migration) = &luks_command_line {
-                sys.install_string_to_root_file(
-                    Path::new(LUKS_CMDLINE_MIGRATION_BACKUP_PATH),
-                    &migration.original,
-                    "600",
-                )?;
-            }
-
-            sys.install_string_to_root_file(config_path, &updated_config, "644")?;
-            if let Some(migration) = &luks_command_line
-                && let Err(error) = sys.install_string_to_root_file(
-                    Path::new(KERNEL_CMDLINE_PATH),
-                    &migration.updated,
-                    "644",
-                )
-            {
-                let _ = sys.install_string_to_root_file(config_path, &contents, "644");
-                return Err(std::io::Error::other(format!(
-                    "could not update the standard LUKS kernel command line; /etc/mkinitcpio.conf was restored: {error}"
-                )));
-            }
-
-            if let Err(build_error) = crate::kernel::rebuild_all(sys) {
-                return Err(recover_hook_migration(
-                    sys,
-                    &contents,
-                    luks_command_line.as_ref(),
-                    build_error,
-                ));
-            }
-
-            println!("   ✅ Systemd initramfs ready.");
-            Ok(())
+            migration::apply(sys, &contents, &config, luks.as_ref(), false)
         }
     }
-}
-
-fn recover_hook_migration(
-    sys: &impl CmdExecutor,
-    original: &str,
-    luks: Option<&LuksCommandLineMigration>,
-    failure: crate::kernel::RebuildError,
-) -> std::io::Error {
-    use crate::kernel::RecoveryState;
-    use std::io::Error;
-
-    if failure.recovery == RecoveryState::RecoveryFailed {
-        let mut backups = MKINITCPIO_MIGRATION_BACKUP_PATH.to_owned();
-        if luks.is_some() {
-            backups.push_str(&format!(" and {LUKS_CMDLINE_MIGRATION_BACKUP_PATH}"));
-        }
-        return Error::other(format!(
-            "{failure} Automatic recovery stopped. Original configuration saved at {backups}."
-        ));
-    }
-
-    let mut errors = Vec::new();
-    for (path, contents) in [
-        (MKINITCPIO_CONFIG_PATH, Some(original)),
-        (
-            KERNEL_CMDLINE_PATH,
-            luks.map(|migration| migration.original.as_str()),
-        ),
-    ] {
-        if let Some(contents) = contents
-            && let Err(error) = sys.install_string_to_root_file(Path::new(path), contents, "644")
-        {
-            errors.push(format!("Could not restore {path}: {error}"));
-        }
-    }
-    if !errors.is_empty() {
-        return Error::other(format!(
-            "{failure}. {} Do not reboot until repaired.",
-            errors.join(" ")
-        ));
-    }
-    if failure.recovery == RecoveryState::RebuildRequired
-        && let Err(retry) = crate::kernel::rebuild_all(sys)
-    {
-        return Error::other(format!(
-            "The migration failed ({failure}). Original configuration restored, but rebuilding the original initramfs failed: {retry}. Do not reboot until repaired."
-        ));
-    }
-    Error::other(format!(
-        "The migration failed ({failure}). Original configuration restored."
-    ))
 }
 
 /// Only migrate when every generated image is known to read the main config.
@@ -425,12 +323,9 @@ pub(crate) fn mkinitcpio_uses_unambiguous_main_config(
     sys: &impl CmdExecutor,
 ) -> Result<bool, std::io::Error> {
     let drop_in_directory = Path::new(MKINITCPIO_DROP_IN_DIRECTORY);
-    if sys.is_symlink(drop_in_directory) {
-        return Ok(false);
-    }
-    if sys.path_exists(drop_in_directory)
-        && (!sys.path_is_dir(drop_in_directory)
-            || !sys.list_dir_file_names(drop_in_directory)?.is_empty())
+    if sys.is_symlink(drop_in_directory)
+        || (sys.directory_present(drop_in_directory)?
+            && !sys.list_dir_file_names(drop_in_directory)?.is_empty())
     {
         return Ok(false);
     }
@@ -439,18 +334,19 @@ pub(crate) fn mkinitcpio_uses_unambiguous_main_config(
     if sys.is_symlink(preset_directory) {
         return Ok(false);
     }
-    if !sys.path_exists(preset_directory) {
+    if !sys.directory_present(preset_directory)? {
         return Ok(true);
-    }
-    if !sys.path_is_dir(preset_directory) {
-        return Ok(false);
     }
 
     for preset_name in sys.list_dir_file_names(preset_directory)? {
         if !preset_name.ends_with(".preset") {
             continue;
         }
-        let preset = sys.read_file_to_string(&preset_directory.join(preset_name))?;
+        let path = preset_directory.join(preset_name);
+        if !sys.is_regular_file(&path)? {
+            return Ok(false);
+        }
+        let preset = sys.read_file_to_string(&path)?;
         if preset_has_custom_config(&preset) {
             return Ok(false);
         }
@@ -554,15 +450,34 @@ fn standard_luks_command_line_migration(
     sys: &impl CmdExecutor,
 ) -> Result<Option<LuksCommandLineMigration>, std::io::Error> {
     let command_line_path = Path::new(KERNEL_CMDLINE_PATH);
-    if !crate::kernel::inputs::can_migrate_encrypted_root(sys)? || has_active_crypttab_entries(sys)?
+    if !sys.is_regular_file(command_line_path)? {
+        return Ok(None);
+    }
+    plan_luks_migration(sys, sys.read_file_to_string(command_line_path)?)
+}
+
+fn plan_luks_migration(
+    sys: &impl CmdExecutor,
+    original: String,
+) -> std::io::Result<Option<LuksCommandLineMigration>> {
+    let initramfs = Path::new("/etc/crypttab.initramfs");
+    if !crate::kernel::inputs::can_migrate_encrypted_root(sys)?
+        || sys.path_exists(initramfs)
+        || sys.is_symlink(initramfs)
+        || has_active_crypttab_entries(sys)?
     {
         return Ok(None);
     }
-
-    let original = sys.read_file_to_string(command_line_path)?;
     let Some(parts) = parse_standard_luks_command_line(&original) else {
         return Ok(None);
     };
+    let live = sys.read_file_to_string(Path::new("/proc/cmdline"))?;
+    if live.trim().lines().count() != 1 || live.matches('"').count() % 2 != 0 {
+        return Ok(None);
+    }
+    let live = crate::kernel_cmdline::live_arguments(&live).collect::<Vec<_>>();
+    let legacy_boot = standard_luks_root(&live)
+        .is_some_and(|root| root.device == parts.device && root.mapper == parts.mapper);
     let luks_uuid = match &parts.device {
         LegacyLuksDevice::Uuid(uuid) => (*uuid).to_string(),
         LegacyLuksDevice::PartUuid(part_uuid) => {
@@ -584,13 +499,30 @@ fn standard_luks_command_line_migration(
         }
     };
     let updated = rewrite_standard_luks_command_line(&original, &parts, &luks_uuid);
+    // An interruption after rebuilding can leave a valid, already booted
+    // replacement with only the marker left to clear. Never infer this on
+    // a first pass or from a matching mapper name alone.
+    if !(legacy_boot || (migration::pending(sys)? && same_kernel_arguments(&live, &updated))) {
+        return Ok(None);
+    }
     Ok(Some(LuksCommandLineMigration { original, updated }))
+}
+
+fn same_kernel_arguments(current: &[crate::kernel_cmdline::Argument<'_>], updated: &str) -> bool {
+    let Some(expected) = crate::kernel_cmdline::config_arguments(updated) else {
+        return false;
+    };
+    current.len() == expected.len()
+        && current
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| a.key == b.key && a.value == b.value)
 }
 
 fn has_active_crypttab_entries(sys: &impl CmdExecutor) -> Result<bool, std::io::Error> {
     let crypttab_path = Path::new(CRYPTTAB_PATH);
-    if !sys.path_exists(crypttab_path) {
-        return Ok(false);
+    if !sys.is_regular_file(crypttab_path)? {
+        return Ok(sys.is_symlink(crypttab_path) || sys.path_exists(crypttab_path));
     }
 
     // Archinstall correctly creates /etc/crypttab as root-only (0600). We
@@ -610,13 +542,20 @@ fn has_active_crypttab_entries(sys: &impl CmdExecutor) -> Result<bool, std::io::
 }
 
 fn parse_standard_luks_command_line(contents: &str) -> Option<LegacyLuksRoot<'_>> {
-    let args = crate::kernel_cmdline::config_arguments(contents)?;
+    standard_luks_root(&crate::kernel_cmdline::config_arguments(contents)?)
+}
+
+fn standard_luks_root<'a>(
+    args: &[crate::kernel_cmdline::Argument<'a>],
+) -> Option<LegacyLuksRoot<'a>> {
     if args.iter().any(|arg| {
-        // Leave custom unlock arguments (including detached headers) alone.
-        matches!(
-            arg.key,
-            "cryptkey" | "cryptheader" | "cryptargs" | "crypto" | "--" | "luks" | "rd.luks"
-        ) || arg.key.starts_with("luks.")
+        // Leave ambiguous keys and custom unlock arguments alone.
+        arg.key.contains('"')
+            || matches!(
+                arg.key,
+                "cryptkey" | "cryptheader" | "cryptargs" | "crypto" | "--" | "luks" | "rd.luks"
+            )
+            || arg.key.starts_with("luks.")
             || arg.key.starts_with("rd.luks.")
     }) {
         return None;
@@ -1655,6 +1594,10 @@ server_names = ['cloudflare']
             "cryptdevice=UUID=01234567-89ab-cdef-0123-456789abcdef:cryptroot root=/dev/mapper/cryptroot rw\n"
                 .to_string(),
         );
+        let live = env.mock_files.borrow()[KERNEL_CMDLINE_PATH].clone();
+        env.mock_files
+            .borrow_mut()
+            .insert("/proc/cmdline".into(), live);
         for hook in ["systemd", "sd-vconsole", "sd-encrypt"] {
             env.command_outputs.borrow_mut().insert(
                 (
@@ -1702,6 +1645,10 @@ server_names = ['cloudflare']
             "fedcba98-7654-3210-fedc-ba9876543210\n".to_string(),
         );
 
+        let live = env.mock_files.borrow()[KERNEL_CMDLINE_PATH].clone();
+        env.mock_files
+            .borrow_mut()
+            .insert("/proc/cmdline".into(), live);
         let migration = standard_luks_command_line_migration(&env)
             .unwrap()
             .expect("the resolved PARTUUID layout should be eligible");
@@ -1715,8 +1662,10 @@ server_names = ['cloudflare']
     #[test]
     fn luks_migration_requires_uki_only_outputs_even_when_the_booted_uki_matches() {
         let env = MockEnv::with_uki();
-        env.mock_files.borrow_mut().insert(KERNEL_CMDLINE_PATH.into(),
-            "cryptdevice=UUID=01234567-89ab-cdef-0123-456789abcdef:vault root=/dev/mapper/vault rw\n".into());
+        let cmd = "cryptdevice=UUID=01234567-89ab-cdef-0123-456789abcdef:vault root=/dev/mapper/vault rw\n";
+        for path in [KERNEL_CMDLINE_PATH, "/proc/cmdline"] {
+            env.mock_files.borrow_mut().insert(path.into(), cmd.into());
+        }
         assert!(
             standard_luks_command_line_migration(&env)
                 .unwrap()
