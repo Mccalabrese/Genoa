@@ -68,6 +68,10 @@ manual build is for testing source changes in the current user account.
 
 ## Diagnostics and privacy
 
+The watchlist requests quotes from Yahoo. Radio searches go to Radio Browser.
+Switching off the encrypted DNS proxy selects direct Cloudflare DNS. See
+[privacy and data use](THREAT_MODEL.md#privacy-and-data-use) for details.
+
 When a sidebar command fails, the sidebar may record a short, bounded
 diagnostic line in:
 

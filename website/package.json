@@ -3,7 +3,7 @@
   "type": "module",
   "version": "0.0.1",
   "scripts": {
-    "sync": "node scripts/sync-docs.mjs && node scripts/gen-repo-diagram.mjs",
+    "sync": "node scripts/sync-docs.mjs && node scripts/sync-project.mjs && node scripts/gen-repo-diagram.mjs",
     "predev": "npm run sync",
     "dev": "astro dev",
     "prebuild": "npm run sync",

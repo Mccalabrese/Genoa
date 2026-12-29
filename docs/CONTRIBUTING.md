@@ -208,7 +208,10 @@ AI-assisted audits of Genoa's Rust, Bash, Polkit and PAM code. Separate what
 you observed from what you suspect, and remove credentials and personal data
 from any logs you share.
 
-Report high-severity findings privately through GitHub Security Advisories.
+[Report suspected vulnerabilities privately](https://github.com/Mccalabrese/Genoa/security/advisories/new),
+including when you’re unsure of the severity. The [security policy](../SECURITY.md)
+explains what to include. Use the [threat model](THREAT_MODEL.md) to check
+which protections apply to the version you reviewed.
 Examples include privilege escalation in `cloudflare-toggle` and lock-screen
 bypasses in `genoa-lock`. Include the commit you reviewed and either steps
 to reproduce the issue or the files and lines that led you to the finding.

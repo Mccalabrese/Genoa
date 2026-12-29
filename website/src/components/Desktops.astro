@@ -4,6 +4,7 @@ import { Image } from 'astro:assets';
 import niri from '../../../screenshots/niri.png';
 import sway from '../../../screenshots/sway.png';
 import gnome from '../../../screenshots/gnome.png';
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 
 const sessions = [
   { name: 'Niri', image: niri, Icon: Columns3, text: 'Scroll through a horizontal strip of tiled windows. Keep your editor, browser, and terminal side by side.' },
@@ -40,6 +41,18 @@ const sessions = [
   </dialog>
 </section>
 
+<section id="goals" class="wrap section">
+  <div>
+    <p class="eyebrow">Our goals</p>
+    <h2>Keep the updates.<br />Make the desktop yours.</h2>
+  </div>
+  <div class="goals-copy">
+    <p>Today, you can rewrite your Sway keybindings and still get signed Genoa releases. Our goal is to let you replace the entire desktop, right down to the compositor, and keep the same maintenance and security updates.</p>
+    <p>We’re working toward a privacy-first Arch workstation. That means limiting what a compromised app can read, putting privacy controls in Settings and making builds reproducible.</p>
+    <a href={`${base}/reference/threat-model/`}>See current protections, data use and limits</a>
+  </div>
+</section>
+
 <script>
   const gallery = document.querySelector('#desktops')!;
   const dialog = gallery.querySelector('dialog')!;
@@ -60,6 +73,11 @@ const sessions = [
 
 <style>
   section { display: grid; grid-template-columns: 2fr 3.3fr; align-items: center; gap: 5%; }
+  #goals { border-top: 1px solid var(--rule); }
+  #goals h2 { font-size: clamp(2.2rem, 3.5vw, 3.4rem); text-wrap: balance; }
+  .goals-copy { max-width: 39rem; line-height: 1.7; }
+  .goals-copy p { margin-bottom: 1rem; }
+  .goals-copy a { color: var(--rust); font-weight: 700; }
   .choices { display: flex; gap: .45rem; margin: 1.8rem 0 1.2rem; }
   label {
     position: relative; display: flex; align-items: center; gap: .5rem;
