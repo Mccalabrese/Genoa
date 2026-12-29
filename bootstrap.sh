@@ -19,7 +19,7 @@ NC='\033[0m' # No Color
 
 NEW_REPO_NAME="Genoa"
 LEGACY_REPO_NAME="rust-wayland-power"
-NEW_REPO_URL="https://github.com/Mccalabrese/Genoa.git"
+NEW_REPO_URL="https://github.com/genoa-linux/Genoa.git"
 
 # Release assets pin the signed tag to its peeled commit SHA. An untagged
 # source copy is an explicit development route: it may build current source

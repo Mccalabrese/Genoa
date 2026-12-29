@@ -15,7 +15,7 @@ const DEST_SCREENSHOTS = path.join(WEBSITE_DIR, 'public/screenshots');
 
 // Set to '' if you move to a custom domain without a repo subpath
 const BASE_PATH = '/Genoa';
-const REPO_URL = 'https://github.com/Mccalabrese/Genoa';
+const REPO_URL = 'https://github.com/genoa-linux/Genoa';
 
 // Docs routed outside reference/ (change 'INSTALL.md' to 'MANUAL_INSTALL.md' if reusing that file)
 const DOC_OVERRIDES = {

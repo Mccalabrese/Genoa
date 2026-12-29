@@ -7,16 +7,17 @@ import gnome from '../../../screenshots/gnome.png';
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 
 const sessions = [
-  { name: 'Niri', image: niri, Icon: Columns3, text: 'Scroll through a horizontal strip of tiled windows. Keep your editor, browser, and terminal side by side.' },
-  { name: 'Sway', image: sway, Icon: Grid2x2, text: 'Arrange windows with the keyboard in a tiling workspace configured for battery use.' },
-  { name: 'GNOME', image: gnome, Icon: PanelsTopLeft, text: 'Use a familiar desktop with floating windows, an activities overview, and GNOME’s built-in settings.' },
+  { name: 'Niri', image: niri, Icon: Columns3, text: 'Niri arranges windows in a scrolling row. Move from your editor to a browser full of documentation and back with the keyboard.' },
+  { name: 'Sway', image: sway, Icon: Grid2x2, text: 'We keep Sway lean for battery use, down to a minimal Waybar panel. On supported hybrid NVIDIA laptops, Genoa runs Sway on the integrated GPU.' },
+  { name: 'GNOME', image: gnome, Icon: PanelsTopLeft, text: 'In GNOME, float a video preview over your timeline or move a Zoom or Teams chat beside a screen share without retiling the other windows.' },
 ];
 ---
 
 <section id="desktops" class="wrap section">
   <div>
     <p class="eyebrow">Desktop sessions</p>
-    <h2>Three desktops.<br />One install.</h2>
+    <h2>Three sessions.<br />One profile.</h2>
+    <p class="intro">Tiling keeps code and a terminal side by side. Floating windows let you move a chat or video preview without resizing everything else. Pick a session at login and keep the same files and apps.</p>
     <div class="choices" role="group" aria-label="Preview a desktop">
       {sessions.map(({ name, Icon }, index) => (
         <label>
@@ -41,12 +42,25 @@ const sessions = [
   </dialog>
 </section>
 
+<section id="shared" class="wrap section">
+  <div>
+    <p class="eyebrow">Shared services</p>
+    <h2>One calendar across all three sessions</h2>
+  </div>
+  <div class="section-copy">
+    <p>Add a meeting in GNOME Calendar, then sign in to Niri or Sway. The same appointment appears in Genoa’s sidebar. Select it to open GNOME Calendar. The sidebar and GNOME Calendar both read appointments from Evolution Data Server (EDS).</p>
+    <p>Niri and Sway reuse GNOME apps and services without running GNOME Shell. You get GNOME Calculator in every session. In Niri, click the CPU or memory reading in Waybar to open GNOME System Monitor.</p>
+    <p>Both tiling sessions also start GNOME’s date and time service. Genoa’s weather tool can request your location from GeoClue over D-Bus.</p>
+    <a href={`${base}/about/#why-three-sessions`}>Why we chose these sessions</a>
+  </div>
+</section>
+
 <section id="goals" class="wrap section">
   <div>
     <p class="eyebrow">Our goals</p>
     <h2>Keep the updates.<br />Make the desktop yours.</h2>
   </div>
-  <div class="goals-copy">
+  <div class="section-copy">
     <p>Today, you can rewrite your Sway keybindings and still get signed Genoa releases. Our goal is to let you replace the entire desktop, right down to the compositor, and keep the same maintenance and security updates.</p>
     <p>We’re working toward a privacy-first Arch workstation. That means limiting what a compromised app can read, putting privacy controls in Settings and making builds reproducible.</p>
     <a href={`${base}/reference/threat-model/`}>See current protections, data use and limits</a>
@@ -73,11 +87,12 @@ const sessions = [
 
 <style>
   section { display: grid; grid-template-columns: 2fr 3.3fr; align-items: center; gap: 5%; }
-  #goals { border-top: 1px solid var(--rule); }
-  #goals h2 { font-size: clamp(2.2rem, 3.5vw, 3.4rem); text-wrap: balance; }
-  .goals-copy { max-width: 39rem; line-height: 1.7; }
-  .goals-copy p { margin-bottom: 1rem; }
-  .goals-copy a { color: var(--rust); font-weight: 700; }
+  .intro { max-width: 25rem; margin-top: 1rem; line-height: 1.65; }
+  #shared, #goals { border-top: 1px solid var(--rule); }
+  #shared h2, #goals h2 { font-size: clamp(2.2rem, 3.5vw, 3.4rem); text-wrap: balance; }
+  .section-copy { max-width: 39rem; line-height: 1.7; }
+  .section-copy p { margin-bottom: 1rem; }
+  .section-copy a { color: var(--rust); font-weight: 700; }
   .choices { display: flex; gap: .45rem; margin: 1.8rem 0 1.2rem; }
   label {
     position: relative; display: flex; align-items: center; gap: .5rem;

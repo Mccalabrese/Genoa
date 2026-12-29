@@ -11,6 +11,23 @@ use tempfile::Builder as TempDirBuilder;
 const NEW_REPO_DIR: &str = "Genoa";
 const LEGACY_REPO_DIR: &str = "rust-wayland-power";
 
+// Match whole GitHub paths so a fork like Genoa-dev-fork or a mirror stays untouched.
+fn migrated_genoa_origin(origin: &str) -> Option<String> {
+    for prefix in [
+        "https://github.com/",
+        "git@github.com:",
+        "ssh://git@github.com/",
+    ] {
+        if let Some(path) = origin.strip_prefix(prefix) {
+            let repo = path.strip_suffix(".git").unwrap_or(path);
+            if matches!(repo, "Mccalabrese/rust-wayland-power" | "Mccalabrese/Genoa") {
+                return Some(format!("{prefix}genoa-linux/Genoa.git"));
+            }
+        }
+    }
+    None
+}
+
 /// Silently transitions existing users from the legacy hardcoded paths
 /// to the new dynamic, config-driven architecture.
 pub fn migrate_legacy_users(home: &Path) {
@@ -47,14 +64,7 @@ pub fn migrate_legacy_users(home: &Path) {
         {
             if output.status.success() {
                 let current_origin = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                let migrated_origin = current_origin
-                    .replace(
-                        "Mccalabrese/rust-wayland-power.git",
-                        "Mccalabrese/Genoa.git",
-                    )
-                    .replace("Mccalabrese/rust-wayland-power", "Mccalabrese/Genoa");
-
-                if migrated_origin != current_origin {
+                if let Some(migrated_origin) = migrated_genoa_origin(&current_origin) {
                     let _ = Command::new("git")
                         .current_dir(active_repo)
                         .args(["remote", "set-url", "origin", migrated_origin.as_str()])
@@ -547,6 +557,32 @@ mod tests {
     use super::*;
     use crate::mock_env::MockEnv;
     use tempfile::tempdir;
+
+    #[test]
+    fn legacy_origin_migration_only_rewrites_official_github_urls() {
+        for prefix in [
+            "https://github.com/",
+            "git@github.com:",
+            "ssh://git@github.com/",
+        ] {
+            for name in ["rust-wayland-power", "Genoa"] {
+                for suffix in ["", ".git"] {
+                    assert_eq!(
+                        migrated_genoa_origin(&format!("{prefix}Mccalabrese/{name}{suffix}")),
+                        Some(format!("{prefix}genoa-linux/Genoa.git"))
+                    );
+                }
+            }
+        }
+        for other in [
+            "git@github.com:Mccalabrese/Genoa-dev-fork.git",
+            "https://github.com/Mccalabrese/rust-wayland-power-fork.git",
+            "https://github.com/genoa-linux/Genoa.git",
+            "https://mirror.example/Mccalabrese/Genoa.git",
+        ] {
+            assert_eq!(migrated_genoa_origin(other), None);
+        }
+    }
 
     #[test]
     fn create_symlink_keeps_existing_destination_in_a_unique_backup() {

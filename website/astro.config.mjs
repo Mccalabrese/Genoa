@@ -16,7 +16,7 @@ function projectMarkdown({ source }) {
       ctx.removeNode(node);
     },
     link(node, ctx) {
-      if (node.url === 'https://github.com/Mccalabrese/Genoa/blob/main/SECURITY.md') {
+      if (node.url === 'https://github.com/genoa-linux/Genoa/blob/main/SECURITY.md') {
         ctx.setProperty(node, 'url', '/Genoa/security/');
       }
     },
@@ -24,7 +24,7 @@ function projectMarkdown({ source }) {
 }
 
 export default defineConfig({
-  site: 'https://mccalabrese.github.io',
+  site: 'https://genoa-linux.github.io',
   base: '/Genoa',
   integrations: [
     {
@@ -45,10 +45,10 @@ export default defineConfig({
         Hero: './src/components/Hero.astro',
       },
       description:
-        'Set up and maintain an Arch Linux desktop with signed Genoa updates, session locking and configurable Niri and Sway integration.',
+        'Genoa sets up Niri, Sway and GNOME on Arch Linux. All three Wayland sessions share one user profile, GNOME applications and calendar data. Genoa provides signed updates and session locking.',
       customCss: ['./src/styles/custom.css'],
       social: [
-        { icon: 'github', label: 'GitHub', href: 'https://github.com/Mccalabrese/Genoa' },
+        { icon: 'github', label: 'GitHub', href: 'https://github.com/genoa-linux/Genoa' },
         { icon: 'x.com', label: 'Genoa on X', href: 'https://x.com/GenoaLinux' },
         { icon: 'discord', label: 'Genoa on Discord', href: 'https://discord.gg/nF6uqfTYYw' },
         { icon: 'reddit', label: 'Genoa on Reddit', href: 'https://www.reddit.com/r/GenoaLinux/' },
