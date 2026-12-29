@@ -1,5 +1,9 @@
 # Manual Genoa installation
 
+This guide follows `main`. If you install a signed release, use the guide in
+that checkout. In particular, review the [boot and recovery differences](THREAT_MODEL.md#boot-and-recovery)
+before changing an encrypted system or rebuilding a signed boot image.
+
 This guide follows the fresh-install path in `bootstrap.sh` and `sysScripts/install-wizard`, but has you perform each step yourself. It assumes a networked Arch Linux installation without an existing Genoa config, and a normal, non-root user with working `sudo`. Run commands from the Genoa repository unless a step says otherwise.
 
 The installer detects hardware and existing system state before changing drivers, kernels, initramfs settings, or compositor configuration. This guide covers a fresh install, not the installer's update or config-refresh modes. Read each decision point carefully. If your storage, encryption, bootloader, or graphics setup does not match the case described here, stop and inspect the linked source before applying the change.

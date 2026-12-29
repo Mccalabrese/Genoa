@@ -103,8 +103,6 @@ html:has(.landing dialog[open]) { overflow: hidden; }
 }
 [data-has-sidebar] .sl-markdown-content { line-height: 1.8; }
 [data-has-sidebar] .sl-markdown-content img { border-radius: .4rem; }
-/* The synced README includes a second title and GitHub badges. */
-[data-has-sidebar] .sl-markdown-content > h1[align='center'] { display: none; }
 [data-has-sidebar] .sl-markdown-content p[align='center'] img { display: inline-block; vertical-align: middle; }
 [data-has-sidebar] .sl-markdown-content a { text-underline-offset: .18em; }
 [data-has-sidebar] .sidebar-content a[aria-current='page'] {

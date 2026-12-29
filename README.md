@@ -16,21 +16,29 @@
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-000000?logo=rust&logoColor=white" alt="Rust"></a>
 </p>
 
-Genoa turns a basic Arch Linux installation into a practical Wayland environment built around Niri, Sway, and GNOME without force-resetting your editable workspace or silently overwriting personal configuration.
+<!-- Genoa website content starts here -->
 
-It is opinionated about the tedious parts: sensible desktop defaults, system integration, power management, secure release updates, and carefully scoped migrations. Your compositor configuration, dotfiles, workflow, and local experimentation remain yours.
+Genoa adds Niri, Sway and GNOME to an existing Arch Linux installation. Its
+Rust tools handle everyday tasks such as locking your session, managing power
+and updating packages. `sys-update` verifies signed Genoa releases and stages
+them separately from your editable `~/Genoa` checkout.
 
-sys-update provides one user-invoked maintenance path for official Arch packages, optionally installed Yay/AUR packages, firmware-update awareness, and verified signed Genoa runtime releases. It stages managed releases separately from ~/Genoa, so updating Genoa does not mean surrendering your checkout.
+## Our goals
 
-Built for maintenance: Small Rust utilities for settings, locking, idle behavior, wallpapers, packages, and updates.
+We want a privacy-first Arch workstation that you can use every day without
+becoming an expert in boot security, package signing or session locking.
+You should be able to replace every keybinding, rewrite your Sway configuration
+or remove the desktop we ship and still receive maintenance and security updates.
 
-Security-conscious by design: Verified signed releases, narrowly scoped privilege boundaries, fixed-command handling in sensitive paths, and no forced checkout over personal work.
+Today you can choose which Niri and Sway settings Genoa manages. Full desktop
+independence is still a goal. So are stronger application isolation, privacy
+controls in Settings and reproducible builds. An unsandboxed app running as
+you can often read your files and change what starts at login.
 
-Pacman first: Genoa does not install Yay or use the AUR by default. AUR support is an explicit choice.
-
-Practical, not prescriptive: Use Genoa’s defaults, adopt only its managed compositor snippets, or keep your configuration fully manual.
-
-Genoa is not a distribution. It is a set of tools and defaults for people who want Arch to stay theirs after installation.
+Read the [threat model](docs/THREAT_MODEL.md) for current protections and
+[which features send or store data](docs/THREAT_MODEL.md#privacy-and-data-use).
+See the [security policy](SECURITY.md) or
+[report a vulnerability privately](https://github.com/Mccalabrese/Genoa/security/advisories/new).
 
 > Genoa makes real system changes and is actively developed. Read the
 > [hardware guide](docs/HARDWARE.md) and [manual installation guide](docs/MANUAL_INSTALL.md)
@@ -53,7 +61,8 @@ Genoa is not a distribution. It is a set of tools and defaults for people who wa
   installation. Pacman is the default package manager; AUR search and
   installation require an explicit decision to set up Yay.
 - **Signed runtime releases** update Genoa's managed tools without replacing
-  the user's `~/Genoa` checkout or personal compositor edits.
+  the user's `~/Genoa` checkout. A refresh can migrate recognized commands
+  in linked files.
 
 ## Hardware and power management
 
@@ -66,7 +75,8 @@ stack when applicable.
 - Modern NVIDIA hybrid systems, including current RTX generations, use the
   Arch `nvidia-open` stack and runtime-power configuration.
 - NVIDIA Turing (GTX 16xx / RTX 20xx) is a special legacy path: it requires an
-  explicit opt-in before Genoa bootstraps the pinned AUR driver dependency.
+  explicit opt-in for AUR drivers. Genoa pins the Yay bootstrap revision.
+  The driver recipes can change.
 - Hardware-specific workarounds are deliberately narrow. For example, the
   Dell Pro Max 16 renderer workaround is applied only when its exact PCI
   hardware combination is detected.
@@ -215,12 +225,13 @@ Genoa separates managed runtime code from personal configuration:
   `~/.local/share/genoa/releases/`. Releases use signed `genoa-v*` tags and a
   pinned release key. The active runtime is tracked at
   `~/.local/share/genoa/current`.
-- **Your checkout and compositor files:** `~/Genoa`, `~/.config/niri`,
-  `~/.config/sway`, shell configuration, and other personal edits remain yours.
-  Updates do not force-checkout over them.
-- **Config migrations:** When a managed change needs user attention, Genoa
-  documents it in the [Config Change Guide](docs/CONFIG_CHANGES.md) rather
-  than silently replacing custom configuration.
+- **Your configuration:** Genoa Settings previews changes and backs up your
+  Niri or Sway file when you add or remove a managed include. Keep personal
+  edits outside generated files. If you take over session startup, check
+  locking and idle behavior at your next login.
+- **Config migrations:** A refresh can update recognized startup, idle and
+  lock commands, including in files linked to your checkout. See the
+  [Config Change Guide](docs/CONFIG_CHANGES.md) for manual steps.
 
 ### What `sys-update` handles
 
@@ -254,10 +265,9 @@ the exact boundary.
 
 ## Why Rust?
 
-Genoa's system helpers are Rust programs because these are long-lived desktop
-utilities that need predictable dependencies, bounded resource use, and clear
-error handling. That does not make Rust magic; it simply keeps the lock,
-settings, updater, and desktop helpers small enough to audit and maintain.
+Safe Rust helps prevent memory errors in Genoa’s locker, settings and updater.
+These tools also depend on native libraries, foreign function calls and system
+utilities. We review those boundaries alongside the Rust code.
 
 ## Support the project
 

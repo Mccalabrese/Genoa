@@ -15,9 +15,10 @@ order:
    both official repositories and installed AUR packages.
 3. Checks firmware with `fwupdmgr` when that tool is installed. It asks before
    applying firmware only when an update is actually available.
-4. Looks for a newer signed `genoa-v*` release. After the user approves it,
-   Genoa verifies and stages that release outside the editable checkout,
-   rebuilds the managed tools, and refreshes their managed integration.
+4. With release updates enabled, verifies and stages a signed `genoa-v*`
+   release outside the editable checkout. If it differs from the active
+   release, Genoa asks before rebuilding the tools and refreshing the desktop
+   integration. Declining leaves earlier package and firmware changes in place.
 
 This means one run maintains the installed Arch packages, any previously
 opted-in Yay/AUR packages, the Genoa runtime tools, and firmware awareness.
@@ -52,10 +53,12 @@ updater displays the fingerprint and asks before initializing a private Genoa
 verification keyring. It does not download a key or alter the user's normal
 GPG keyring.
 
-Genoa treats compositor configuration and ordinary dotfile changes as
-user-owned. If a managed migration needs manual attention, it should be
-recorded in [Required Config Changes](CONFIG_CHANGES.md), rather than silently
-overwriting a custom setup.
+Keep your workspace available. The updater reads its Git `origin` URL to
+find releases, then checks signatures against the pinned key.
+The refresh can update recognized startup, idle and lock commands in linked
+files, including links into your checkout. Keep your edits outside generated
+fragments. See [Required Config Changes](CONFIG_CHANGES.md) for manual steps
+and the [threat model](THREAT_MODEL.md) for what signatures cover.
 
 ## Local package additions
 

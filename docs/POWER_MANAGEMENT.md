@@ -10,8 +10,9 @@ reliability.
 
 ## What the installer does
 
-Automatic driver installation and boot edits require a confirmed systemd-boot
-and mkinitcpio setup. On other systems, manage drivers and boot images yourself.
+On [the development branch](THREAT_MODEL.md#boot-and-recovery), automatic
+driver installation and boot edits require a confirmed systemd-boot and
+mkinitcpio setup. On other systems, manage drivers and boot images yourself.
 Genoa can still enable available NVIDIA sleep services and set up the hybrid session.
 
 For a modern NVIDIA GPU on a managed system, Genoa installs the Arch `nvidia-open` stack for the
@@ -25,9 +26,10 @@ For a hybrid laptop, Genoa's iGPU-focused session uses the integrated AMD or
 Intel graphics device discovered at install time. The hybrid session is for
 workloads that need the dGPU.
 
-NVIDIA Turing hardware (GTX 16xx / RTX 20xx) is intentionally separate. It
-requires legacy drivers and Genoa asks for explicit approval before it performs
-the pinned AUR driver setup. Do not apply modern-NVIDIA guidance to Turing
+NVIDIA Turing hardware (GTX 16xx / RTX 20xx) requires legacy drivers.
+Genoa asks for approval before installing them from the AUR. The installer
+pins the revision used to build Yay. The driver recipes can change.
+Do not apply modern-NVIDIA guidance to Turing
 hardware without reading the installer's prompt and the relevant Arch driver
 documentation.
 
