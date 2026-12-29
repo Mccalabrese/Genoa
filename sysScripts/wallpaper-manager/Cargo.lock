@@ -745,7 +745,7 @@ dependencies = [
  "notify-types",
  "objc2-core-foundation",
  "objc2-core-services",
- "walkdir",
+ "walkdir 2.5.1",
  "windows-sys 0.101.0",
  "xxhash-rust",
 ]
@@ -1328,6 +1328,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "walkdir"
+version = "3.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d99cfc326f8bdfc7d9b8db9c2f02873a493eb56853f75a568893b4a9eaa843c2"
+dependencies = [
+ "cc",
+ "libc",
+ "same-file",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "wallpaper-manager"
 version = "0.1.0"
 dependencies = [
@@ -1341,7 +1353,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "toml",
- "walkdir",
+ "walkdir 3.1.1",
 ]
 
 [[package]]
