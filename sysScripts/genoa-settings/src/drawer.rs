@@ -9,7 +9,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use uzers::{get_current_uid, get_user_by_uid, os::unix::UserExt};
 
-use crate::secure_storage::{read_private_string, write_private_string};
+use crate::{
+    drawer_icons::{self, icon_path},
+    secure_storage::{read_private_string, write_private_string},
+};
 
 const SETTINGS_VERSION: u32 = 6;
 const SETTINGS_FILE: &str = "drawer.toml";
@@ -24,7 +27,7 @@ const BASE_DRAWER_MODULES: &[&str] = &[
     "custom/tty",
     "custom/vnc",
 ];
-const AUTOMATIC_WIDGET_ID: &str = "automatic";
+pub const AUTOMATIC_WIDGET_ID: &str = "automatic";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DesktopApplication {
@@ -40,10 +43,9 @@ pub struct DrawerItem {
     pub desktop_id: String,
 }
 
-#[derive(Clone, Copy)]
-pub struct DrawerWidget {
-    pub id: &'static str,
-    pub name: &'static str,
+struct DrawerWidget {
+    id: &'static str,
+    bundled_equivalent: Option<&'static str>,
     icon_name: &'static str,
 }
 
@@ -56,27 +58,27 @@ struct AutomaticDrawerApplication {
 const DRAWER_WIDGETS: &[DrawerWidget] = &[
     DrawerWidget {
         id: "application",
-        name: "Application",
+        bundled_equivalent: None,
         icon_name: "applications-system-symbolic",
     },
     DrawerWidget {
         id: "terminal",
-        name: "Terminal",
+        bundled_equivalent: Some("bundled:utilities_terminal"),
         icon_name: "utilities-terminal-symbolic",
     },
     DrawerWidget {
         id: "tools",
-        name: "Tools",
+        bundled_equivalent: None,
         icon_name: "applications-engineering-symbolic",
     },
     DrawerWidget {
         id: "media",
-        name: "Media",
+        bundled_equivalent: None,
         icon_name: "multimedia-player-symbolic",
     },
     DrawerWidget {
         id: "games",
-        name: "Games",
+        bundled_equivalent: Some("bundled:games"),
         icon_name: "input-gaming-symbolic",
     },
 ];
@@ -111,13 +113,6 @@ const AUTOMATIC_DRAWER_APPLICATIONS: &[AutomaticDrawerApplication] = &[
         module: None,
     },
 ];
-
-impl DrawerWidget {
-    #[must_use]
-    pub const fn icon_name(self) -> &'static str {
-        self.icon_name
-    }
-}
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -239,7 +234,9 @@ impl DrawerSettings {
                         item.desktop_id
                     ));
                 }
-            } else if drawer_widget(&item.widget_id).is_none() {
+            } else if drawer_widget(&item.widget_id).is_none()
+                && icon_path(&item.widget_id).is_none()
+            {
                 return Err(format!("unknown app drawer widget: {}", item.widget_id));
             }
             if !seen.insert((&item.widget_id, &item.desktop_id)) {
@@ -264,16 +261,21 @@ pub const fn max_drawer_entries() -> usize {
 }
 
 #[must_use]
-pub const fn drawer_widgets() -> &'static [DrawerWidget] {
-    DRAWER_WIDGETS
+pub fn selectable_icons() -> Vec<String> {
+    let mut icons = drawer_icons::available_icons();
+    for widget in DRAWER_WIDGETS {
+        if !widget
+            .bundled_equivalent
+            .is_some_and(|id| icons.iter().any(|icon| icon == id))
+        {
+            icons.push(widget.id.to_string());
+        }
+    }
+    icons
 }
 
-#[must_use]
-pub fn drawer_widget(widget_id: &str) -> Option<DrawerWidget> {
-    DRAWER_WIDGETS
-        .iter()
-        .copied()
-        .find(|widget| widget.id == widget_id)
+fn drawer_widget(widget_id: &str) -> Option<&'static DrawerWidget> {
+    DRAWER_WIDGETS.iter().find(|widget| widget.id == widget_id)
 }
 
 #[must_use]
@@ -283,8 +285,21 @@ pub fn automatic_drawer_application_id(desktop_id: &str) -> Option<&'static str>
 }
 
 #[must_use]
-pub fn uses_automatic_drawer_icon(widget_id: &str) -> bool {
-    widget_id == AUTOMATIC_WIDGET_ID
+pub fn drawer_icon(widget_id: &str, application: Option<&DesktopApplication>) -> String {
+    const FALLBACK: &str = "application-x-executable-symbolic";
+    if widget_id == AUTOMATIC_WIDGET_ID
+        || application.is_some_and(|app| automatic_drawer_application(&app.desktop_id).is_some())
+    {
+        return application
+            .and_then(|app| app.icon_name.clone())
+            .unwrap_or_else(|| FALLBACK.to_string());
+    }
+    if let Some(widget) = drawer_widget(widget_id) {
+        return widget.icon_name.to_string();
+    }
+    drawer_icons::existing_icon(widget_id)
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .unwrap_or_else(|| FALLBACK.to_string())
 }
 
 fn automatic_drawer_application(desktop_id: &str) -> Option<AutomaticDrawerApplication> {
@@ -380,6 +395,9 @@ pub fn drawer_applications() -> Vec<DesktopApplication> {
 /// Returns an error when the saved drawer state is invalid or its fragment cannot
 /// be written beneath Genoa's private configuration directory.
 pub fn ensure_waybar_fragment() -> Result<(), String> {
+    if let Err(error) = drawer_icons::install() {
+        eprintln!("genoa-settings: could not install app drawer icons: {error}");
+    }
     DrawerSettings::load()?.save()
 }
 
@@ -533,23 +551,19 @@ fn render_waybar_fragment(settings: &DrawerSettings) -> Result<String, String> {
             || item.desktop_id.clone(),
             |application| application.name.clone(),
         );
-        let (icon_name, tooltip) = if item.widget_id == AUTOMATIC_WIDGET_ID {
-            let icon_name = application
-                .and_then(|application| application.icon_name.as_deref())
-                .unwrap_or("application-x-executable-symbolic");
-            (icon_name, name.clone())
+        let icon = drawer_icon(&item.widget_id, application);
+        let image_key = if Path::new(&icon).is_absolute() {
+            "image-path"
         } else {
-            let widget = drawer_widget(&item.widget_id)
-                .ok_or_else(|| format!("unknown app drawer widget: {}", item.widget_id))?;
-            (widget.icon_name(), format!("{}: {name}", widget.name))
+            "image-name"
         };
         let launch = format!("gtk4-launch {}", shell_quote(&item.desktop_id));
         write!(
             &mut fragment,
-            ",\n\"custom/genoa-app-{index}\": {{\n  \"format\": \" \",\n  \"image-name\": {},\n  \"icon-size\": 18,\n  \"on-click\": {},\n  \"tooltip\": true,\n  \"tooltip-format\": {}\n}}",
-            json_string(icon_name)?,
+            ",\n\"custom/genoa-app-{index}\": {{\n  \"format\": \" \",\n  \"{image_key}\": {},\n  \"icon-size\": 18,\n  \"on-click\": {},\n  \"tooltip\": true,\n  \"tooltip-format\": {}\n}}",
+            json_string(&icon)?,
             json_string(&launch)?,
-            json_string(&tooltip)?,
+            json_string(&name)?,
         )
         .map_err(|_| "could not build Waybar config".to_string())?;
     }

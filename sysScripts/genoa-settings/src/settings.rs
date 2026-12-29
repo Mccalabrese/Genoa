@@ -24,10 +24,11 @@ use genoa_settings::config_adoption::{
     AdoptionPreview, apply_preview, preview_adoption, preview_manual_takeover,
 };
 use genoa_settings::drawer::{
-    DesktopApplication, DrawerItem, DrawerSettings, automatic_drawer_application_id,
-    drawer_applications, drawer_widget, drawer_widgets, max_drawer_entries,
-    uses_automatic_drawer_icon,
+    AUTOMATIC_WIDGET_ID, DesktopApplication, DrawerItem, DrawerSettings,
+    automatic_drawer_application_id, drawer_applications, drawer_icon, max_drawer_entries,
+    selectable_icons,
 };
+use genoa_settings::drawer_icons::import_icon;
 use genoa_settings::idle::{IdleProfile, IdleSettings};
 use genoa_settings::managed_config::render_managed_compositor_config;
 use genoa_settings::startup::StartupApps;
@@ -37,9 +38,9 @@ use genoa_settings::wallpaper::{
 };
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, DropDown, FlowBox,
-    Image, Label, Orientation, Picture, ScrolledWindow, SearchEntry, Stack, StackSidebar,
-    StringList, StringObject, Switch, gdk, glib,
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, DropDown, FlowBox, Grid, Image,
+    Label, MenuButton, Orientation, Picture, Popover, ScrolledWindow, SearchEntry, Stack,
+    StackSidebar, StringList, StringObject, Switch, gdk, gio, glib,
 };
 
 const MAX_VISIBLE_WALLPAPERS: usize = 72;
@@ -60,29 +61,6 @@ struct ThumbnailResult {
     generation: u64,
     id: u64,
     thumbnail: Option<DecodedThumbnail>,
-}
-
-#[derive(Clone)]
-struct IconPicker {
-    choices: GtkBox,
-    selected: Rc<Cell<Option<usize>>>,
-    buttons: Rc<Vec<CheckButton>>,
-}
-
-impl IconPicker {
-    fn reset(&self) {
-        self.selected.set(None);
-        for button in self.buttons.iter() {
-            button.set_active(false);
-        }
-    }
-}
-
-struct AppDrawerControls {
-    container: GtkBox,
-    icon_picker: IconPicker,
-    application_chooser: DropDown,
-    add: Button,
 }
 
 #[derive(Clone)]
@@ -583,12 +561,6 @@ fn app_drawer_page() -> GtkBox {
     };
     let applications = Rc::new(drawer_applications());
     let selected = Rc::new(RefCell::new(settings.items().to_vec()));
-    let controls = app_drawer_picker_controls(&applications);
-    page.append(&controls.container);
-    page.append(&section(
-        "Your drawer shortcuts",
-        "Remove a shortcut here without uninstalling the application.",
-    ));
     let rows = GtkBox::builder()
         .orientation(Orientation::Vertical)
         .spacing(8)
@@ -602,192 +574,232 @@ fn app_drawer_page() -> GtkBox {
     if applications.is_empty() {
         status.set_label("No personal applications were found.");
     }
-    connect_app_drawer_add_button(
-        &controls.add,
-        &controls.icon_picker,
-        &controls.application_chooser,
+    page.append(&app_drawer_picker_controls(
         &rows,
         &selected,
         &applications,
         &status,
-    );
-    connect_automatic_app_selection(
-        &controls.application_chooser,
-        &controls.icon_picker,
-        &applications,
-    );
+    ));
     page.append(&scroll);
     page.append(&save_app_drawer_button(selected, &status));
     page.append(&status);
     page
 }
 
-fn app_drawer_picker_controls(applications: &[DesktopApplication]) -> AppDrawerControls {
-    let icon_picker = adwaita_icon_picker();
-    let application_choices = StringList::new(&[]);
-    application_choices.append("Choose an app");
-    for application in applications {
-        application_choices.append(&format!(
-            "{} ({})",
-            application.name, application.desktop_id
-        ));
-    }
-    let application_chooser = DropDown::builder()
-        .model(&application_choices)
-        .hexpand(true)
-        .selected(0)
-        .build();
-    let add = Button::with_label("Add to drawer");
-    add.add_css_class("suggested-action");
-    add.set_sensitive(!applications.is_empty());
-    let application_controls = GtkBox::builder()
-        .orientation(Orientation::Horizontal)
-        .spacing(10)
-        .build();
-    application_controls.append(&application_chooser);
-    application_controls.append(&add);
-    let controls = GtkBox::builder()
-        .orientation(Orientation::Vertical)
-        .spacing(10)
-        .build();
-    controls.append(&icon_picker.choices);
-    controls.append(&application_controls);
-    AppDrawerControls {
-        container: controls,
-        icon_picker,
-        application_chooser,
-        add,
-    }
-}
-
-fn adwaita_icon_picker() -> IconPicker {
-    let choices = GtkBox::builder()
-        .orientation(Orientation::Horizontal)
-        .spacing(8)
-        .build();
-    let selected_icon = Rc::new(Cell::new(None));
-    let mut buttons = Vec::new();
-    let mut group = None;
-    for (index, widget) in drawer_widgets().iter().enumerate() {
-        let image = Image::from_icon_name(widget.icon_name());
-        image.set_pixel_size(24);
-        let button = CheckButton::builder().tooltip_text(widget.name).build();
-        button.set_child(Some(&image));
-        button.set_group(group.as_ref());
-        group = Some(button.clone());
-        let selected_icon_for_button = selected_icon.clone();
-        button.connect_toggled(move |button| {
-            if button.is_active() {
-                selected_icon_for_button.set(Some(index));
-            }
-        });
-        choices.append(&button);
-        buttons.push(button);
-    }
-    IconPicker {
-        choices,
-        selected: selected_icon,
-        buttons: Rc::new(buttons),
-    }
-}
-
-fn connect_app_drawer_add_button(
-    add: &Button,
-    icon_picker: &IconPicker,
-    application_chooser: &DropDown,
+fn app_drawer_picker_controls(
     rows: &GtkBox,
     selected: &Rc<RefCell<Vec<DrawerItem>>>,
     applications: &Rc<Vec<DesktopApplication>>,
     status: &Label,
-) {
+) -> GtkBox {
+    let choices = StringList::new(&["Choose an app"]);
+    for app in applications.iter() {
+        choices.append(&app.name);
+    }
+    let chooser = DropDown::builder()
+        .model(&choices)
+        .expression(StringObject::this_expression("string"))
+        .enable_search(true)
+        .hexpand(true)
+        .selected(0)
+        .sensitive(!applications.is_empty())
+        .build();
+    if chooser.has_property("search-match-mode") {
+        chooser.set_property("search-match-mode", gtk4::StringFilterMatchMode::Substring);
+    }
     let rows = rows.downgrade();
     let selected = selected.clone();
+    let apps = applications.clone();
+    let message = status.clone();
+    let weak_chooser = chooser.downgrade();
+    let choose: Rc<dyn Fn(&str)> = Rc::new(move |icon| {
+        let Some(chooser) = weak_chooser.upgrade() else {
+            return;
+        };
+        let Some(app) = chooser
+            .selected()
+            .checked_sub(1)
+            .and_then(|i| apps.get(i as usize))
+        else {
+            return;
+        };
+        let result = assign_drawer_icon(&mut selected.borrow_mut(), &app.desktop_id, icon);
+        match result {
+            Ok(()) => {
+                if let Some(rows) = rows.upgrade() {
+                    refresh_app_drawer_rows(&rows, &selected, &apps, &message);
+                }
+                message.set_label("");
+            }
+            Err(error) => message.set_label(&error),
+        }
+        chooser.set_selected(0);
+    });
+    let picker = icon_picker(choose.clone(), status);
+    let controls = GtkBox::new(Orientation::Horizontal, 10);
+    controls.append(&chooser);
+    controls.append(&picker);
     let applications = applications.clone();
-    let status = status.clone();
-    let icon_picker = icon_picker.clone();
-    let application_chooser = application_chooser.downgrade();
-    add.connect_clicked(move |_| {
-        let Some(application_chooser) = application_chooser.upgrade() else {
-            return;
-        };
-        let application_index = application_chooser.selected();
-        if application_index == 0 {
-            status.set_label("Choose an app first.");
-            return;
+    chooser.connect_selected_notify(move |chooser| {
+        let app = chooser
+            .selected()
+            .checked_sub(1)
+            .and_then(|i| applications.get(i as usize));
+        let automatic =
+            app.is_some_and(|app| automatic_drawer_application_id(&app.desktop_id).is_some());
+        picker.set_sensitive(app.is_some() && !automatic);
+        if automatic {
+            choose(AUTOMATIC_WIDGET_ID);
         }
-        let Some(application) = applications.get((application_index - 1) as usize) else {
-            status.set_label("The selected application is no longer available.");
-            return;
-        };
-        let automatic_id = automatic_drawer_application_id(&application.desktop_id);
-        let widget_id = if automatic_id.is_some() {
-            "automatic".to_string()
-        } else {
-            let Some(index) = icon_picker.selected.get() else {
-                status.set_label("Choose an Adwaita icon first.");
-                return;
-            };
-            let Some(widget) = drawer_widgets().get(index) else {
-                status.set_label("The selected icon is no longer available.");
-                return;
-            };
-            widget.id.to_string()
-        };
-        let mut drawer = selected.borrow_mut();
-        if drawer.len() == max_drawer_entries() {
-            status.set_label(&format!(
-                "A drawer can have at most {} shortcuts.",
-                max_drawer_entries()
-            ));
-            return;
-        }
-        if let Some(automatic_id) = automatic_id
-            && drawer
+    });
+    controls
+}
+
+fn assign_drawer_icon(
+    drawer: &mut Vec<DrawerItem>,
+    desktop_id: &str,
+    icon: &str,
+) -> Result<(), String> {
+    let automatic = automatic_drawer_application_id(desktop_id);
+    let widget_id = if automatic.is_some() {
+        AUTOMATIC_WIDGET_ID
+    } else {
+        icon
+    };
+    let item = DrawerItem {
+        desktop_id: desktop_id.to_string(),
+        widget_id: widget_id.to_string(),
+    };
+    if drawer.contains(&item)
+        || automatic.is_some_and(|id| {
+            drawer
                 .iter()
-                .any(|item| automatic_drawer_application_id(&item.desktop_id) == Some(automatic_id))
-        {
-            status.set_label("That app is already in the drawer.");
-            return;
-        }
-        let item = DrawerItem {
-            widget_id,
-            desktop_id: application.desktop_id.clone(),
-        };
-        if drawer.contains(&item) {
-            status.set_label("That widget already launches the selected application.");
-            return;
-        }
+                .any(|other| automatic_drawer_application_id(&other.desktop_id) == Some(id))
+        })
+    {
+        return Err("That shortcut is already in the drawer.".to_string());
+    }
+    if let Some(existing) = drawer
+        .iter_mut()
+        .find(|other| other.desktop_id == desktop_id)
+    {
+        *existing = item;
+    } else if drawer.len() >= max_drawer_entries() {
+        return Err(format!(
+            "A drawer can have at most {} shortcuts.",
+            max_drawer_entries()
+        ));
+    } else {
         drawer.push(item);
-        drop(drawer);
-        icon_picker.reset();
-        application_chooser.set_selected(0);
-        if let Some(rows) = rows.upgrade() {
-            refresh_app_drawer_rows(&rows, &selected, &applications, &status);
+    }
+    Ok(())
+}
+
+fn icon_picker(choose: Rc<dyn Fn(&str)>, status: &Label) -> MenuButton {
+    let popup = Popover::new();
+    let content = GtkBox::new(Orientation::Vertical, 6);
+    let scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .propagate_natural_height(true)
+        .max_content_height(280)
+        .build();
+    let import = Button::with_label("Import icon…");
+    content.append(&scroll);
+    content.append(&import);
+    popup.set_child(Some(&content));
+    let on_import = choose.clone();
+    let status = status.clone();
+    let weak_popup = popup.downgrade();
+    import.connect_clicked(move |button| {
+        let parent = button.root().and_downcast::<gtk4::Window>();
+        if let Some(popup) = weak_popup.upgrade() {
+            popup.popdown();
         }
-        status.set_label("Shortcut added. Save to apply it to Waybar.");
+        let on_import = on_import.clone();
+        let status = status.clone();
+        choose_personal_icon(parent.as_ref(), on_import, status);
+    });
+    popup.connect_show(move |popup| {
+        let grid = Grid::builder().column_spacing(4).row_spacing(4).build();
+        for (index, id) in (0_i32..).zip(selectable_icons()) {
+            let button = Button::builder()
+                .child(&drawer_image(&id, None))
+                .css_classes(["flat"])
+                .width_request(46)
+                .height_request(46)
+                .build();
+            let label = icon_accessible_label(&id, index);
+            button.update_property(&[gtk4::accessible::Property::Label(&label)]);
+            let choose = choose.clone();
+            let popup = popup.downgrade();
+            button.connect_clicked(move |_| {
+                if let Some(popup) = popup.upgrade() {
+                    popup.popdown();
+                }
+                choose(&id);
+            });
+            grid.attach(&button, index % 6, index / 6, 1, 1);
+        }
+        scroll.set_child(Some(&grid));
+    });
+    MenuButton::builder()
+        .label("Choose an icon")
+        .always_show_arrow(true)
+        .sensitive(false)
+        .popover(&popup)
+        .build()
+}
+
+fn icon_accessible_label(id: &str, index: i32) -> String {
+    if id.starts_with("personal:") {
+        format!("Personal icon {}", index + 1)
+    } else {
+        id.trim_start_matches("bundled:").replace(['_', '-'], " ")
+    }
+}
+
+fn choose_personal_icon(parent: Option<&gtk4::Window>, choose: Rc<dyn Fn(&str)>, status: Label) {
+    let filter = gtk4::FileFilter::new();
+    filter.set_name(Some("SVG and PNG icons"));
+    filter.add_mime_type("image/svg+xml");
+    filter.add_mime_type("image/png");
+    let filters = gio::ListStore::new::<gtk4::FileFilter>();
+    filters.append(&filter);
+    let dialog = gtk4::FileDialog::builder()
+        .title("Import icon")
+        .filters(&filters)
+        .build();
+    let selection = dialog.open_future(parent);
+    glib::spawn_future_local(async move {
+        let file = match selection.await {
+            Ok(file) => file,
+            Err(error) if error.matches(gtk4::DialogError::Dismissed) => return,
+            Err(error) => {
+                status.set_label(&error.to_string());
+                return;
+            }
+        };
+        let Some(path) = file.path() else {
+            status.set_label("Choose a local file.");
+            return;
+        };
+        match gio::spawn_blocking(move || import_icon(&path)).await {
+            Ok(Ok(id)) => choose(&id),
+            Ok(Err(error)) => status.set_label(&format!("Could not import icon. {error}")),
+            Err(_) => status.set_label("Icon import stopped unexpectedly."),
+        }
     });
 }
 
-fn connect_automatic_app_selection(
-    application_chooser: &DropDown,
-    icon_picker: &IconPicker,
-    applications: &Rc<Vec<DesktopApplication>>,
-) {
-    let icon_picker = icon_picker.clone();
-    let applications = applications.clone();
-    application_chooser.connect_selected_notify(move |chooser| {
-        let automatic = chooser
-            .selected()
-            .checked_sub(1)
-            .and_then(|index| applications.get(index as usize))
-            .is_some_and(|application| {
-                automatic_drawer_application_id(&application.desktop_id).is_some()
-            });
-        icon_picker.choices.set_sensitive(!automatic);
-        if automatic {
-            icon_picker.reset();
-        }
-    });
+fn drawer_image(id: &str, application: Option<&DesktopApplication>) -> Image {
+    let icon = drawer_icon(id, application);
+    let image = if Path::new(&icon).is_absolute() {
+        Image::from_file(icon)
+    } else {
+        Image::from_icon_name(&icon)
+    };
+    image.set_pixel_size(26);
+    image
 }
 
 fn refresh_app_drawer_rows(
@@ -833,30 +845,26 @@ fn app_drawer_row(
         .spacing(3)
         .hexpand(true)
         .build();
-    let application = applications
-        .iter()
-        .find(|application| application.desktop_id == item.desktop_id);
+    let automatic = automatic_drawer_application_id(&item.desktop_id);
+    let application = applications.iter().find(|app| {
+        app.desktop_id == item.desktop_id
+            || automatic
+                .is_some_and(|id| automatic_drawer_application_id(&app.desktop_id) == Some(id))
+    });
     let name = application.map_or(item.desktop_id.as_str(), |application| {
         application.name.as_str()
     });
-    let widget = drawer_widget(&item.widget_id);
-    let widget_name = if uses_automatic_drawer_icon(&item.widget_id) {
-        "App icon"
-    } else {
-        widget.map_or(item.widget_id.as_str(), |widget| widget.name)
-    };
+    row.append(&drawer_image(&item.widget_id, application));
     details.append(
         &Label::builder()
-            .label(format!("{widget_name} · {name}"))
+            .label(name)
             .xalign(0.0)
             .css_classes(["heading"])
             .build(),
     );
-    details.append(&drawer_status_label(match (widget, application) {
-        (_, None) => "Application is no longer installed",
-        _ if uses_automatic_drawer_icon(&item.widget_id) => "Automatic app icon",
-        _ => "Drawer shortcut",
-    }));
+    if application.is_none() {
+        details.append(&drawer_status_label("Application is no longer installed"));
+    }
     row.append(&details);
     let remove = Button::with_label("Remove");
     remove.set_valign(Align::Center);
@@ -2063,4 +2071,33 @@ fn section(title: &str, body: &str) -> GtkBox {
     container.append(&title);
     container.append(&body);
     container
+}
+
+#[cfg(test)]
+mod drawer_tests {
+    use super::{AUTOMATIC_WIDGET_ID, assign_drawer_icon};
+
+    #[test]
+    fn reassigning_a_picture_preserves_order_and_automatic_icons() -> Result<(), String> {
+        let mut items = Vec::new();
+        assign_drawer_icon(&mut items, "btop", "terminal")?;
+        assign_drawer_icon(&mut items, "discord", "bundled:games")?;
+        assign_drawer_icon(&mut items, "btop", "bundled:games")?;
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].desktop_id, "btop");
+        assert_eq!(items[0].widget_id, "bundled:games");
+        assert_eq!(items[1].widget_id, AUTOMATIC_WIDGET_ID);
+        Ok(())
+    }
+
+    #[test]
+    fn dedicated_app_aliases_share_one_shortcut() -> Result<(), String> {
+        let mut items = Vec::new();
+        assign_drawer_icon(&mut items, "ledger-live", AUTOMATIC_WIDGET_ID)?;
+        assert!(
+            assign_drawer_icon(&mut items, "ledger-live-desktop", AUTOMATIC_WIDGET_ID).is_err()
+        );
+        assert_eq!(items.len(), 1);
+        Ok(())
+    }
 }
