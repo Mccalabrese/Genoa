@@ -13,6 +13,7 @@ RELEASE_TAG="$1"
 RAW_OUTPUT_PATH="$2"
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 PLACEHOLDER='__GENOA_RELEASE_TAG__'
+COMMIT_PLACEHOLDER='__GENOA_RELEASE_COMMIT__'
 RELEASE_SIGNER_FINGERPRINT='744CD469098D940E32A519F44E957FACF379B7A8'
 RELEASE_TAG_REGEX='^genoa-v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$'
 
@@ -113,8 +114,26 @@ if [[ "$PLACEHOLDER_COUNT" -ne 1 ]]; then
   echo "Expected exactly 1 placeholder in $RELEASE_TAG:bootstrap.sh, found $PLACEHOLDER_COUNT." >&2
   exit 1
 fi
+COMMIT_PLACEHOLDER_COUNT="$(grep -cF -- "$COMMIT_PLACEHOLDER" "$TEMPLATE" || true)"
+if [[ "$COMMIT_PLACEHOLDER_COUNT" -ne 1 ]]; then
+  echo "Expected exactly 1 commit placeholder in $RELEASE_TAG:bootstrap.sh, found $COMMIT_PLACEHOLDER_COUNT." >&2
+  exit 1
+fi
 
-sed "s/${PLACEHOLDER}/${RELEASE_TAG}/g" "$TEMPLATE" > "$RENDERED"
+RELEASE_COMMIT="$(git rev-parse --verify "$REF^{commit}")"
+if [[ ! "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "Resolved an invalid release commit for $RELEASE_TAG." >&2
+  exit 1
+fi
+
+sed \
+  -e "s/${PLACEHOLDER}/${RELEASE_TAG}/g" \
+  -e "s/${COMMIT_PLACEHOLDER}/${RELEASE_COMMIT}/g" \
+  "$TEMPLATE" > "$RENDERED"
+if grep -qE '__GENOA_RELEASE_(TAG|COMMIT)__' "$RENDERED"; then
+  echo "Rendered bootstrap still contains release placeholders." >&2
+  exit 1
+fi
 bash -n "$RENDERED"
 
 install -m 0755 -- "$RENDERED" "$OUTPUT_PATH"

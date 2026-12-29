@@ -1,7 +1,9 @@
+use crate::CmdExecutor;
 use colored::*;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::Builder as TempDirBuilder;
@@ -521,9 +523,29 @@ pub fn expected_binary_names(app_path: &Path, app_name: &str) -> HashSet<String>
     expected
 }
 
+/// Only compare regular files in trusted system directories.
+pub fn regular_file_matches(
+    sys: &impl CmdExecutor,
+    path: &Path,
+    expected: &str,
+) -> Result<bool, std::io::Error> {
+    if !sys.is_regular_file(path)? {
+        return Ok(false);
+    }
+    let content = match sys.read_file_to_string(path) {
+        Ok(content) => content,
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(content.trim() == expected.trim())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mock_env::MockEnv;
     use tempfile::tempdir;
 
     #[test]
@@ -622,5 +644,48 @@ mod tests {
             parse_package_list("base-devel\n# optional\n\n  git  \n"),
             vec!["base-devel", "git"]
         );
+    }
+
+    #[test]
+    fn regular_file_matches_ignores_surrounding_whitespace() {
+        let env = MockEnv::default();
+        let path = Path::new("/etc/modprobe.d/99-nvidia-uvm-blacklist.conf");
+        env.mock_files.borrow_mut().insert(
+            path.display().to_string(),
+            "blacklist nvidia_uvm\n\n".to_string(),
+        );
+
+        assert!(regular_file_matches(&env, path, "blacklist nvidia_uvm\n").unwrap());
+        assert!(!regular_file_matches(&env, Path::new("/missing"), "").unwrap());
+    }
+
+    #[test]
+    fn regular_file_matches_rejects_custom_files_symlinks_and_dirs() {
+        let env = MockEnv::default();
+
+        let custom = Path::new("/etc/modprobe.d/custom.conf");
+        env.mock_files.borrow_mut().insert(
+            custom.display().to_string(),
+            "blacklist nvidia_uvm\noptions nvidia NVreg_Temp=1\n".to_string(),
+        );
+        assert!(!regular_file_matches(&env, custom, "blacklist nvidia_uvm\n").unwrap());
+        assert!(env.path_exists(custom));
+
+        let link = Path::new("/etc/modprobe.d/link.conf");
+        env.mock_files.borrow_mut().insert(
+            link.display().to_string(),
+            "blacklist nvidia_uvm\n".to_string(),
+        );
+        env.symlink_paths.borrow_mut().insert(
+            link.display().to_string(),
+            "/etc/custom-target.conf".to_string(),
+        );
+        assert!(!regular_file_matches(&env, link, "blacklist nvidia_uvm\n").unwrap());
+        assert!(env.is_symlink(link));
+
+        let dir = Path::new("/etc/modprobe.d/dir.conf");
+        env.mock_dirs.borrow_mut().insert(dir.display().to_string());
+        assert!(!regular_file_matches(&env, dir, "blacklist nvidia_uvm\n").unwrap());
+        assert!(env.cmd_log.borrow().is_empty());
     }
 }

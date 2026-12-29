@@ -21,16 +21,41 @@ NEW_REPO_NAME="Genoa"
 LEGACY_REPO_NAME="rust-wayland-power"
 NEW_REPO_URL="https://github.com/Mccalabrese/Genoa.git"
 
-# Release assets are rendered from this file with the placeholder replaced by
-# the signed tag they belong to. An untagged source copy is an explicit
-# development route: it may build current source only after confirmation.
+# Release assets pin the signed tag to its peeled commit SHA. An untagged
+# source copy is an explicit development route: it may build current source
+# only after confirmation.
 GENOA_RELEASE_TAG="__GENOA_RELEASE_TAG__"
+GENOA_RELEASE_COMMIT="__GENOA_RELEASE_COMMIT__"
 
-resolve_release_tag() {
+resolve_release_metadata() {
+  local tag_unstamped=0
+  local commit_unstamped=0
+
   if [[ "$GENOA_RELEASE_TAG" == *RELEASE_TAG* ]]; then
+    tag_unstamped=1
+  fi
+  if [[ "$GENOA_RELEASE_COMMIT" == *RELEASE_COMMIT* ]]; then
+    commit_unstamped=1
+  fi
+
+  if [ "$tag_unstamped" -eq 1 ] && [ "$commit_unstamped" -eq 1 ]; then
     GENOA_RELEASE_TAG=""
-  elif [[ ! "$GENOA_RELEASE_TAG" =~ ^genoa-v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
+    GENOA_RELEASE_COMMIT=""
+    return 0
+  fi
+
+  if [ "$tag_unstamped" -ne 0 ] || [ "$commit_unstamped" -ne 0 ]; then
+    echo -e "${RED}❌ Incomplete embedded Genoa release metadata.${NC}" >&2
+    return 1
+  fi
+
+  if [[ ! "$GENOA_RELEASE_TAG" =~ ^genoa-v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
     echo -e "${RED}❌ Invalid embedded Genoa release tag.${NC}" >&2
+    return 1
+  fi
+
+  if [[ ! "$GENOA_RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+    echo -e "${RED}❌ Invalid embedded Genoa release commit.${NC}" >&2
     return 1
   fi
 }
@@ -50,13 +75,45 @@ confirm_source_choice() {
 
 checkout_matches_release() {
   local checkout="$1"
-  local expected actual status
+  local actual status
 
   command -v git >/dev/null 2>&1 || return 1
-  expected="$(git -C "$checkout" rev-parse --verify --quiet "${GENOA_RELEASE_TAG}^{commit}" 2>/dev/null)" || return 1
   actual="$(git -C "$checkout" rev-parse --verify --quiet HEAD 2>/dev/null)" || return 1
   status="$(git -C "$checkout" status --porcelain 2>/dev/null)" || return 1
-  [ "$expected" = "$actual" ] && [ -z "$status" ]
+  [ "$GENOA_RELEASE_COMMIT" = "$actual" ] && [ -z "$status" ]
+}
+
+clone_pinned_release() {
+  local target_dir="$1"
+  local stage_dir fetched_commit
+
+  stage_dir="$(mktemp -d "${PWD}/.genoa-bootstrap.XXXXXX")"
+  if ! (
+    git init -q "$stage_dir" \
+      && git -C "$stage_dir" remote add origin "$NEW_REPO_URL" \
+      && git -C "$stage_dir" fetch --depth 1 origin \
+        "refs/tags/${GENOA_RELEASE_TAG}:refs/tags/${GENOA_RELEASE_TAG}"
+  ); then
+    rm -rf -- "$stage_dir"
+    return 1
+  fi
+
+  fetched_commit="$(git -C "$stage_dir" rev-parse --verify "${GENOA_RELEASE_TAG}^{commit}" 2>/dev/null || true)"
+  if [ "$fetched_commit" != "$GENOA_RELEASE_COMMIT" ]; then
+    rm -rf -- "$stage_dir"
+    echo -e "${RED}❌ Tag ${GENOA_RELEASE_TAG} resolved to ${fetched_commit:-unknown}, expected ${GENOA_RELEASE_COMMIT}.${NC}" >&2
+    return 1
+  fi
+
+  if ! git -C "$stage_dir" checkout -q --detach "$GENOA_RELEASE_COMMIT"; then
+    rm -rf -- "$stage_dir"
+    return 1
+  fi
+
+  if ! mv -- "$stage_dir" "$target_dir"; then
+    rm -rf -- "$stage_dir"
+    return 1
+  fi
 }
 
 checkout_is_clean_release_tag() {
@@ -108,7 +165,7 @@ main(){
   fi
   cd "$START_DIR"
 
-  resolve_release_tag || exit 1
+  resolve_release_metadata || exit 1
 
   # We MUST NOT run as root because 'makepkg' (used later for AUR) strictly
   # forbids it to prevent arbitrary code execution risks during build.
@@ -171,7 +228,7 @@ main(){
 
     if [ -n "$GENOA_RELEASE_TAG" ]; then
       echo -e "${GREEN}Cloning Genoa release ${GENOA_RELEASE_TAG}...${NC}"
-      git clone --depth 1 --branch "$GENOA_RELEASE_TAG" -- "$NEW_REPO_URL" "$NEW_REPO_NAME"
+      clone_pinned_release "$NEW_REPO_NAME"
     else
       echo -e "${GREEN}Cloning Genoa development branch...${NC}"
       git clone -- "$NEW_REPO_URL" "$NEW_REPO_NAME"

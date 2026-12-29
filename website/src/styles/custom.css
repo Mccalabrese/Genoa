@@ -1,0 +1,196 @@
+@import '@fontsource-variable/manrope';
+@import '@fontsource-variable/fraunces/standard.css';
+@import '@fontsource-variable/fraunces/standard-italic.css';
+
+:root {
+  --night: #05151e;
+  --ink: #102930;
+  --rust: #aa401d;
+  --orange: #ff8852;
+  --paper: #fbf7ee;
+  --rule: #d7d6c9;
+  --display: 'Fraunces Variable', Georgia, serif;
+  --sl-font: 'Manrope Variable', system-ui, sans-serif;
+  --sl-color-bg: #081a23;
+  --sl-color-bg-nav: var(--night);
+  --sl-color-bg-sidebar: #0b1e26;
+  --sl-color-accent-low: #592b1d;
+  --sl-color-accent: #fd8454;
+  --sl-color-accent-high: #ffb28b;
+  --sl-color-hairline: #29414a;
+  --sl-color-hairline-shade: #263a40;
+  --sl-color-text: #d8e2e1;
+}
+:root[data-theme='light'] {
+  --sl-color-bg: #fffdf7;
+  --sl-color-bg-nav: var(--paper);
+  --sl-color-bg-sidebar: #f6f4ed;
+  --sl-color-accent-low: #ffe2d1;
+  --sl-color-accent: #bd4c21;
+  --sl-color-accent-high: #8a3214;
+  --sl-color-hairline: var(--rule);
+  --sl-color-hairline-shade: var(--rule);
+  --sl-color-text: var(--ink);
+}
+body { font-family: var(--sl-font); }
+:focus-visible { outline: 3px solid #2a97d4; outline-offset: 4px; }
+:root .site-title { gap: .48rem; font: 570 1.78rem/1 var(--display); letter-spacing: -.04em; color: var(--sl-color-white); }
+:root .site-title img { height: 2.45rem; }
+:root[data-has-hero] {
+  --sl-nav-height: 4.75rem;
+  --sl-main-pad: 0;
+  background: var(--paper);
+}
+[data-has-hero] header.header {
+  padding: 0;
+  background: var(--night);
+  border-bottom: 1px solid #ffffff20;
+}
+[data-has-hero] .site-title { color: var(--paper); }
+[data-has-hero] .content-panel { padding: 0; }
+[data-has-hero] .sl-container { max-width: none; }
+[data-has-hero] .sl-container > .sl-markdown-content { margin-top: 0; }
+[data-has-hero] .sl-container > footer { display: none; }
+.wrap { width: min(86%, 78rem); margin-inline: auto; }
+.landing {
+  color-scheme: light;
+  color: var(--ink);
+  background: var(--paper);
+  line-height: 1.55;
+  font-weight: 500;
+}
+.landing h2 {
+  color: inherit;
+  font: 520 clamp(2.45rem, 4vw, 4rem)/1.05 var(--display);
+  letter-spacing: -.05em;
+}
+.landing .eyebrow {
+  color: var(--rust);
+  font: 650 .78rem/1.4 ui-monospace, monospace;
+  text-transform: uppercase;
+  letter-spacing: .13em;
+  display: flex;
+  gap: .8rem;
+  align-items: center;
+  margin-bottom: 1.1rem;
+}
+.eyebrow::before { content: ''; width: 2rem; height: 2px; background: currentColor; }
+.landing button, .landing input { font: inherit; color: inherit; }
+.landing button { cursor: pointer; }
+.landing a { color: inherit; text-underline-offset: .2em; }
+.landing .section { padding-block: clamp(3rem, 5.3vw, 5.25rem); }
+.landing dialog {
+  border: 0; color: var(--ink); background: var(--paper); margin: auto;
+  padding: 0; border-radius: .85rem; max-height: 90dvh;
+}
+.landing dialog::backdrop { background: #03131edb; }
+.landing :is(button, a) svg { flex-shrink: 0; }
+html:has(.landing dialog[open]) { overflow: hidden; }
+@media (max-width: 68rem) { .wrap { width: 91%; } }
+@media (max-width: 48rem) {
+  :root[data-has-hero] { --sl-nav-height: 4.1rem; }
+  .wrap { width: calc(100% - 2.6rem); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  html:has(.landing) { scroll-behavior: smooth; }
+}
+
+/* Keep Starlight's navigation and color controls on the reading pages. */
+[data-has-sidebar] h1, [data-has-sidebar] h2 {
+  font-family: var(--display);
+  letter-spacing: -.035em;
+  font-weight: 540;
+}
+[data-has-sidebar] .sl-markdown-content { line-height: 1.8; }
+[data-has-sidebar] .sl-markdown-content img { border-radius: .4rem; }
+[data-has-sidebar] .sl-markdown-content p[align='center'] img { display: inline-block; vertical-align: middle; }
+[data-has-sidebar] .sl-markdown-content a { text-underline-offset: .18em; }
+[data-has-sidebar] .sidebar-content a[aria-current='page'] {
+  background: var(--sl-color-accent-low);
+  color: var(--sl-color-accent-high);
+  font-weight: 720;
+  border-radius: .4rem;
+}
+[data-has-sidebar] .sl-markdown-content table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+/* The contributor map stays readable and linked before any scripts load. */
+.sl-markdown-content .repo-map {
+  container-type: inline-size;
+  border: 1px solid var(--sl-color-hairline);
+  border-radius: .85rem;
+  background: var(--sl-color-bg-sidebar);
+}
+.sl-markdown-content .repo-map * { margin: 0; }
+.repo-flow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 26% minmax(0, 1fr);
+  align-items: center;
+  gap: .85rem;
+  padding: 1rem;
+}
+.repo-flow + .repo-flow { border-top: 1px solid var(--sl-color-hairline); }
+.repo-flow > div {
+  display: grid;
+  gap: .4rem;
+  text-align: center;
+  overflow-wrap: anywhere;
+  font: 550 .87rem/1.45 var(--sl-font-mono, ui-monospace, monospace);
+}
+.repo-map .repo-flow a {
+  padding: .55rem .4rem;
+  background: var(--sl-color-bg);
+  border: 1px solid var(--sl-color-hairline);
+  border-radius: .45rem;
+  text-decoration: none;
+  color: var(--sl-color-white);
+}
+.repo-flow > div:first-child a {
+  background: var(--sl-color-accent-low);
+  border-color: transparent;
+  color: var(--sl-color-accent-high);
+}
+.repo-map .repo-flow a:is(:hover, :focus-visible) {
+  border-color: var(--sl-color-accent);
+  text-decoration: underline;
+}
+.repo-flow > span {
+  text-align: center;
+  font-size: .82rem;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.repo-flow > span::after {
+  content: ' ↓';
+  color: var(--sl-color-accent);
+}
+/* Stack narrow maps and fan out large groups of commands below the caller. */
+.repo-fan { grid-template-columns: minmax(0, 1fr); }
+.repo-fan > div:first-child { width: min(100%, 15rem); justify-self: center; }
+.repo-fan > div:last-child {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+}
+@container (max-width: 33rem) {
+  .repo-flow { grid-template-columns: minmax(0, 1fr); gap: .55rem; }
+}
+@container (width > 33rem) {
+  .repo-flow:not(.repo-fan) > span {
+    position: relative;
+    padding-bottom: .5rem;
+    border-bottom: 1.5px solid var(--sl-color-accent);
+  }
+  .repo-flow:not(.repo-fan) > span::after {
+    content: '';
+    position: absolute;
+    right: 0;
+    bottom: -.27rem;
+    width: .45rem;
+    height: .45rem;
+    border: solid var(--sl-color-accent);
+    border-width: 1.5px 1.5px 0 0;
+    transform: rotate(45deg);
+  }
+}

@@ -1,0 +1,63 @@
+name: Deploy Website
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'README.md'
+      - 'SECURITY.md'
+      - 'logo.svg'
+      - 'website/**'
+      - 'docs/**'
+      - 'screenshots/**'
+      - 'sysScripts/*/Cargo.toml'
+      - 'sysScripts/*/src/main.rs'
+      - 'sysScripts/*/src/bin/**'
+      - 'sysScripts/*/*.service'
+      - 'sysScripts/sidebar/src/ui.rs'
+      - 'sysScripts/genoa-settings/src/settings.rs'
+      - 'sysScripts/genoa-settings/data/*-managed.*'
+      - '.github/workflows/deploy-site.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Pages publishing source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          source_type=$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq .build_type)
+          if [ "$source_type" != workflow ]; then
+            echo "::error::Set Settings > Pages > Build and deployment > Source to GitHub Actions. Branch publishing can replace Astro with the repository README."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install, build, and upload Astro site
+        uses: withastro/action@v6
+        with:
+          path: ./website
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
