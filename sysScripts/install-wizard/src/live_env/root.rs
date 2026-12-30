@@ -15,22 +15,15 @@ pub(super) fn request(action: Action, path: &Path, source: Option<File>) -> Resu
         None => 0,
     };
     let req = Request::new(action, path, len)?;
-    let child = command::system("sudo")
-        .args(["--", HELPER])
-        .args(req.args())
-        .stdin(source.map_or_else(Stdio::null, Stdio::from))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()?;
-    let output = child
-        .wait_with_output()
-        .map_err(|e| Error::other(Failure::Unconfirmed(e)))?;
-    let detail = Error::other(format!(
-        "{action:?} at {} ({})",
-        path.display(),
-        output.status
-    ));
-    root_protocol::decode(output.status.success(), &output.stdout, detail).map_err(Error::other)
+    transact(&req.args(), source)
+}
+
+pub(super) fn transact(args: &[String], source: Option<File>) -> Result<bool> {
+    let mut cmd = command::system("sudo");
+    cmd.args(["--", HELPER])
+        .args(args)
+        .stdin(source.map_or_else(Stdio::null, Stdio::from));
+    root_protocol::channel::invoke(&mut cmd).map_err(Failure::into_io)
 }
 
 // Only the fixed bootstrap path needs to be searchable by the caller.

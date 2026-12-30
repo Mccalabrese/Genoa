@@ -5,8 +5,10 @@ use crate::traits::{root_mode, root_path};
 use std::io::{Error, ErrorKind, Read, Result};
 use std::path::Path;
 
+pub mod channel;
+
 pub const HELPER: &str = "/usr/local/bin/genoa-root-files";
-pub const VERSION: &str = "--genoa-root-files-v1";
+pub const VERSION: &str = "--genoa-root-files-v2";
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -208,23 +210,12 @@ impl std::error::Error for Failure {
 
 pub type Outcome = std::result::Result<bool, Failure>;
 
-pub fn reply(outcome: &Outcome) -> &'static str {
-    match outcome {
-        Ok(true) => "changed",
-        Ok(false) => "unchanged",
-        Err(Failure::Rejected(_)) => "rejected",
-        Err(Failure::Committed(_)) => "committed",
-        Err(Failure::Unconfirmed(_)) => "unconfirmed",
-    }
-}
-
-pub fn decode(success: bool, stdout: &[u8], detail: Error) -> Outcome {
-    match (success, stdout) {
-        (true, b"changed\n") => Ok(true),
-        (true, b"unchanged\n") => Ok(false),
-        (false, b"rejected\n") => Err(Failure::Rejected(detail)),
-        (false, b"committed\n") => Err(Failure::Committed(detail)),
-        _ => Err(Failure::Unconfirmed(detail)),
+impl Failure {
+    pub fn into_io(self) -> Error {
+        let kind = match &self {
+            Self::Rejected(e) | Self::Committed(e) | Self::Unconfirmed(e) => e.kind(),
+        };
+        Error::new(kind, self)
     }
 }
 
@@ -257,31 +248,6 @@ mod tests {
         assert!(Request::parse(&args).is_err());
         assert!(Request::parse(&args[..3]).is_err());
         assert!(Request::new(Action::Unlink, Path::new("/etc/tlp.conf"), 1).is_err());
-    }
-
-    #[test]
-    fn missing_or_inconsistent_reply_does_not_promise_rollback() {
-        for outcome in [
-            Ok(true),
-            Ok(false),
-            Err(Failure::Rejected(Error::other("rejected"))),
-            Err(Failure::Committed(Error::other("sync"))),
-        ] {
-            let bytes = format!("{}\n", reply(&outcome));
-            let result = decode(outcome.is_ok(), bytes.as_bytes(), Error::other("status"));
-            assert_eq!(reply(&result), reply(&outcome));
-        }
-        for (status, bytes) in [
-            (false, ""),
-            (true, ""),
-            (false, "changed\n"),
-            (true, "rejected\n"),
-        ] {
-            assert!(matches!(
-                decode(status, bytes.as_bytes(), Error::other("status")),
-                Err(Failure::Unconfirmed(_))
-            ));
-        }
     }
 
     #[test]

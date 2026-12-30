@@ -18,27 +18,29 @@ pub fn dispatch() -> Option<i32> {
     if !installed && std::env::args_os().nth(1).as_deref() != Some(OsStr::new(VERSION)) {
         return None;
     }
-    let outcome = if installed && rustix::process::geteuid().is_root() {
-        run()
+    let result = if installed && rustix::process::geteuid().is_root() {
+        let args = std::env::args_os()
+            .skip(1)
+            .map(|s| {
+                s.into_string()
+                    .map_err(|_| Error::from(ErrorKind::InvalidInput))
+            })
+            .collect::<Result<Vec<_>>>();
+        args.and_then(|args| root_protocol::channel::serve(&args, run))
     } else {
-        Err(Error::from(ErrorKind::PermissionDenied).into())
+        Err(ErrorKind::PermissionDenied.into())
     };
-    if let Err(error) = &outcome {
-        eprintln!("genoa-root-files: {error}");
+    match result {
+        Ok(code) => Some(code),
+        Err(error) => {
+            eprintln!("genoa-root-files: {error}");
+            Some(1)
+        }
     }
-    println!("{}", root_protocol::reply(&outcome));
-    Some(i32::from(outcome.is_err()))
 }
 
-fn run() -> Outcome {
-    let args = std::env::args_os()
-        .skip(1)
-        .map(|arg| {
-            arg.into_string()
-                .map_err(|_| Error::from(ErrorKind::InvalidInput))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let request = Request::parse(&args)?;
+fn run(args: &[String]) -> Outcome {
+    let request = Request::parse(args)?;
     let root = Root {
         dir: File::open("/")?,
         uid: Uid::ROOT,
