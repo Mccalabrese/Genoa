@@ -584,18 +584,7 @@ impl CmdExecutor for MockEnv {
             }))
     }
     fn remove_root_regular_file(&self, path: &std::path::Path) -> std::io::Result<bool> {
-        if !path.is_absolute() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("Root file path must be absolute: {}", path.display()),
-            ));
-        }
-        let path_str = path.to_str().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Path contains invalid UTF-8",
-            )
-        })?;
+        let path_str = root_path(path)?;
         if self.is_symlink(path) || self.path_is_dir(path) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,

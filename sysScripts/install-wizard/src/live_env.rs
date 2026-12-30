@@ -1,19 +1,28 @@
 use crate::traits::{CmdExecutor, root_mode, root_path};
+use rustix::fs::{Mode, OFlags, open};
 use std::env::var;
 use std::fs::{
     DirBuilder, File, Permissions, create_dir_all, metadata, read, read_dir, read_to_string,
     symlink_metadata, write,
 };
 use std::io::{Error, ErrorKind, Write};
+use std::io::{Read, Seek};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use tempfile::{Builder as TempFileBuilder, NamedTempFile};
+use tempfile::Builder as TempFileBuilder;
+mod root;
 
 pub struct LiveEnv;
 
 unsafe extern "C" {
     fn geteuid() -> u32;
+}
+
+fn effective_uid() -> u32 {
+    // SAFETY: POSIX geteuid takes no arguments and has no preconditions.
+    unsafe { geteuid() }
 }
 
 impl CmdExecutor for LiveEnv {
@@ -84,7 +93,6 @@ impl CmdExecutor for LiveEnv {
         read(path)
     }
     fn read_small_file(&self, path: &Path, max_bytes: usize) -> std::io::Result<String> {
-        use std::io::Read;
         let mut contents = String::new();
         File::open(path)?
             .take(max_bytes.saturating_add(1) as u64)
@@ -118,21 +126,58 @@ impl CmdExecutor for LiveEnv {
         }
     }
     fn write_string_to_file(&self, path: &str, content: &str) -> Result<(), std::io::Error> {
-        write(path, content)
+        let dest = Path::new(path);
+        // Preserve user-managed symlink and hard-link semantics. A replacement
+        // would break their link to the dotfiles checkout.
+        match symlink_metadata(dest) {
+            Ok(m)
+                if m.is_file()
+                    && m.nlink() == 1
+                    && m.uid() == effective_uid()
+                    && m.mode() & 0o7000 == 0 =>
+            {
+                let dir = dest
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+                if temp.as_file().metadata()?.gid() != m.gid() {
+                    return write(path, content);
+                }
+                temp.write_all(content.as_bytes())?;
+                temp.as_file().set_permissions(m.permissions())?;
+                temp.as_file().sync_all()?;
+                temp.persist(dest).map_err(|e| e.error)?;
+                File::open(dir)?.sync_all()
+            }
+            Ok(_) => write(path, content),
+            Err(e) if e.kind() == ErrorKind::NotFound => write(path, content),
+            Err(e) => Err(e),
+        }
     }
     fn write_private_string_to_file(&self, path: &Path, content: &str) -> Result<(), Error> {
         let parent = path
             .parent()
             .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "Missing config parent"))?;
+        let dir = private_dir(parent)?;
+        // Keep both the temporary file and rename relative to this pinned directory.
+        let anchored = std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        let dest = anchored.join(path.file_name().ok_or(ErrorKind::InvalidInput)?);
+        match symlink_metadata(&dest) {
+            Ok(m) if !m.is_file() || m.uid() != effective_uid() => {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
         let mut temp_file = TempFileBuilder::new()
             .prefix(".config.toml.")
             .permissions(Permissions::from_mode(0o600))
-            .tempfile_in(parent)?;
+            .tempfile_in(&anchored)?;
         temp_file.write_all(content.as_bytes())?;
         temp_file.as_file().sync_all()?;
-        temp_file.persist(path).map_err(|error| error.error)?;
-        File::open(parent)?.sync_all()?;
-        Ok(())
+        temp_file.persist(dest).map_err(|e| e.error)?;
+        dir.sync_all()
     }
     fn create_dir_all(&self, path: &Path) -> Result<(), Error> {
         create_dir_all(path)
@@ -142,27 +187,13 @@ impl CmdExecutor for LiveEnv {
         builder.recursive(true).mode(0o700).create(path)
     }
     fn ensure_private_dir(&self, path: &Path) -> Result<(), Error> {
-        match std::fs::symlink_metadata(path) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                    return Err(Error::other(format!(
-                        "{} is not a real directory",
-                        path.display()
-                    )));
-                }
-                if metadata.uid() != unsafe { geteuid() } {
-                    return Err(Error::other(format!(
-                        "{} is not owned by the active user",
-                        path.display()
-                    )));
-                }
-                if metadata.permissions().mode() & 0o077 != 0 {
-                    std::fs::set_permissions(path, Permissions::from_mode(0o700))?;
-                }
-                Ok(())
+        match private_dir(path) {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                self.create_private_dir_all(path)?;
+                private_dir(path).map(drop)
             }
-            Err(error) if error.kind() == ErrorKind::NotFound => self.create_private_dir_all(path),
-            Err(error) => Err(error),
+            Err(e) => Err(e),
         }
     }
     fn private_file_needs_repair(&self, path: &Path) -> Result<bool, Error> {
@@ -173,7 +204,7 @@ impl CmdExecutor for LiveEnv {
                 path.display()
             )));
         }
-        if metadata.uid() != unsafe { geteuid() } {
+        if metadata.uid() != effective_uid() {
             return Err(Error::other(format!(
                 "{} is not owned by the active user",
                 path.display()
@@ -197,61 +228,25 @@ impl CmdExecutor for LiveEnv {
         content: &str,
         mode: &str,
     ) -> std::io::Result<bool> {
-        let destination = root_path(dest)?;
         let bits = root_mode(mode)?;
+        root::check_parents(dest, false)?;
         if root_contents_match(dest, content, bits)? {
             return Ok(false);
         }
-        let mut temp = NamedTempFile::new()?;
+        let mut temp = tempfile::tempfile()?;
         temp.write_all(content.as_bytes())?;
-        let source = temp.path().to_str().ok_or(ErrorKind::InvalidInput)?;
-        self.run_cmd(
-            "sudo",
-            &[
-                "install",
-                "-T",
-                "-m",
-                mode,
-                "-o",
-                "root",
-                "-g",
-                "root",
-                "--",
-                source,
-                destination,
-            ],
-        )?;
+        temp.rewind()?;
+        root::publish(temp, dest, mode)?;
         Ok(true)
     }
     fn install_file_to_root(&self, source: &Path, dest: &Path, mode: &str) -> std::io::Result<()> {
-        let destination = root_path(dest)?;
-        root_mode(mode)?;
+        root::check_parents(dest, false)?;
         regular_destination(dest)?;
-        if !symlink_metadata(source)?.is_file() {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                format!("Expected a regular file at {}", source.display()),
-            ));
-        }
-        let source = source.to_str().ok_or(ErrorKind::InvalidInput)?;
-        self.run_cmd(
-            "sudo",
-            &[
-                "install",
-                "-T",
-                "-m",
-                mode,
-                "-o",
-                "root",
-                "-g",
-                "root",
-                "--",
-                source,
-                destination,
-            ],
-        )
+        let input = open_regular(source)?;
+        root::publish(input, dest, mode)
     }
     fn create_root_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        root::check_parents(path, true)?;
         let name = root_path(path)?;
         match symlink_metadata(path) {
             Ok(meta) if !meta.is_dir() => return Err(ErrorKind::NotADirectory.into()),
@@ -269,9 +264,12 @@ impl CmdExecutor for LiveEnv {
         let mut names = Vec::new();
         for entry in read_dir(path)? {
             let entry = entry?;
-            if let Some(name) = entry.file_name().to_str() {
-                names.push(name.to_string());
-            }
+            names.push(entry.file_name().into_string().map_err(|_| {
+                Error::new(
+                    ErrorKind::InvalidData,
+                    format!("Invalid UTF-8 entry in {}", path.display()),
+                )
+            })?);
         }
         names.sort();
         Ok(names)
@@ -287,29 +285,58 @@ impl CmdExecutor for LiveEnv {
         }
     }
     fn remove_root_regular_file(&self, path: &Path) -> Result<bool, Error> {
-        if !path.is_absolute() {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                format!("Root file path must be absolute: {}", path.display()),
-            ));
+        let name = root_path(path)?;
+        if regular_destination(path)?.is_none() {
+            return Ok(false);
         }
-        match symlink_metadata(path) {
-            Ok(metadata) if metadata.is_file() => {}
-            Ok(_) => {
-                return Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    format!("Refusing to remove non-regular file: {}", path.display()),
-                ));
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error),
-        }
-        let path_str = path
-            .to_str()
-            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "Path contains invalid UTF-8"))?;
-        self.run_cmd("sudo", &["/usr/bin/rm", "--", path_str])?;
+        root::check_parents(path, false)?;
+        self.run_cmd("sudo", &["/usr/bin/rm", "--", name])?;
+        self.run_cmd(
+            "sudo",
+            &[
+                "/usr/bin/sync",
+                "--",
+                path.parent()
+                    .and_then(Path::to_str)
+                    .ok_or(ErrorKind::InvalidInput)?,
+            ],
+        )?;
         Ok(true)
     }
+}
+
+fn private_dir(path: &Path) -> std::io::Result<File> {
+    let dir = File::from(open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let meta = dir.metadata()?;
+    if meta.uid() != effective_uid() {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            format!("{} is not owned by the active user", path.display()),
+        ));
+    }
+    if meta.mode() & 0o7777 != 0o700 {
+        dir.set_permissions(Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
+}
+
+fn open_regular(path: &Path) -> std::io::Result<File> {
+    let file = File::from(open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    if !file.metadata()?.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("Expected regular file at {}", path.display()),
+        ));
+    }
+    Ok(file)
 }
 
 fn regular_destination(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
@@ -335,8 +362,13 @@ fn root_contents_match(path: &Path, content: &str, mode: u32) -> std::io::Result
     {
         return Ok(false);
     }
-    match read(path) {
-        Ok(bytes) => Ok(bytes == content.as_bytes()),
+    match open_regular(path) {
+        Ok(file) => {
+            let mut bytes = Vec::new();
+            file.take(meta.len().saturating_add(1))
+                .read_to_end(&mut bytes)?;
+            Ok(bytes == content.as_bytes())
+        }
         // The installer runs unprivileged and cannot compare root-only backups.
         Err(e) if e.kind() == ErrorKind::PermissionDenied && mode == 0o600 => Ok(false),
         Err(e) => Err(e),
@@ -564,6 +596,51 @@ mod tests {
 #[cfg(test)]
 mod root_tests {
     use super::*;
+    #[test]
+    fn linked_user_configs_keep_their_link_and_regular_writes_keep_their_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        let link = tmp.path().join("link");
+        write(&file, "first").unwrap();
+        std::fs::set_permissions(&file, Permissions::from_mode(0o640)).unwrap();
+        LiveEnv
+            .write_string_to_file(file.to_str().unwrap(), "second")
+            .unwrap();
+        assert_eq!(metadata(&file).unwrap().mode() & 0o777, 0o640);
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        LiveEnv
+            .write_string_to_file(link.to_str().unwrap(), "third")
+            .unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(read_to_string(&file).unwrap(), "third");
+    }
+    #[test]
+    fn invalid_directory_entries_never_look_empty() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path().join(std::ffi::OsString::from_vec(vec![255])),
+            "data",
+        )
+        .unwrap();
+        assert_eq!(
+            LiveEnv.list_dir_file_names(dir.path()).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+    #[test]
+    fn private_directories_reject_links_and_repair_missing_owner_bits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("config");
+        let link = tmp.path().join("other");
+        LiveEnv.ensure_private_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        std::fs::set_permissions(&dir, Permissions::from_mode(0o500)).unwrap();
+        assert!(LiveEnv.ensure_private_dir(&link).is_err());
+        assert_eq!(metadata(&dir).unwrap().mode() & 0o777, 0o500);
+        LiveEnv.ensure_private_dir(&dir).unwrap();
+        assert_eq!(metadata(&dir).unwrap().mode() & 0o777, 0o700);
+    }
     #[test]
     fn root_installs_reject_special_entries_and_metadata_drift() {
         let tmp = tempfile::tempdir().unwrap();
