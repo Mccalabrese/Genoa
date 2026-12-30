@@ -4,7 +4,7 @@ Our goal is a privacy-first Arch workstation that you can maintain without becom
 
 **An unsandboxed application running as you can often read your files, change your startup commands and use credentials available to your session.** A screen lock protects an unattended desktop. It doesn’t restrict what an application can do while you’re signed in.
 
-**[Report a vulnerability privately](https://github.com/Mccalabrese/Genoa/security/advisories/new)** · [Security policy](../SECURITY.md) · [Installation](INSTALL.md) · [Updates](UPDATES.md)
+**[Report a vulnerability privately](https://github.com/genoa-linux/Genoa/security/advisories/new)** · [Security policy](../SECURITY.md) · [Installation](INSTALL.md) · [Updates](UPDATES.md)
 
 This document covers Genoa’s installer, updater, desktop tools and managed Niri and Sway integration. It distinguishes the defaults we ship from changes we want to make. Local configuration and the version you installed both matter.
 
@@ -31,9 +31,9 @@ Pacman is the default. If Yay is already installed, the updater uses it. Genoa p
 
 **Risk.** A valid update leaves the laptop unable to unlock its root filesystem or replaces a signed boot image with one the firmware refuses to start.
 
-**What Genoa does in `genoa-v0.4.6`.** The [LTS kernel installer](https://github.com/Mccalabrese/Genoa/blob/genoa-v0.4.6/sysScripts/install-wizard/src/kernel.rs) checks whether systemd-boot is installed and asks `bootctl` for the boot partition. That check alone doesn’t establish which bootloader started this session. When setting up a unified kernel image (UKI), it builds the LTS image with `mkinitcpio`. If it detects Secure Boot, it calls `sbctl` to sign the image and run verification. It checks that `bootctl` lists the entry before selecting it as the default.
+**What Genoa does in `genoa-v0.4.6`.** The [LTS kernel installer](https://github.com/genoa-linux/Genoa/blob/genoa-v0.4.6/sysScripts/install-wizard/src/kernel.rs) checks whether systemd-boot is installed and asks `bootctl` for the boot partition. That check alone doesn’t establish which bootloader started this session. When setting up a unified kernel image (UKI), it builds the LTS image with `mkinitcpio`. If it detects Secure Boot, it calls `sbctl` to sign the image and run verification. It checks that `bootctl` lists the entry before selecting it as the default.
 
-For an existing encrypted root filesystem, the [installer](https://github.com/Mccalabrese/Genoa/blob/genoa-v0.4.6/sysScripts/install-wizard/src/session.rs) can migrate a recognized Archinstall LUKS layout from `encrypt` to `sd-encrypt`. This changes how early boot unlocks the disk.
+For an existing encrypted root filesystem, the [installer](https://github.com/genoa-linux/Genoa/blob/genoa-v0.4.6/sysScripts/install-wizard/src/session.rs) can migrate a recognized Archinstall LUKS layout from `encrypt` to `sd-encrypt`. This changes how early boot unlocks the disk.
 
 **Development work targeting 0.4.7.** On `main`, the [boot checks](../sysScripts/install-wizard/src/kernel/inputs.rs) require evidence that systemd-boot started this session, that mkinitcpio is in use and that the GRUB check found no competing configuration. The installer checks output paths before rebuilding images. With Secure Boot enabled, it [signs and verifies the UKIs](../sysScripts/install-wizard/src/kernel/secure_boot.rs) in the managed rebuild.
 

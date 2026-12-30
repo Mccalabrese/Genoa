@@ -5,7 +5,7 @@ Start with the part you want to change.
 
 - [Desktop apps and services](#desktop-apps-and-services) — build one tool and test it in your session.
 - [Installer development](#installer-development) — test a change with mock system state, then [try your checkout on fresh Arch](#test-the-installer-on-fresh-arch-linux).
-- [Repository map](https://mccalabrese.github.io/Genoa/contributing/architecture/) — follow a button, service or command back to the crate that implements it.
+- [Repository map](https://genoa-linux.github.io/Genoa/contributing/architecture/) — follow a button, service or command back to the crate that implements it.
 - [AI-assisted contributions](#ai-assisted-contributions) and [security audits](#security-audits) — how we review and report findings.
 
 ## Desktop apps and services
@@ -121,13 +121,13 @@ code you trust. The installer can change boot images, drivers and authentication
 On your development machine, commit the changes you want to test and push
 the branch to your fork. Run `git rev-parse HEAD` and save the commit ID.
 
-On the fresh Arch system, replace `YOUR_USERNAME` and `YOUR_BRANCH` below.
-Start with an unused `~/Genoa` path.
+On the fresh Arch system, replace `YOUR_USERNAME`, `YOUR_FORK` and `YOUR_BRANCH`
+with your GitHub username, fork name and branch. Start with an unused `~/Genoa` path.
 
 ```bash
 sudo pacman -Syu --needed git
 git clone --branch YOUR_BRANCH --single-branch \
-  https://github.com/YOUR_USERNAME/Genoa.git "$HOME/Genoa"
+  https://github.com/YOUR_USERNAME/YOUR_FORK.git "$HOME/Genoa"
 cd "$HOME/Genoa"
 git status --short --branch
 git rev-parse HEAD
@@ -218,7 +218,7 @@ AI-assisted audits of Genoa's Rust, Bash, Polkit and PAM code. Separate what
 you observed from what you suspect, and remove credentials and personal data
 from any logs you share.
 
-[Report suspected vulnerabilities privately](https://github.com/Mccalabrese/Genoa/security/advisories/new),
+[Report suspected vulnerabilities privately](https://github.com/genoa-linux/Genoa/security/advisories/new),
 including when you’re unsure of the severity. The [security policy](../SECURITY.md)
 explains what to include. Use the [threat model](THREAT_MODEL.md) to check
 which protections apply to the version you reviewed.

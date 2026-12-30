@@ -5,7 +5,7 @@ import { inventory } from '../src/inventory.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const output = join(root, 'website/src/content/docs/contributing/architecture.md');
-const repo = 'https://github.com/Mccalabrese/Genoa';
+const repo = 'https://github.com/genoa-linux/Genoa';
 const tools = inventory(join(root, 'sysScripts'));
 const crates = tools.filter(tool => tool.name);
 const binaries = new Map();

@@ -96,7 +96,7 @@ The quick-install release asset also embeds the signed tag's peeled commit SHA a
 ```bash
 set -e
 TAG="genoa-vX.Y.Z"
-REPO_URL="https://github.com/Mccalabrese/Genoa.git"
+REPO_URL="https://github.com/genoa-linux/Genoa.git"
 EXPECTED_FINGERPRINT="744CD469098D940E32A519F44E957FACF379B7A8"
 if [[ ! "$TAG" =~ ^genoa-v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
     echo "Invalid Genoa release tag: $TAG" >&2

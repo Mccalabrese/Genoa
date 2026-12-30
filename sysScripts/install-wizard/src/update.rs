@@ -5,7 +5,7 @@ use std::path::Path;
 const CLEPSYDRE_PACKAGE_NAME: &str = "clepsydre-git-r.head-2-x86_64.pkg.tar.zst";
 const CLEPSYDRE_PACKAGE_ID: &str = "clepsydre-git";
 const CLEPSYDRE_PACKAGE_VERSION: &str = "r.head-2";
-const CLEPSYDRE_PACKAGE_URL: &str = "https://github.com/Mccalabrese/Genoa/releases/download/v0.2.0/clepsydre-git-r.head-2-x86_64.pkg.tar.zst";
+const CLEPSYDRE_PACKAGE_URL: &str = "https://github.com/genoa-linux/Genoa/releases/download/v0.2.0/clepsydre-git-r.head-2-x86_64.pkg.tar.zst";
 const CLEPSYDRE_PACKAGE_SHA256: &str =
     "3676fbf63c049f0989486ac586c803907682d2cd5f7141c93ce5a81e2d4fec4f";
 const JACK2_PACKAGE: &str = "jack2";

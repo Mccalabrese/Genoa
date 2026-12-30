@@ -1,6 +1,6 @@
 # Security policy
 
-**[Report a vulnerability privately](https://github.com/Mccalabrese/Genoa/security/advisories/new)**
+**[Report a vulnerability privately](https://github.com/genoa-linux/Genoa/security/advisories/new)**
 
 If a problem could expose someone’s data, let someone past the lock screen, or allow an unexpected command to run with elevated privileges, please report it privately. If you’re unsure how serious it is, start there too. Please keep sensitive details out of public issues, pull requests and social channels.
 

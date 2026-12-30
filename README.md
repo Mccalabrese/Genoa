@@ -1,16 +1,16 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/Mccalabrese/Genoa/main/logo.svg" width="200" height="200" alt="Genoa logo">
+  <img src="https://raw.githubusercontent.com/genoa-linux/Genoa/main/logo.svg" width="200" height="200" alt="Genoa logo">
 </p>
 
 <h1 align="center">Genoa</h1>
-<h2 align="center">Lean, security-conscious tooling for a maintainable Arch Linux desktop</h2>
+<h2 align="center">Niri, Sway and GNOME on one Arch Linux installation</h2>
 
 <p align="center">
-  <strong>Niri · Sway · GNOME · Wayland · Rust</strong>
+  <strong>Wayland · Rust · Signed releases</strong>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Mccalabrese/Genoa/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License"></a>
+  <a href="https://github.com/genoa-linux/Genoa/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License"></a>
   <a href="https://archlinux.org/"><img src="https://img.shields.io/badge/Arch%20Linux-1793D1?logo=arch-linux&logoColor=white" alt="Arch Linux"></a>
   <a href="https://wayland.freedesktop.org/"><img src="https://img.shields.io/badge/Wayland-34BE5B?logo=wayland&logoColor=white" alt="Wayland"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-000000?logo=rust&logoColor=white" alt="Rust"></a>
@@ -18,10 +18,43 @@
 
 <!-- Genoa website content starts here -->
 
-Genoa adds Niri, Sway and GNOME to an existing Arch Linux installation. Its
-Rust tools handle everyday tasks such as locking your session, managing power
-and updating packages. `sys-update` verifies signed Genoa releases and stages
-them separately from your editable `~/Genoa` checkout.
+Genoa gives you three Wayland sessions on Arch Linux. Choose **Niri** for
+coding, **Sway** for a minimal setup on battery, or **GNOME** for video editing
+and calls. Sign back in with the same account to keep your files, applications
+and calendar appointments.
+
+Genoa’s Rust tools handle session locking, power management and updates.
+`sys-update` verifies signed Genoa releases and stages them separately from
+your editable `~/Genoa` checkout.
+
+[Explore the desktop sessions](https://genoa-linux.github.io/Genoa/#desktops)
+or [read the installation guide](docs/INSTALL.md).
+
+## Why three sessions?
+
+Niri’s scrollable tiling lets us keep an editor, a terminal and documentation
+side by side. That same layout can get in the way during a Zoom or Microsoft
+Teams call when a new chat window squeezes the screen share. In GNOME we
+can move the chat aside. When editing video, we can position a detached
+preview wherever we want without resizing the timeline.
+
+We keep Sway deliberately lean for battery use. Its default Waybar skips
+the live CPU and memory readings. On supported hybrid NVIDIA laptops,
+Genoa can run Sway on the integrated GPU. Actual power use depends on
+hardware and workload.
+
+### Why we share GNOME services
+
+All three sessions use the same home directory. In Niri and Sway, Genoa’s
+sidebar reads appointments from Evolution Data Server (EDS) and opens events
+in GNOME Calendar. Both tiling sessions use GNOME Calculator and start
+GNOME’s date and time service. Genoa’s weather tool talks to GeoClue over
+D-Bus. We can reuse these components without starting GNOME Shell in either
+tiling session.
+
+GNOME’s long history in enterprise Linux, including
+[Red Hat Enterprise Linux](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/getting_started_with_the_gnome_desktop_environment/),
+weighed heavily in our decision. So did our familiarity with the project.
 
 ## Our goals
 
@@ -38,7 +71,7 @@ you can often read your files and change what starts at login.
 Read the [threat model](docs/THREAT_MODEL.md) for current protections and
 [which features send or store data](docs/THREAT_MODEL.md#privacy-and-data-use).
 See the [security policy](SECURITY.md) or
-[report a vulnerability privately](https://github.com/Mccalabrese/Genoa/security/advisories/new).
+[report a vulnerability privately](https://github.com/genoa-linux/Genoa/security/advisories/new).
 
 > Genoa makes real system changes and is actively developed. Read the
 > [hardware guide](docs/HARDWARE.md) and [manual installation guide](docs/MANUAL_INSTALL.md)
@@ -110,7 +143,7 @@ exists at a different commit, bootstrap asks before using it:
 ```bash
 cd ~
 curl --fail --location --remote-name \
-  https://github.com/Mccalabrese/Genoa/releases/latest/download/bootstrap.sh
+  https://github.com/genoa-linux/Genoa/releases/latest/download/bootstrap.sh
 chmod +x bootstrap.sh
 ./bootstrap.sh
 ```
@@ -123,7 +156,7 @@ verification step for the downloaded bootstrap asset. It follows the stable
 release selected by GitHub and checks the fetched source against the commit
 embedded in that asset; release candidates use their explicit tag asset URL
 instead. For an RC, use
-`https://github.com/Mccalabrese/Genoa/releases/download/genoa-vX.Y.Z-rcN/bootstrap.sh`.
+`https://github.com/genoa-linux/Genoa/releases/download/genoa-vX.Y.Z-rcN/bootstrap.sh`.
 
 ### Verified installation
 
@@ -138,7 +171,7 @@ To begin the install on the first pass, run the following command:
     set -e
     # Select the exact release before running.
     TAG="genoa-vX.Y.Z"
-    REPO_URL="https://github.com/Mccalabrese/Genoa.git"
+    REPO_URL="https://github.com/genoa-linux/Genoa.git"
     EXPECTED_FINGERPRINT="744CD469098D940E32A519F44E957FACF379B7A8"
     if [[ ! "$TAG" =~ ^genoa-v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
         echo "Invalid Genoa release tag: $TAG" >&2

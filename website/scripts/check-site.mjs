@@ -5,15 +5,18 @@ import { join } from 'node:path';
 const home = readFileSync('dist/index.html', 'utf8');
 const about = readFileSync('dist/about/index.html', 'utf8');
 const architecture = readFileSync('dist/contributing/architecture/index.html', 'utf8');
+assert.ok(home.includes('rel="canonical" href="https://genoa-linux.github.io/Genoa/"'), 'Unexpected Pages homepage URL');
 assert.match(home, /id="desktops"/, 'The landing page must be built at the site root');
 assert.match(home, /id="tools"/);
+assert.ok(home.includes('href="/Genoa/about/#why-three-sessions"') && about.includes('id="why-three-sessions"'),
+  'The session guide must link to the matching About section');
 assert.match(about, /href="\/Genoa\/" class="site-title/, 'The docs logo must return home');
 
 for (const dir of readdirSync('../sysScripts', { withFileTypes: true })) {
   if (!dir.isDirectory()) continue;
   const files = readdirSync(join('../sysScripts', dir.name));
   if (!files.some(file => file === 'Cargo.toml' || file.endsWith('.service'))) continue;
-  const url = `https://github.com/Mccalabrese/Genoa/tree/main/sysScripts/${encodeURIComponent(dir.name)}`;
+  const url = `https://github.com/genoa-linux/Genoa/tree/main/sysScripts/${encodeURIComponent(dir.name)}`;
   assert.ok(home.includes(`href="${url}"`), `Missing tool: ${dir.name}`);
   assert.ok(architecture.includes(`href="${url}"`), `Missing map entry: ${dir.name}`);
 }
