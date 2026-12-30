@@ -508,7 +508,6 @@ mod tests {
     use crate::mock_env::MockEnv;
     use tempfile::tempdir;
 
-
     #[test]
     fn create_symlink_keeps_existing_destination_in_a_unique_backup() {
         let temp = tempdir().unwrap();
