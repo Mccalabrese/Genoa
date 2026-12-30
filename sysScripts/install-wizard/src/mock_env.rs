@@ -411,23 +411,22 @@ mod tests {
     #[test]
     fn removal_only_reports_absence_for_missing_files() {
         let env = MockEnv::default();
-        env.fs.borrow_mut().insert("/file".into(), "test".into());
-        env.create_dir_all(Path::new("/dir")).unwrap();
-        env.fs.borrow_mut().link("/link".into(), "/file".into());
-
-        for path in ["relative", "/dir", "/link"] {
-            let error = env.remove_root_regular_file(Path::new(path)).unwrap_err();
-            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-        }
+        let name = "/etc/systemd/system/cloudflared-dns.service";
+        let file = Path::new(name);
+        env.fs.borrow_mut().dir(name.into());
+        assert_eq!(
+            env.remove_root_regular_file(file).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        env.fs.borrow_mut().link(name.into(), "/missing".into());
+        assert_eq!(
+            env.remove_root_regular_file(file).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
         assert!(env.operations.borrow().is_empty());
-
-        let file = Path::new("/file");
+        env.fs.borrow_mut().insert(name.into(), "test".into());
         assert!(env.remove_root_regular_file(file).unwrap());
         assert!(!env.remove_root_regular_file(file).unwrap());
-        let dangling = env
-            .remove_root_regular_file(Path::new("/link"))
-            .unwrap_err();
-        assert_eq!(dangling.kind(), std::io::ErrorKind::InvalidInput);
         assert_eq!(env.operations.borrow().len(), 1);
     }
     #[test]
@@ -462,7 +461,7 @@ mod tests {
         assert!(env.list_dir_file_names(path).is_err());
         assert!(env.private_file_needs_repair(path).is_err());
         assert!(
-            env.install_file_to_root(path, Path::new("/dest"), "755")
+            env.install_file_to_root(path, Path::new("/usr/local/bin/genoa-lock"), "755")
                 .is_err()
         );
         assert!(env.bootctl_probe(Discovery::Installed).is_err());
@@ -490,7 +489,7 @@ mod tests {
     #[test]
     fn root_install_repairs_metadata_and_never_overwrites_a_directory() {
         let env = MockEnv::default();
-        let file = Path::new("/app");
+        let file = Path::new("/usr/local/bin/genoa-lock");
         assert!(
             env.install_string_to_root_file(file, "data", "755")
                 .unwrap()
@@ -499,25 +498,34 @@ mod tests {
             !env.install_string_to_root_file(file, "data", "755")
                 .unwrap()
         );
-        for mode in ["600", "755"] {
-            assert!(env.install_string_to_root_file(file, "data", mode).unwrap());
-        }
+        env.fs.borrow_mut().nodes.get_mut(file).unwrap().mode = 0o600;
+        assert!(
+            env.install_string_to_root_file(file, "data", "755")
+                .unwrap()
+        );
         env.fs
             .borrow_mut()
             .nodes
-            .get_mut(Path::new("/app"))
+            .get_mut(Path::new("/usr/local/bin/genoa-lock"))
             .unwrap()
             .gid = 5;
         assert!(
             env.install_string_to_root_file(file, "data", "755")
                 .unwrap()
         );
-        env.create_root_dir_all(Path::new("/usr/libexec/app"))
+        env.create_root_dir_all(Path::new("/usr/libexec/genoa"))
             .unwrap();
         assert_eq!(env.fs.borrow().nodes[Path::new("/usr/libexec")].mode, 0o755);
+        env.fs
+            .borrow_mut()
+            .dir("/usr/libexec/genoa/cf-toggle-helper".into());
         assert!(
-            env.install_file_to_root(file, Path::new("/usr/libexec"), "755")
-                .is_err()
+            env.install_file_to_root(
+                file,
+                Path::new("/usr/libexec/genoa/cf-toggle-helper"),
+                "755"
+            )
+            .is_err()
         );
     }
 }

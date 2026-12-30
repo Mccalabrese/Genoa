@@ -27,6 +27,8 @@ mod kernel_cmdline;
 mod live_env;
 #[cfg(test)]
 mod mock_env;
+#[cfg(test)]
+mod root_protocol;
 mod session;
 mod traits;
 mod update;

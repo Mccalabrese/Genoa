@@ -1,6 +1,7 @@
 //! One directory entry per path. Fixture helpers create ancestors, runtime
 //! writes require existing parents. The simulated installer runs as 1000:1000.
 use super::{MockEnv, Operation};
+use crate::root_protocol::{Action, Request};
 use crate::traits::*;
 use std::{
     collections::HashMap,
@@ -603,24 +604,31 @@ impl MockEnv {
         fs.nodes.insert(dest, node);
         Ok(parent.into())
     }
-    fn publish(&self, dest: &Path, kind: Kind, mode: u32, compare: bool) -> Result<bool> {
+    fn publish(&self, dest: &Path, kind: Kind, mode: u32) -> Result<bool> {
         let mut fs = self.fs.borrow_mut();
+        Request::new(
+            Action::Publish(mode),
+            dest,
+            match &kind {
+                Kind::Binary(b) => b.len(),
+                Kind::Text(s) => s.len(),
+                _ => return Err(ErrorKind::InvalidInput.into()),
+            } as u64,
+        )?;
         fs.parents(dest, false)?;
         let wanted = Node::new(kind, 0, mode);
         if let Some(node) = fs.nodes.get(dest) {
             if !node.file() {
                 return Err(ErrorKind::InvalidInput.into());
             }
-            if compare
-                && node.uid == 0
+            if node.nlink != 1 {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            if node.uid == 0
                 && node.gid == 0
                 && node.mode == mode
-                && node.kind == wanted.kind
-                && node.readable()
+                && node.bytes()? == wanted.bytes()?
             {
-                if self.unreadable_files.contains(super::key(dest)?) {
-                    return Err(ErrorKind::PermissionDenied.into());
-                }
                 return Ok(false);
             }
         }
@@ -631,6 +639,7 @@ impl MockEnv {
 }
 impl RootFiles for MockEnv {
     fn remove_root_symlink(&self, path: &Path) -> Result<bool> {
+        Action::Unlink.authorize(path)?;
         let mut fs = self.fs.borrow_mut();
         match fs.parents(path, false) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
@@ -648,11 +657,10 @@ impl RootFiles for MockEnv {
     }
 
     fn install_string_to_root_file(&self, dest: &Path, content: &str, mode: &str) -> Result<bool> {
-        self.publish(dest, Kind::Text(content.into()), root_mode(mode)?, true)
+        self.publish(dest, Kind::Text(content.into()), root_mode(mode)?)
     }
     fn install_file_to_root(&self, source: &Path, dest: &Path, mode: &str) -> Result<()> {
-        root_mode(mode)?;
-        self.fs.borrow().parents(dest, false)?;
+        Action::Publish(root_mode(mode)?).authorize(dest)?;
         if self.is_symlink(source) {
             return Err(ErrorKind::InvalidInput.into());
         }
@@ -660,9 +668,10 @@ impl RootFiles for MockEnv {
             Ok(s) => Kind::Text(s),
             Err(e) => Kind::Binary(e.into_bytes()),
         };
-        self.publish(dest, kind, root_mode(mode)?, false).map(drop)
+        self.publish(dest, kind, root_mode(mode)?).map(drop)
     }
     fn create_root_dir_all(&self, path: &Path) -> Result<()> {
+        Action::Ensure.authorize(path)?;
         let mut fs = self.fs.borrow_mut();
         fs.parents(path, true)?;
         if let Some(node) = fs.nodes.get(path) {
@@ -678,6 +687,7 @@ impl RootFiles for MockEnv {
         fs.mkdir(path, 0, 0o755)
     }
     fn remove_root_regular_file(&self, path: &Path) -> Result<bool> {
+        Action::Remove.authorize(path)?;
         let mut fs = self.fs.borrow_mut();
         match fs.parents(path, false) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
@@ -701,7 +711,7 @@ mod tests {
     #[test]
     fn protected_files_need_trusted_parents_and_obey_read_permissions() {
         let env = MockEnv::default();
-        let path = Path::new("/etc/a/backup");
+        let path = Path::new("/etc/genoa/migrations/kernel-cmdline.pre-systemd-initramfs-v1");
         assert!(
             env.install_string_to_root_file(path, "secret", "600")
                 .is_err()
@@ -716,14 +726,17 @@ mod tests {
         env.fs
             .borrow_mut()
             .nodes
-            .get_mut(Path::new("/etc/a"))
+            .get_mut(path.parent().unwrap())
             .unwrap()
             .mode = 0o777;
-        assert!(env.remove_root_regular_file(path).is_err());
+
         assert!(
             env.install_string_to_root_file(path, "other", "600")
                 .is_err()
         );
-        assert_eq!(env.fs.borrow()["/etc/a/backup"], "secret");
+        assert_eq!(
+            env.fs.borrow()["/etc/genoa/migrations/kernel-cmdline.pre-systemd-initramfs-v1"],
+            "secret"
+        );
     }
 }

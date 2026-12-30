@@ -551,7 +551,7 @@ fn root_removal_checks_ancestors_before_reporting_absence() {
         );
     }
     assert!(
-        !env.remove_root_regular_file(Path::new("/etc/missing/file"))
+        !env.remove_root_regular_file(Path::new("/etc/genoa/migrations/nvidia-initramfs.pending"))
             .unwrap()
     );
     assert!(env.operations.borrow().is_empty());
