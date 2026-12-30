@@ -7,14 +7,7 @@ use std::io::{Error, Result};
 // Match exact names on native filesystems. A FAT mount can hold the
 // conventional initramfs too, so the file extension cannot decide this.
 pub(super) fn image_query<'a>(directory: &'a str, name: &'a str) -> Vec<&'a str> {
-    let mut query = vec![
-        "/usr/bin/find",
-        directory,
-        "-mindepth",
-        "1",
-        "-maxdepth",
-        "1",
-    ];
+    let mut query = vec!["find", directory, "-mindepth", "1", "-maxdepth", "1"];
     query.extend(["(", "-name", name, "-o", "-iname", name]);
     query.extend(["(", "-fstype", "vfat", "-o", "-fstype", "exfat", ")", ")"]);
     query.extend(["-printf", "%y"]);
@@ -43,8 +36,7 @@ fn backup_image(sys: &impl CmdExecutor, image: &str) -> Result<String> {
         .rsplit_once('/')
         .ok_or_else(|| Error::other("Invalid boot image path"))?;
     let prefix = format!("/var/tmp/genoa-{name}.");
-    let output =
-        sys.command_output("sudo", &["/usr/bin/mktemp", &format!("{prefix}XXXXXXXXXX")])?;
+    let output = sys.command_output("sudo", &["mktemp", &format!("{prefix}XXXXXXXXXX")])?;
     let backup = output.trim();
     let suffix = backup.strip_prefix(&prefix).unwrap_or("");
     if suffix.len() != 10 || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
@@ -52,7 +44,7 @@ fn backup_image(sys: &impl CmdExecutor, image: &str) -> Result<String> {
             "Unexpected boot image backup path from mktemp",
         ));
     }
-    if let Err(error) = sys.run_cmd("sudo", &["/usr/bin/cp", "-T", "--", image, backup]) {
+    if let Err(error) = sys.run_cmd("sudo", &["cp", "-T", "--", image, backup]) {
         discard_backup(sys, backup);
         return Err(error);
     }
@@ -60,7 +52,7 @@ fn backup_image(sys: &impl CmdExecutor, image: &str) -> Result<String> {
 }
 
 fn discard_backup(sys: &impl CmdExecutor, backup: &str) {
-    if let Err(error) = sys.run_cmd("sudo", &["/usr/bin/rm", "--", backup]) {
+    if let Err(error) = sys.run_cmd("sudo", &["rm", "--", backup]) {
         eprintln!("   ⚠️  Could not remove boot image backup {backup}: {error}");
     }
 }
@@ -86,8 +78,8 @@ impl PreviousImage {
         boot_paths::check_directory(sys, dir, false)?;
         let present = existing_image(sys, path)?;
         match self {
-            Self::Existing(copy) => sys.run_cmd("sudo", &["/usr/bin/cp", "-T", "--", copy, path]),
-            Self::Absent if present => sys.run_cmd("sudo", &["/usr/bin/rm", "--", path]),
+            Self::Existing(copy) => sys.run_cmd("sudo", &["cp", "-T", "--", copy, path]),
+            Self::Absent if present => sys.run_cmd("sudo", &["rm", "--", path]),
             Self::Absent => Ok(()),
         }
     }
@@ -158,7 +150,7 @@ mod tests {
         std::fs::write(&sibling, "unrelated").unwrap();
         let query = image_query(dir.path().to_str().unwrap(), "initramfs-linux.img");
         let probe = || {
-            let output = std::process::Command::new(query[0])
+            let output = crate::live_env::command::system(query[0])
                 .args(&query[1..])
                 .output()
                 .unwrap();

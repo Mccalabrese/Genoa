@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 const GEOCLUE_CONF_PATH: &str = "/etc/geoclue/geoclue.conf";
 const BEACONDB_GEOLOCATE_URL: &str = "https://api.beacondb.net/v1/geolocate";
-const SYSTEM_RUSTUP: &str = "/usr/bin/rustup";
+
 const CONFIG_TEMPLATE: &str = include_str!("../../../.config/rust-dotfiles/config.toml.template");
 
 /// Repository-owned files installed as user-facing symlinks on a fresh Genoa
@@ -1002,7 +1002,7 @@ pub fn build_custom_apps(
                 if sys
                     .run_cmd_in_dir(
                         &app_path,
-                        SYSTEM_RUSTUP,
+                        "rustup",
                         &["run", "stable", "cargo", "build", "--release", "-q"],
                     )
                     .is_ok()
@@ -1270,12 +1270,9 @@ pub fn finalize_setup(sys: &impl CmdExecutor, home: &Path) {
     if tpm_script.exists() {
         println!("   📦 Installing Tmux Plugins (Headless)...");
         // We capture output to avoid spamming the user's terminal unless it fails
-        if sys
-            .run_cmd(
-                tpm_script.to_str().unwrap_or("/tmp/tpm-install-plugins"),
-                &[],
-            )
-            .is_ok()
+        if tpm_script
+            .to_str()
+            .is_some_and(|script| sys.run_cmd(script, &[]).is_ok())
         {
             println!("   ✅ Tmux Plugins Installed");
         } else {
@@ -1308,10 +1305,7 @@ pub fn finalize_setup(sys: &impl CmdExecutor, home: &Path) {
 fn configure_neovim_health(sys: &impl CmdExecutor) {
     println!("   🦀 Installing Rust analyzer and Clippy...");
     if sys
-        .run_cmd(
-            SYSTEM_RUSTUP,
-            &["component", "add", "rust-analyzer", "clippy"],
-        )
+        .run_cmd("rustup", &["component", "add", "rust-analyzer", "clippy"])
         .is_ok()
     {
         println!("   ✅ Rust analyzer and Clippy ready");
@@ -1680,7 +1674,7 @@ setting = "preserved"
             *env.cmd_log.borrow(),
             vec![
                 (
-                    "/usr/bin/rustup".to_string(),
+                    "rustup".to_string(),
                     vec![
                         "component".to_string(),
                         "add".to_string(),

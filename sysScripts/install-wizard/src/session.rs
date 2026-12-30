@@ -485,10 +485,9 @@ fn plan_luks_migration(
             // Resolving a PARTUUID requires reading the block device. On a
             // normal Archinstall system that is intentionally not readable by
             // the desktop user, even though `/etc/kernel/cmdline` is.
-            let Ok(uuid) = sys.command_output(
-                "sudo",
-                &["/usr/bin/blkid", "-s", "UUID", "-o", "value", &device],
-            ) else {
+            let Ok(uuid) =
+                sys.command_output("sudo", &["blkid", "-s", "UUID", "-o", "value", &device])
+            else {
                 return Ok(None);
             };
             let uuid = uuid.trim();
@@ -529,7 +528,7 @@ fn has_active_crypttab_entries(sys: &impl CmdExecutor) -> Result<bool, std::io::
     // still need to inspect it before deciding that a LUKS migration is safe,
     // so use the fixed root-owned path instead of weakening its permissions.
     let contents = sys
-        .command_output("sudo", &["/usr/bin/cat", CRYPTTAB_PATH])
+        .command_output("sudo", &["cat", CRYPTTAB_PATH])
         .map_err(|error| {
             std::io::Error::other(format!(
                 "could not inspect the root-only {CRYPTTAB_PATH} before the LUKS migration: {error}"
@@ -1613,7 +1612,7 @@ server_names = ['cloudflare']
             (
                 "sudo".to_string(),
                 vec![
-                    "/usr/bin/blkid".to_string(),
+                    "blkid".to_string(),
                     "-s".to_string(),
                     "UUID".to_string(),
                     "-o".to_string(),
@@ -1680,7 +1679,7 @@ server_names = ['cloudflare']
         env.command_outputs.borrow_mut().insert(
             (
                 "sudo".to_string(),
-                vec!["/usr/bin/cat".to_string(), CRYPTTAB_PATH.to_string()],
+                vec!["cat".to_string(), CRYPTTAB_PATH.to_string()],
             ),
             "cryptroot UUID=01234567-89ab-cdef-0123-456789abcdef none luks\n".to_string(),
         );
@@ -2060,10 +2059,10 @@ server_names = ['cloudflare']
         for path in ["/etc/default/grub", "/boot/grub/grub.cfg"] {
             let env = MockEnv::with_uki();
             if path == "/etc/default/grub" {
-                env.mock_output("/usr/bin/sudo", GRUB_LOCATIONS, "/etc/default/grub:f");
+                env.mock_output("sudo", GRUB_LOCATIONS, "/etc/default/grub:f");
             } else {
-                env.mock_output("/usr/bin/sudo", GRUB_LOCATIONS, "/boot/grub:d");
-                env.mock_output("/usr/bin/sudo", GRUB_MENU, path);
+                env.mock_output("sudo", GRUB_LOCATIONS, "/boot/grub:d");
+                env.mock_output("sudo", GRUB_MENU, path);
             }
             configure_quiet_boot(&env).unwrap();
             env.mock_files
@@ -2187,11 +2186,7 @@ server_names = ['cloudflare']
             KERNEL_CMDLINE_PATH.into(),
             "root=UUID=example rw quiet loglevel=5\n".into(),
         );
-        env.mock_output(
-            "/usr/bin/sha256sum",
-            &["--", KERNEL_CMDLINE_PATH],
-            &"b".repeat(64),
-        );
+        env.mock_output("sha256sum", &["--", KERNEL_CMDLINE_PATH], &"b".repeat(64));
         configure_quiet_boot(&env).unwrap();
         assert_eq!(env.cmd_log.borrow().len(), 4);
     }

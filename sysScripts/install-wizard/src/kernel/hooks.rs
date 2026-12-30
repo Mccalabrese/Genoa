@@ -26,7 +26,7 @@ fn pacman_hook_available(sys: &impl CmdExecutor) -> bool {
         return false;
     }
     // HookDir may add higher-priority directories beyond the stock /etc one.
-    let Ok(dirs) = sys.command_output("/usr/bin/pacman-conf", &["HookDir"]) else {
+    let Ok(dirs) = sys.command_output("pacman-conf", &["HookDir"]) else {
         return false;
     };
     !dirs.trim().is_empty()
@@ -92,7 +92,7 @@ mod tests {
         let mut env = MockEnv::default();
         env.available_commands.insert(POST.into());
         env.command_outputs.borrow_mut().insert(
-            ("/usr/bin/pacman-conf".into(), vec!["HookDir".into()]),
+            ("pacman-conf".into(), vec!["HookDir".into()]),
             "/usr/share/libalpm/hooks/\n/etc/pacman.d/hooks/\n/custom/hooks/\n".into(),
         );
         let mut files = env.mock_files.borrow_mut();

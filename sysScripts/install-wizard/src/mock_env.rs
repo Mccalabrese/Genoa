@@ -51,6 +51,17 @@ pub struct MockEnv {
 }
 
 impl MockEnv {
+    fn package_probe(&self, option: &str, target: &str) -> std::io::Result<bool> {
+        let key = (
+            "pacman".into(),
+            vec![option.into(), "--".into(), target.into()],
+        );
+        if self.failing_commands.borrow().contains(&key) {
+            return Err(Error::other("Pacman query failed"));
+        }
+        Ok(self.installed_packages.contains(target))
+    }
+
     pub fn with_mkinitcpio() -> Self {
         let mut env = Self::default();
         env.available_commands.insert("mkinitcpio".into());
@@ -65,9 +76,9 @@ impl MockEnv {
             "--print-boot-path".into(),
         ]);
         crate::kernel::mock_firmware(&env, 0);
-        env.mock_output("/usr/bin/sudo", crate::kernel::inputs::GRUB_LOCATIONS, "");
+        env.mock_output("sudo", crate::kernel::inputs::GRUB_LOCATIONS, "");
         env.mock_output(
-            "/usr/bin/sha256sum",
+            "sha256sum",
             &["--", crate::kernel::inputs::CMDLINE],
             &"a".repeat(64),
         );
@@ -105,10 +116,10 @@ impl MockEnv {
 
     pub fn with_uki() -> Self {
         let mut env = Self::with_systemd_boot();
-        env.available_commands.insert("/usr/bin/bootctl".into());
+        env.available_commands.insert("bootctl".into());
         env.mock_output("sudo", &["bootctl", "--print-boot-path"], "/boot");
         for dir in ["/boot", "/boot/EFI/Linux"] {
-            env.mock_output("sudo", &["/usr/bin/realpath", "-e", "--", dir], dir);
+            env.mock_output("sudo", &["realpath", "-e", "--", dir], dir);
         }
         env.mock_dirs
             .borrow_mut()
@@ -120,7 +131,7 @@ impl MockEnv {
         env.command_outputs.borrow_mut().insert(
             (
                 "sudo".into(),
-                vec!["/usr/bin/bootctl".into(), "--print-stub-path".into()],
+                vec!["bootctl".into(), "--print-stub-path".into()],
             ),
             "/boot/EFI/Linux/arch-linux.efi\n".into(),
         );
@@ -130,6 +141,7 @@ impl MockEnv {
 
 impl CmdExecutor for MockEnv {
     fn run_cmd(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error> {
+        crate::live_env::command::build(cmd, args)?;
         let command = (
             cmd.to_string(),
             args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
@@ -155,6 +167,7 @@ impl CmdExecutor for MockEnv {
         Ok(())
     }
     fn command_output(&self, cmd: &str, args: &[&str]) -> Result<String, std::io::Error> {
+        crate::live_env::command::build(cmd, args)?;
         let key = (
             cmd.to_string(),
             args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>(),
@@ -190,6 +203,7 @@ impl CmdExecutor for MockEnv {
         }
     }
     fn run_cmd_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error> {
+        crate::live_env::command::build(cmd, args)?;
         self.cmd_log.borrow_mut().push((
             cmd.to_string(),
             args.iter().map(|s| s.to_string()).collect(),
@@ -197,6 +211,7 @@ impl CmdExecutor for MockEnv {
         Ok(())
     }
     fn run_cmd_silently_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error> {
+        crate::live_env::command::build(cmd, args)?;
         self.cmd_log.borrow_mut().push((
             cmd.to_string(),
             args.iter().map(|s| s.to_string()).collect(),
@@ -213,8 +228,11 @@ impl CmdExecutor for MockEnv {
     fn command_exists(&self, cmd: &str) -> bool {
         self.available_commands.contains(cmd)
     }
-    fn is_package_installed(&self, package: &str) -> bool {
-        self.installed_packages.contains(package)
+    fn is_package_installed(&self, package: &str) -> std::io::Result<bool> {
+        self.package_probe("-Q", package)
+    }
+    fn dependency_satisfied(&self, dependency: &str) -> std::io::Result<bool> {
+        self.package_probe("-T", dependency)
     }
     fn read_file_to_string(&self, path: &std::path::Path) -> Result<String, std::io::Error> {
         String::from_utf8(self.read_file_bytes(path)?)
@@ -594,7 +612,7 @@ impl CmdExecutor for MockEnv {
         if !self.is_regular_file(path)? {
             return Ok(false);
         }
-        self.run_cmd("sudo", &["/usr/bin/rm", "--", path_str])?;
+        self.run_cmd("sudo", &["rm", "--", path_str])?;
         self.mock_files.borrow_mut().remove(path_str);
         self.binary_files.borrow_mut().remove(path_str);
         self.modes.borrow_mut().remove(path_str);

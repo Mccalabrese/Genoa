@@ -1,5 +1,6 @@
 //! Only operate below root-controlled directories. We assume other root processes
 //! are trusted. These checks do not serialize competing administrators.
+use super::command::{elevated, output as run};
 use super::{regular_destination, root_mode, root_path};
 use std::fs::{File, symlink_metadata};
 use std::io::{Error, ErrorKind, Result};
@@ -28,27 +29,9 @@ pub(super) fn check_parents(path: &Path, creating: bool) -> Result<()> {
     Ok(())
 }
 
-fn sudo(program: &str) -> Command {
-    let mut cmd = Command::new("/usr/bin/sudo");
-    cmd.arg(program);
-    cmd
-}
-
-fn run(cmd: &mut Command) -> Result<String> {
-    let output = cmd.output()?;
-    if !output.status.success() {
-        return Err(Error::other(format!(
-            "Root file operation failed ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    String::from_utf8(output.stdout).map_err(|e| Error::new(ErrorKind::InvalidData, e))
-}
-
 pub(super) fn publish(source: File, dest: &Path, mode: &str) -> Result<()> {
     check_parents(dest, false)?;
-    publish_with(source, dest, mode, (0, 0), sudo)
+    publish_with(source, dest, mode, (0, 0), elevated)
 }
 
 // Pass the open source on stdin. No elevated process resolves a user-owned
@@ -64,7 +47,7 @@ fn publish_with(
     let len = source.metadata()?.len();
     let parent = dest.parent().ok_or(ErrorKind::InvalidInput)?;
     let template = parent.join(".genoa-install.XXXXXXXXXX");
-    let output = run(command("/usr/bin/mktemp").arg("--").arg(template))?;
+    let output = run(command("mktemp").arg("--").arg(template))?;
     let stage = Path::new(output.strip_suffix('\n').ok_or(ErrorKind::InvalidData)?);
     if stage.parent() != Some(parent)
         || stage == dest
@@ -80,7 +63,7 @@ fn publish_with(
         ));
     }
     let result = (|| {
-        run(command("/usr/bin/install")
+        run(command("install")
             .args([
                 "-T",
                 "-m",
@@ -105,19 +88,16 @@ fn publish_with(
                 dest.display()
             )));
         }
-        run(command("/usr/bin/sync").arg("--").arg(stage))?;
+        run(command("sync").arg("--").arg(stage))?;
         regular_destination(dest)?;
-        run(command("/usr/bin/mv")
-            .args(["-fT", "--"])
-            .arg(stage)
-            .arg(dest))?;
+        run(command("mv").args(["-fT", "--"]).arg(stage).arg(dest))?;
         Ok(())
     })();
     if result.is_err() {
-        let _ = run(command("/usr/bin/rm").args(["-f", "--"]).arg(stage));
+        let _ = run(command("rm").args(["-f", "--"]).arg(stage));
     }
     result?;
-    run(command("/usr/bin/sync").arg("--").arg(parent)).map_err(|e| {
+    run(command("sync").arg("--").arg(parent)).map_err(|e| {
         Error::other(format!(
             "Installed {} but failed to sync its directory: {e}",
             dest.display()
@@ -131,11 +111,11 @@ mod tests {
     use super::*;
     use std::fs;
     fn local(program: &str) -> Command {
-        Command::new(program)
+        super::super::command::system(program)
     }
     fn fail_before_rename(program: &str) -> Command {
-        if program == "/usr/bin/mv" {
-            Command::new("/usr/bin/false")
+        if program == "mv" {
+            local("false")
         } else {
             local(program)
         }

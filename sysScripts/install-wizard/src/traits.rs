@@ -1,3 +1,6 @@
+/// Use bare system tool names, including the first argument to sudo.
+/// LiveEnv resolves both under /usr/bin. Only unprivileged custom scripts
+/// and probes outside that directory use explicit absolute paths.
 pub trait CmdExecutor {
     fn run_cmd(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error>;
     fn command_output(&self, cmd: &str, args: &[&str]) -> Result<String, std::io::Error>;
@@ -12,7 +15,9 @@ pub trait CmdExecutor {
         args: &[&str],
     ) -> Result<(), std::io::Error>;
     fn command_exists(&self, cmd: &str) -> bool;
-    fn is_package_installed(&self, package: &str) -> bool;
+    /// Return false only for a confirmed miss. Propagate database and command errors.
+    fn is_package_installed(&self, package: &str) -> std::io::Result<bool>;
+    fn dependency_satisfied(&self, dependency: &str) -> std::io::Result<bool>;
     fn read_file_to_string(&self, path: &std::path::Path) -> Result<String, std::io::Error>;
     fn read_file_bytes(&self, path: &std::path::Path) -> std::io::Result<Vec<u8>>;
     /// Reject oversized records instead of accepting a truncated prefix.

@@ -1,11 +1,11 @@
 use crate::CmdExecutor;
+use crate::live_env::command;
 use colored::*;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use tempfile::Builder as TempDirBuilder;
 
 const NEW_REPO_DIR: &str = "Genoa";
@@ -40,7 +40,7 @@ pub fn migrate_legacy_users(home: &Path) {
         };
 
         // 2. Preserve transport (SSH vs HTTPS) and only swap repo path.
-        if let Ok(output) = Command::new("git")
+        if let Ok(output) = command::system("git")
             .current_dir(active_repo)
             .args(["remote", "get-url", "origin"])
             .output()
@@ -55,7 +55,7 @@ pub fn migrate_legacy_users(home: &Path) {
                     .replace("Mccalabrese/rust-wayland-power", "Mccalabrese/Genoa");
 
                 if migrated_origin != current_origin {
-                    let _ = Command::new("git")
+                    let _ = command::system("git")
                         .current_dir(active_repo)
                         .args(["remote", "set-url", "origin", migrated_origin.as_str()])
                         .status();
@@ -473,7 +473,7 @@ pub fn expected_binary_names(app_path: &Path, app_name: &str) -> HashSet<String>
         );
         HashSet::from([app_name.to_string()])
     };
-    let metadata = match Command::new("/usr/bin/rustup")
+    let metadata = match command::system("rustup")
         .args([
             "run",
             "stable",

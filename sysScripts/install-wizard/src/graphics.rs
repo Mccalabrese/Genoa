@@ -185,7 +185,7 @@ pub fn setup_turing_gpu(
     let pac_conf_content = sys.read_file_to_string(pacman_conf)?;
     // An absent legacy driver is a normal fresh-install state, not an error.
     // Keep the presence check quiet so the user only sees actual failures.
-    let drivers_installed = sys.is_package_installed("nvidia-580xx-dkms");
+    let drivers_installed = sys.is_package_installed("nvidia-580xx-dkms")?;
     let is_legacy_nvidia = pac_conf_content.lines().any(|line| {
         let trimmed = line.trim_start();
         !trimmed.starts_with('#')
@@ -270,11 +270,12 @@ fn remove_conflicting_official_nvidia_packages(
         "libxnvctrl",
     ];
 
-    let installed = CONFLICTING_PACKAGES
-        .iter()
-        .copied()
-        .filter(|package| sys.is_package_installed(package))
-        .collect::<Vec<_>>();
+    let mut installed = Vec::new();
+    for &package in CONFLICTING_PACKAGES {
+        if sys.is_package_installed(package)? {
+            installed.push(package)
+        }
+    }
     if installed.is_empty() {
         return Ok(());
     }
@@ -1073,11 +1074,7 @@ mod tests {
                 rebuild,
                 (
                     "sudo".into(),
-                    vec![
-                        "/usr/bin/rm".into(),
-                        "--".into(),
-                        NVIDIA_REBUILD_PENDING.into()
-                    ]
+                    vec!["rm".into(), "--".into(), NVIDIA_REBUILD_PENDING.into()]
                 ),
             ]
         );
@@ -1123,11 +1120,7 @@ mod tests {
         );
         env.failing_commands.borrow_mut().insert((
             "sudo".into(),
-            vec![
-                "/usr/bin/rm".into(),
-                "--".into(),
-                LEGACY_UVM_BLACKLIST_PATH.into(),
-            ],
+            vec!["rm".into(), "--".into(), LEGACY_UVM_BLACKLIST_PATH.into()],
         ));
         assert!(apply_nvidia_configs(&NvidiaArch::Modern, &env).is_err());
         assert!(env.path_exists(Path::new(LEGACY_UVM_BLACKLIST_PATH)));
@@ -1179,11 +1172,7 @@ mod tests {
         let env = MockEnv::with_conventional_image();
         env.failing_commands.borrow_mut().insert((
             "sudo".into(),
-            vec![
-                "/usr/bin/rm".into(),
-                "--".into(),
-                NVIDIA_REBUILD_PENDING.into(),
-            ],
+            vec!["rm".into(), "--".into(), NVIDIA_REBUILD_PENDING.into()],
         ));
         assert!(apply_nvidia_configs(&NvidiaArch::Turing, &env).is_err());
         assert!(nvidia_rebuild_pending(&env).unwrap());

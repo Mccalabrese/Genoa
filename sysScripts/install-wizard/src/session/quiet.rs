@@ -58,7 +58,7 @@ fn source_digest(sys: &impl CmdExecutor) -> Result<String> {
             "Expected a regular file at /etc/kernel/cmdline.",
         ));
     }
-    let output = sys.command_output("/usr/bin/sha256sum", &["--", inputs::CMDLINE])?;
+    let output = sys.command_output("sha256sum", &["--", inputs::CMDLINE])?;
     let digest = output.split_ascii_whitespace().next().unwrap_or_default();
     if !valid_digest(digest) {
         return Err(Error::other(
@@ -226,7 +226,7 @@ mod tests {
         env.mock_files
             .borrow_mut()
             .insert("/proc/cmdline".into(), "rw".into());
-        let stub = &["/usr/bin/bootctl", "--print-stub-path"];
+        let stub = &["bootctl", "--print-stub-path"];
         for path in ["", "/boot/EFI/Linux/other.efi"] {
             env.mock_output("sudo", stub, path);
             configure_quiet_boot(&env).unwrap();

@@ -22,11 +22,12 @@ pub fn install_pacman_packages(
     sys: &impl CmdExecutor,
     packages: &[&str],
 ) -> Result<(), std::io::Error> {
-    let mut missing_packages: Vec<&str> = packages
-        .iter()
-        .copied()
-        .filter(|package| !sys.is_package_installed(package))
-        .collect();
+    let mut missing_packages = Vec::new();
+    for &package in packages {
+        if !sys.is_package_installed(package)? {
+            missing_packages.push(package)
+        }
+    }
     if missing_packages.is_empty() {
         return Ok(());
     }
@@ -65,7 +66,7 @@ fn transition_jack2_to_pipewire_if_needed(
     missing_packages: &mut Vec<&str>,
 ) -> Result<(), std::io::Error> {
     if !missing_packages.contains(&PIPEWIRE_JACK_PACKAGE)
-        || !sys.is_package_installed(JACK2_PACKAGE)
+        || !sys.is_package_installed(JACK2_PACKAGE)?
     {
         return Ok(());
     }
@@ -101,10 +102,7 @@ pub fn install_clepsydre_package(
     home: &Path,
 ) -> Result<(), std::io::Error> {
     let required_package = format!("{CLEPSYDRE_PACKAGE_ID}>={CLEPSYDRE_PACKAGE_VERSION}");
-    if sys
-        .command_output("pacman", &["-T", &required_package])
-        .is_ok()
-    {
+    if sys.dependency_satisfied(&required_package)? {
         return Ok(());
     }
 
@@ -250,6 +248,16 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn package_query_errors_stop_before_installing() {
+        let env = MockEnv::default();
+        env.failing_commands.borrow_mut().insert((
+            "pacman".into(),
+            vec!["-Q".into(), "--".into(), "foo".into()],
+        ));
+        assert!(install_pacman_packages(&env, &["foo"]).is_err());
+        assert!(env.cmd_log.borrow().is_empty());
+    }
+    #[test]
     fn test_install_pacman_packages_empty() {
         let env = MockEnv::default();
         let result = install_pacman_packages(&env, &[]);
@@ -354,18 +362,10 @@ mod tests {
 
     #[test]
     fn test_install_clepsydre_package_skips_download_when_required_version_is_installed() {
-        let env = MockEnv::default();
-        env.command_outputs.borrow_mut().insert(
-            (
-                "pacman".to_string(),
-                vec![
-                    "-T".to_string(),
-                    format!("{CLEPSYDRE_PACKAGE_ID}>={CLEPSYDRE_PACKAGE_VERSION}"),
-                ],
-            ),
-            String::new(),
-        );
-
+        let mut env = MockEnv::default();
+        env.installed_packages.insert(format!(
+            "{CLEPSYDRE_PACKAGE_ID}>={CLEPSYDRE_PACKAGE_VERSION}"
+        ));
         let result = install_clepsydre_package(&env, Path::new("/home/testuser"));
 
         assert!(result.is_ok());

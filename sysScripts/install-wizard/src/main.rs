@@ -14,11 +14,11 @@
 //!    securely without storing them in git.
 //! 5. **Safety:** Implements "Fail Fast" logic—if a critical step fails, the installer halts immediately.
 
+use crate::live_env::command;
 use colored::*;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 mod graphics;
 mod helpers;
@@ -65,12 +65,6 @@ use crate::user::{
 // Hardware Specific: AMD
 const AMD_PACKAGES: &[&str] = &["vulkan-radeon", "libva-mesa-driver", "xf86-video-amdgpu"];
 
-// The installer reaches sudo after running several helpers. Restrict command
-// lookup at process entry so none of those helpers—or sudo itself—can be
-// shadowed by an executable in a user-writable PATH directory.
-const TRUSTED_SYSTEM_PATH: &str = "/usr/bin:/bin";
-const SYSTEM_RUSTUP: &str = "/usr/bin/rustup";
-const SYSTEMD_INHIBIT: &str = "/usr/bin/systemd-inhibit";
 const IDLE_INHIBITED_ARGUMENT: &str = "--genoa-idle-inhibited";
 const CF_TOGGLE_HELPER_SOURCE: &str =
     "sysScripts/cloudflare-toggle/target/release/cf-toggle-helper";
@@ -115,11 +109,6 @@ const IDLE_SERVICE_UNITS: &[(&str, &str)] = &[
         include_str!("../../idle-manager/genoa-sway-idle.service"),
     ),
 ];
-fn restrict_command_path() {
-    // SAFETY: called by main before any threads or child processes exist; see
-    // Rust 2024's environment-mutation safety requirement.
-    unsafe { std::env::set_var("PATH", TRUSTED_SYSTEM_PATH) };
-}
 
 fn update_suspend_protection_enabled(home: &Path) -> bool {
     let path = home.join(".config/genoa/idle.toml");
@@ -172,7 +161,7 @@ fn run_with_suspend_protection(home: &Path, arguments: &[String]) -> Option<i32>
             return None;
         }
     };
-    let mut command = Command::new(SYSTEMD_INHIBIT);
+    let mut command = command::system("systemd-inhibit");
     command.args([
         "--what=sleep",
         "--mode=block",
@@ -343,11 +332,12 @@ fn retire_gtklock(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::io::Er
         return Ok(());
     }
 
-    let installed: Vec<&str> = RETIRED_GTKLOCK_PACKAGES
-        .iter()
-        .copied()
-        .filter(|package| sys.is_package_installed(package))
-        .collect();
+    let mut installed = Vec::new();
+    for &package in RETIRED_GTKLOCK_PACKAGES {
+        if sys.is_package_installed(package)? {
+            installed.push(package)
+        }
+    }
     if !installed.is_empty() {
         let mut args = vec!["pacman", "-R", "--noconfirm"];
         args.extend(installed);
@@ -385,7 +375,7 @@ fn offer_signed_release_migration(home: &Path, repo_root: &Path, options: &RunOp
     }
 
     println!("\n🔐 Completing the signed-release updater migration...");
-    match Command::new(&updater)
+    match command::explicit(&updater)
         .arg("--initialize-release-trust")
         .status()
     {
@@ -407,7 +397,7 @@ fn render_managed_compositor_config(home: &Path) -> Result<(), String> {
     if !settings.is_file() {
         return Err(format!("{} is not installed", settings.display()));
     }
-    let status = Command::new(&settings)
+    let status = command::explicit(&settings)
         .arg("--render-managed-config")
         .status()
         .map_err(|error| format!("could not start {}: {error}", settings.display()))?;
@@ -436,14 +426,15 @@ fn parse_run_options(args: &[String]) -> RunOptions {
 // ---------- Main Execution ------_-------
 
 fn main() {
-    restrict_command_path();
-    let home = dirs::home_dir().unwrap_or_else(|| {
-        eprintln!(
-            "{}",
-            "❌ Critical Error: Could not determine home directory.".red()
-        );
-        std::process::exit(1);
-    });
+    let home = dirs::home_dir()
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| {
+            eprintln!(
+                "{}",
+                "❌ Critical Error: Could not determine home directory.".red()
+            );
+            std::process::exit(1);
+        });
     let live_sys = LiveEnv;
     // 🚨 PREVENT FATAL ROOT EXECUTION 🚨
     // If run with sudo, home_dir() points to /root, which breaks dotfiles and cargo paths.
@@ -485,13 +476,12 @@ fn main() {
     // sudo is available to write that policy safely.
     let mut kernel_flavor = read_kernel_flavor(&live_sys).unwrap_or(KernelFlavor::Mainline);
 
+    if let Err(e) = live_sys.run_cmd("sudo", &["-v"]) {
+        eprintln!("❌ Sudo required: {e}");
+        std::process::exit(1);
+    }
     if refresh_mode {
         println!("{}", "🔄 Running in CONFIG REFRESH MODE".magenta().bold());
-        let status = Command::new("sudo").arg("-v").status().unwrap();
-        if !status.success() {
-            eprintln!("{}", "❌ Sudo required.".red());
-            std::process::exit(1);
-        }
         if let Err(e) = migrate_mkinitcpio_to_systemd_initramfs(&live_sys) {
             eprintln!("   ❌ Failed to migrate the initramfs configuration: {}", e);
             std::process::exit(1);
@@ -506,14 +496,6 @@ fn main() {
                 .green()
                 .bold()
         );
-
-        let status = Command::new("sudo")
-            .arg("-v")
-            .status()
-            .expect("Failed to sudo");
-        if !status.success() {
-            std::process::exit(1);
-        }
 
         if let Err(e) = migrate_mkinitcpio_to_systemd_initramfs(&live_sys) {
             eprintln!("   ❌ Failed to migrate the initramfs configuration: {}", e);
@@ -637,7 +619,7 @@ fn main() {
                     .prompt()
                     .unwrap_or(true);
                 if should_reboot {
-                    let _ = Command::new("sudo").arg("reboot").status();
+                    let _ = live_sys.run_cmd("sudo", &["reboot"]);
                 }
                 std::process::exit(0);
             }
@@ -657,9 +639,7 @@ fn main() {
         }
 
         println!("\n{}", "🦀 Setting up Rust (rustup)...".blue().bold());
-        let _ = Command::new(SYSTEM_RUSTUP)
-            .args(["default", "stable"])
-            .status();
+        let _ = live_sys.run_cmd_ignore_err("rustup", &["default", "stable"]);
     }
 
     // ==========================================
@@ -728,11 +708,7 @@ fn main() {
     // 2. Re-compile Rust Apps (Ensures updates to your tools are applied)
     println!("\n{}", "🦀 Syncing Custom Rust Apps...".blue().bold());
     // GUARANTEE Rust toolchain is loaded and set to stable (fixes GUI launcher bug)
-    let _ = Command::new(SYSTEM_RUSTUP)
-        .args(["default", "stable"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let _ = live_sys.run_cmd_silently_ignore_err("rustup", &["default", "stable"]);
 
     // Install the sidebar's packaged EDS dependency before compiling the app.
     if let Err(e) = install_clepsydre_package(&live_sys, &home) {

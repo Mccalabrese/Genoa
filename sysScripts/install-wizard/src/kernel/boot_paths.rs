@@ -20,7 +20,7 @@ fn discover(sys: &impl CmdExecutor, option: &str) -> Result<Option<String>> {
 }
 
 pub(super) fn roots(sys: &impl CmdExecutor) -> Result<Vec<String>> {
-    if !sys.command_exists("/usr/bin/bootctl") {
+    if !sys.command_exists("bootctl") {
         return Err(Error::other("UKI discovery requires /usr/bin/bootctl."));
     }
     let boot = preferred(sys)?;
@@ -60,7 +60,7 @@ pub(super) fn validate_uki(path: &str, roots: &[String]) -> Result<()> {
 // Only initial LTS setup may need to create the EFI/Linux directory.
 pub(super) fn check_directory(sys: &impl CmdExecutor, dir: &str, may_create: bool) -> Result<()> {
     let mode = if may_create { "-m" } else { "-e" };
-    let canonical = sys.command_output("sudo", &["/usr/bin/realpath", mode, "--", dir])?;
+    let canonical = sys.command_output("sudo", &["realpath", mode, "--", dir])?;
     if canonical.trim_end_matches('\n') != dir {
         return Err(Error::other(format!(
             "Refusing redirected boot directory: {dir}"

@@ -10,8 +10,9 @@ use std::io::{Read, Seek};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use tempfile::Builder as TempFileBuilder;
+pub(crate) mod command;
 mod root;
 
 pub struct LiveEnv;
@@ -27,64 +28,40 @@ fn effective_uid() -> u32 {
 
 impl CmdExecutor for LiveEnv {
     fn run_cmd(&self, cmd: &str, args: &[&str]) -> Result<(), Error> {
-        let status = Command::new(cmd).args(args).status()?;
-        if !status.success() {
-            return Err(Error::other(format!(
-                "Command '{}' with args {:?} failed",
-                cmd, args
-            )));
-        }
-        Ok(())
+        command::run(&mut command::build(cmd, args)?)
     }
-    fn command_output(&self, cmd: &str, args: &[&str]) -> Result<String, Error> {
-        let output = Command::new(cmd).args(args).output()?;
-        if !output.status.success() {
-            return Err(Error::other(format!(
-                "Command '{}' with args {:?} failed",
-                cmd, args
-            )));
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    fn command_output(&self, cmd: &str, args: &[&str]) -> std::io::Result<String> {
+        command::output(&mut command::build(cmd, args)?)
     }
     fn bootctl_probe(&self, option: &str) -> std::io::Result<Option<String>> {
-        let output = Command::new("/usr/bin/sudo")
-            .args(["/usr/bin/bootctl", option])
+        let output = command::elevated("bootctl")
+            .arg(option)
             .env("LC_ALL", "C")
             .output()?;
         bootctl_result(option, output.status.code(), &output.stdout, &output.stderr)
     }
-    fn run_cmd_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), Error> {
-        let _ = Command::new(cmd).args(args).status();
+    fn run_cmd_ignore_err(&self, cmd: &str, args: &[&str]) -> std::io::Result<()> {
+        let _ = command::build(cmd, args)?.status();
         Ok(())
     }
-    fn run_cmd_silently_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), Error> {
-        let _ = Command::new(cmd)
-            .args(args)
+    fn run_cmd_silently_ignore_err(&self, cmd: &str, args: &[&str]) -> std::io::Result<()> {
+        let _ = command::build(cmd, args)?
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
         Ok(())
     }
-    fn run_cmd_in_dir(&self, dir: &std::path::Path, cmd: &str, args: &[&str]) -> Result<(), Error> {
-        let status = Command::new(cmd).args(args).current_dir(dir).status()?;
-        if !status.success() {
-            return Err(Error::other(format!(
-                "Command '{}' with args {:?} failed",
-                cmd, args
-            )));
-        }
-        Ok(())
+    fn run_cmd_in_dir(&self, dir: &Path, cmd: &str, args: &[&str]) -> std::io::Result<()> {
+        command::run(command::build(cmd, args)?.current_dir(dir))
     }
     fn command_exists(&self, cmd: &str) -> bool {
-        command_exists_in_path(cmd, std::env::var_os("PATH").as_deref())
+        command::executable(cmd).is_some_and(|path| is_executable(&path))
     }
-    fn is_package_installed(&self, package: &str) -> bool {
-        Command::new("pacman")
-            .args(["-Q", package])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+    fn is_package_installed(&self, package: &str) -> std::io::Result<bool> {
+        command::pacman("-Q", package)
+    }
+    fn dependency_satisfied(&self, dependency: &str) -> std::io::Result<bool> {
+        command::pacman("-T", dependency)
     }
     fn read_file_to_string(&self, path: &Path) -> Result<String, Error> {
         read_to_string(path)
@@ -290,11 +267,11 @@ impl CmdExecutor for LiveEnv {
             return Ok(false);
         }
         root::check_parents(path, false)?;
-        self.run_cmd("sudo", &["/usr/bin/rm", "--", name])?;
+        self.run_cmd("sudo", &["rm", "--", name])?;
         self.run_cmd(
             "sudo",
             &[
-                "/usr/bin/sync",
+                "sync",
                 "--",
                 path.parent()
                     .and_then(Path::to_str)
@@ -407,27 +384,14 @@ fn is_executable(path: &Path) -> bool {
     let Ok(metadata) = metadata(path) else {
         return false;
     };
-    metadata.is_file() && (metadata.permissions().mode() & 0o111 != 0)
-}
-
-fn command_exists_in_path(cmd: &str, path_var: Option<&std::ffi::OsStr>) -> bool {
-    if cmd.is_empty() {
-        return false;
-    }
-    let cmd_path = Path::new(cmd);
-    if cmd_path.is_absolute() || cmd.contains('/') {
-        return is_executable(cmd_path);
-    }
-    let Some(path_var) = path_var else {
-        return false;
-    };
-    for dir in std::env::split_paths(path_var) {
-        let candidate = dir.join(cmd);
-        if is_executable(&candidate) {
-            return true;
-        }
-    }
-    false
+    metadata.is_file()
+        && rustix::fs::accessat(
+            rustix::fs::CWD,
+            path,
+            rustix::fs::Access::EXEC_OK,
+            rustix::fs::AtFlags::EACCESS,
+        )
+        .is_ok()
 }
 
 #[cfg(test)]
@@ -484,21 +448,9 @@ mod tests {
     }
 
     #[test]
-    fn test_command_exists_searches_path() {
-        let temp_dir = TempDir::new().unwrap();
-        let cmd_path = temp_dir.path().join("fakecmd");
-        fs::write(&cmd_path, "#!/bin/sh\n").unwrap();
-        make_executable(&cmd_path);
-
-        let path_var = std::env::join_paths([temp_dir.path()]).unwrap();
-        assert!(command_exists_in_path(
-            "fakecmd",
-            Some(path_var.as_os_str())
-        ));
-        assert!(!command_exists_in_path(
-            "missingcmd",
-            Some(path_var.as_os_str())
-        ));
+    fn command_lookup_uses_the_system_directory() {
+        assert!(LiveEnv.command_exists("install"));
+        assert!(!LiveEnv.command_exists("./install"));
     }
 
     #[test]
@@ -527,7 +479,7 @@ mod tests {
         std::os::unix::fs::symlink(&file, &link).unwrap();
         std::os::unix::fs::symlink(&missing, &dangling).unwrap();
         assert!(
-            Command::new("/usr/bin/mkfifo")
+            command::system("mkfifo")
                 .arg(&fifo)
                 .status()
                 .unwrap()

@@ -42,7 +42,7 @@ pub fn manages_boot(sys: &impl CmdExecutor) -> bool {
 // The installer user may not be able to traverse /boot. Only a successful
 // search with no matches proves absence. Never follow a grub symlink.
 pub(crate) const GRUB_LOCATIONS: &[&str] = &[
-    "/usr/bin/find",
+    "find",
     "-H",
     "/etc/default",
     "/boot",
@@ -54,7 +54,7 @@ pub(crate) const GRUB_LOCATIONS: &[&str] = &[
     "%p:%y",
 ];
 pub(crate) const GRUB_MENU: &[&str] = &[
-    "/usr/bin/find",
+    "find",
     "/boot/grub",
     "-maxdepth",
     "1",
@@ -65,10 +65,10 @@ pub(crate) const GRUB_MENU: &[&str] = &[
 ];
 
 fn grub_config_present(sys: &impl CmdExecutor) -> Result<bool> {
-    let matches = sys.command_output("/usr/bin/sudo", GRUB_LOCATIONS)?;
+    let matches = sys.command_output("sudo", GRUB_LOCATIONS)?;
     match matches.as_str() {
         "" => Ok(false),
-        "/boot/grub:d" => Ok(!sys.command_output("/usr/bin/sudo", GRUB_MENU)?.is_empty()),
+        "/boot/grub:d" => Ok(!sys.command_output("sudo", GRUB_MENU)?.is_empty()),
         // /etc/default/grub, a symlink, or an unexpected layout.
         _ => Ok(true),
     }
@@ -215,7 +215,7 @@ pub fn booted_from_uki(sys: &impl CmdExecutor, images: &[String]) -> bool {
     if images.is_empty() {
         return false;
     }
-    let Ok(path) = sys.command_output("sudo", &["/usr/bin/bootctl", "--print-stub-path"]) else {
+    let Ok(path) = sys.command_output("sudo", &["bootctl", "--print-stub-path"]) else {
         return false;
     };
     // bootctl resolves the stub to a Linux path. Never infer a mount from
@@ -245,7 +245,7 @@ fn same_fat_image(sys: &impl CmdExecutor, stub: &str, image: &str) -> bool {
     let Ok(mount) = sys.command_output(
         "sudo",
         &[
-            "/usr/bin/findmnt",
+            "findmnt",
             "--noheadings",
             "--raw",
             "--output",
@@ -265,7 +265,7 @@ fn same_fat_image(sys: &impl CmdExecutor, stub: &str, image: &str) -> bool {
     Path::new(stub).starts_with(root)
         && Path::new(image).starts_with(root)
         && sys
-            .command_output("sudo", &["/usr/bin/test", stub, "-ef", image])
+            .command_output("sudo", &["test", stub, "-ef", image])
             .is_ok()
 }
 
@@ -278,7 +278,7 @@ mod tests {
     fn only_manage_the_loader_that_started_this_boot() {
         let mut env = MockEnv::with_systemd_boot();
         assert!(manages_boot(&env));
-        env.available_commands.insert("/usr/bin/bootctl".into());
+        env.available_commands.insert("bootctl".into());
         env.command_outputs.borrow_mut().insert(
             ("sudo".into(), vec!["bootctl".into(), "is-installed".into()]),
             "yes\n".into(),
@@ -309,7 +309,7 @@ mod tests {
     fn private_boot_requires_a_successful_grub_probe() {
         let mut env = MockEnv::with_systemd_boot();
         env.unreadable_files.insert("/boot".into());
-        let sudo = "/usr/bin/sudo";
+        let sudo = "sudo";
         assert!(manages_boot(&env));
 
         for result in [
@@ -384,7 +384,7 @@ mod tests {
 
         env.mock_output(
             "sudo",
-            &["/usr/bin/realpath", "-e", "--", "/boot/EFI/Linux"],
+            &["realpath", "-e", "--", "/boot/EFI/Linux"],
             "/redirected",
         );
         assert!(uki_default_images(&env).unwrap().is_empty());
@@ -440,9 +440,9 @@ mod tests {
                 value.into(),
             );
         };
-        let bootctl = ["/usr/bin/bootctl", "--print-stub-path"];
+        let bootctl = ["bootctl", "--print-stub-path"];
         let findmnt = [
-            "/usr/bin/findmnt",
+            "findmnt",
             "--noheadings",
             "--raw",
             "--output",
@@ -453,7 +453,7 @@ mod tests {
         output(&bootctl, stub);
         output(&findmnt, "/boot vfat\n");
         assert!(!can_migrate_encrypted_root(&env).unwrap());
-        output(&["/usr/bin/test", stub, "-ef", image], "");
+        output(&["test", stub, "-ef", image], "");
         assert!(can_migrate_encrypted_root(&env).unwrap());
         for mount in [
             "/boot ext4",

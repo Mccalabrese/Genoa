@@ -54,7 +54,7 @@ pub(super) fn enabled_on_uefi(sys: &impl CmdExecutor) -> Result<bool> {
 // after lookup, so require the entry to be absent from the mounted directory.
 fn confirm_missing_variable(sys: &impl CmdExecutor) -> Result<()> {
     let fs = sys
-        .command_output("/usr/bin/findmnt", &["-nro", "FSTYPE", "-M", EFIVARS])
+        .command_output("findmnt", &["-nro", "FSTYPE", "-M", EFIVARS])
         .map_err(|e| Error::other(format!("Cannot verify efivarfs at {EFIVARS}: {e}")))?;
     if fs.trim() != "efivarfs" {
         return Err(Error::other(format!("Expected efivarfs at {EFIVARS}")));

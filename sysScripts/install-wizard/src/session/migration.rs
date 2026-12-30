@@ -39,7 +39,7 @@ fn backup(sys: &impl CmdExecutor, path: &'static str) -> Result<String> {
     }
     match sys.read_file_to_string(Path::new(path)) {
         Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-            sys.command_output("/usr/bin/sudo", &["/usr/bin/cat", "--", path])
+            sys.command_output("sudo", &["cat", "--", path])
         }
         result => result,
     }
@@ -290,11 +290,11 @@ mod tests {
         assert_stopped(&env);
 
         let env = interrupted(NEW, CMD);
-        env.mock_output("/usr/bin/sudo", GRUB_LOCATIONS, "/boot/grub:d");
-        env.mock_output("/usr/bin/sudo", GRUB_MENU, "/boot/grub/grub.cfg");
+        env.mock_output("sudo", GRUB_LOCATIONS, "/boot/grub:d");
+        env.mock_output("sudo", GRUB_MENU, "/boot/grub/grub.cfg");
         assert_stopped(&env);
         env.failing_commands.borrow_mut().insert((
-            "/usr/bin/sudo".into(),
+            "sudo".into(),
             GRUB_MENU.iter().map(|arg| (*arg).to_owned()).collect(),
         ));
         assert_stopped(&env);
@@ -302,7 +302,7 @@ mod tests {
         let env = interrupted(NEW, CMD);
         env.mock_output(
             "sudo",
-            &["/usr/bin/bootctl", "--print-stub-path"],
+            &["bootctl", "--print-stub-path"],
             "/boot/EFI/Linux/other.efi",
         );
         assert_stopped(&env);
@@ -342,7 +342,7 @@ mod tests {
             (LUKS_CMDLINE_MIGRATION_BACKUP_PATH, CMD),
         ] {
             env.unreadable_files.insert(path.into());
-            env.mock_output("/usr/bin/sudo", &["/usr/bin/cat", "--", path], contents);
+            env.mock_output("sudo", &["cat", "--", path], contents);
             env.symlink_paths
                 .borrow_mut()
                 .insert(path.into(), "/other".into());
@@ -656,7 +656,7 @@ mod tests {
         }
         let env = fixture();
         env.mock_output(
-            "/usr/bin/sudo",
+            "sudo",
             kernel::inputs::GRUB_LOCATIONS,
             "/etc/default/grub:f",
         );
