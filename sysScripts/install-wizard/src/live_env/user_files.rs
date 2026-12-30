@@ -1,6 +1,6 @@
 //! Atomic publication and edits that must keep the original inode.
 use super::private_dir;
-use crate::traits::{Publication, PublishError, PublishResult};
+use crate::traits::{Publication, PublishError, PublishResult, user_file_name};
 use rustix::fs::{Mode, OFlags, open};
 use std::fs::{self, File, Metadata, Permissions};
 use std::io::{self, Error, ErrorKind, Write};
@@ -62,7 +62,7 @@ fn stage_and_commit(
     policy: Publication,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<File> {
-    let name = path.file_name().ok_or(ErrorKind::InvalidInput)?;
+    let name = user_file_name(path)?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -138,4 +138,141 @@ fn stage_and_commit(
         stage.persist_noclobber(&dest).map_err(|e| e.error)?;
     }
     Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn interrupted_staging_never_exposes_partial_contents() {
+        for policy in [
+            Publication::Managed,
+            Publication::Private,
+            Publication::CreateOnly,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("config");
+            let interrupt = || {
+                publish_with(
+                    &dest,
+                    policy,
+                    |file| {
+                        file.write_all(b"partial")?;
+                        Err(ErrorKind::WriteZero.into())
+                    },
+                    |_| panic!("directory sync before publication"),
+                )
+            };
+            assert!(
+                matches!(interrupt(), Err(PublishError::BeforeCommit(e)) if e.kind()==ErrorKind::WriteZero)
+            );
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+            if policy != Publication::CreateOnly {
+                fs::write(&dest, "original").unwrap();
+                assert!(
+                    matches!(interrupt(), Err(PublishError::BeforeCommit(e)) if e.kind()==ErrorKind::WriteZero)
+                );
+                assert_eq!(fs::read_to_string(&dest).unwrap(), "original");
+                assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn sync_failure_after_commit_reports_visible_data() {
+        for policy in [
+            Publication::Managed,
+            Publication::Private,
+            Publication::CreateOnly,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("config");
+            let err = publish_with(
+                &dest,
+                policy,
+                |file| file.write_all(b"new"),
+                |_| Err(Error::other("sync failed")),
+            )
+            .unwrap_err();
+            assert!(matches!(err, PublishError::CommittedButNotDurable(_)));
+            assert_eq!(fs::read(&dest).unwrap(), b"new");
+            let wrapped: io::Error = err.into();
+            assert!(matches!(
+                wrapped.get_ref().unwrap().downcast_ref::<PublishError>(),
+                Some(PublishError::CommittedButNotDurable(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn files_appearing_during_staging_win_even_on_first_install() {
+        for policy in [
+            Publication::Managed,
+            Publication::Private,
+            Publication::CreateOnly,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("file");
+            let result = publish_with(
+                &dest,
+                policy,
+                |file| {
+                    file.write_all(b"installer")?;
+                    fs::write(&dest, "concurrent")
+                },
+                File::sync_all,
+            );
+            assert!(
+                matches!(result,Err(PublishError::BeforeCommit(e)) if e.kind()==ErrorKind::AlreadyExists)
+            );
+            assert_eq!(fs::read(&dest).unwrap(), b"concurrent");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn refuses_an_entry_swapped_during_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("config");
+        let other = dir.path().join("unrelated");
+        fs::write(&dest, "old").unwrap();
+        fs::write(&other, "other").unwrap();
+        let result = publish_with(
+            &dest,
+            Publication::Managed,
+            |file| {
+                file.write_all(b"new")?;
+                fs::remove_file(&dest)?;
+                symlink(&other, &dest)
+            },
+            File::sync_all,
+        );
+        assert!(matches!(result, Err(PublishError::BeforeCommit(_))));
+        assert!(dest.is_symlink());
+        assert_eq!(fs::read(&other).unwrap(), b"other");
+    }
+
+    #[test]
+    fn replacement_changes_inode_but_link_edits_keep_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("file");
+        let alias = dir.path().join("other");
+        publish(&dest, "old", Publication::Managed).unwrap();
+        let old = dest.metadata().unwrap().ino();
+        publish(&dest, "new", Publication::Managed).unwrap();
+        let new = dest.metadata().unwrap().ino();
+        assert_ne!(old, new);
+        fs::hard_link(&dest, &alias).unwrap();
+        for policy in [Publication::Managed, Publication::Private] {
+            assert!(matches!(
+                publish(&dest, "unexpected", policy),
+                Err(PublishError::BeforeCommit(_))
+            ));
+        }
+        edit_in_place(&alias, "edit").unwrap();
+        assert_eq!(dest.metadata().unwrap().ino(), new);
+        assert_eq!(fs::read(&dest).unwrap(), b"edit");
+    }
 }

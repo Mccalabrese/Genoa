@@ -181,19 +181,41 @@ impl FileSystem {
             _ => None,
         }
     }
+    // Dotfiles are frequently reached through a linked parent directory.
     fn resolve_link(&self, path: &Path) -> Result<PathBuf> {
-        let mut resolved = path.to_owned();
+        let mut current = path.to_owned();
         for _ in 0..40 {
-            let Some(Node {
-                kind: Kind::Symlink(target),
-                ..
-            }) = self.nodes.get(&resolved)
-            else {
+            let mut resolved = PathBuf::new();
+            let mut components = current.components();
+            let mut followed = false;
+            while let Some(part) = components.next() {
+                if part == std::path::Component::ParentDir {
+                    resolved.pop();
+                    continue;
+                }
+                resolved.push(part);
+                if let Some(Node {
+                    kind: Kind::Symlink(target),
+                    ..
+                }) = self.nodes.get(&resolved)
+                {
+                    resolved.pop();
+                    resolved.push(target);
+                    resolved.extend(components);
+                    followed = true;
+                    break;
+                }
+            }
+            if !followed {
                 return Ok(resolved);
-            };
-            resolved = resolved.parent().unwrap_or(Path::new("/")).join(target);
+            }
+            current = resolved;
         }
         Err(Error::other("Too many symlinks"))
+    }
+    fn resolve_entry(&self, path: &Path) -> Result<PathBuf> {
+        let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
+        Ok(self.resolve_link(parent)?.join(user_file_name(path)?))
     }
     fn lookup(&self, path: &Path) -> Result<&Node> {
         self.nodes
@@ -294,7 +316,14 @@ impl SystemProbe for MockEnv {
             .is_some_and(|n| matches!(n.kind, Kind::Symlink(_)))
     }
     fn is_regular_file(&self, path: &Path) -> Result<bool> {
-        Ok(self.fs.borrow().nodes.get(path).is_some_and(Node::file))
+        let fs = self.fs.borrow();
+        if path.file_name().is_none() {
+            return Ok(false);
+        }
+        Ok(fs
+            .nodes
+            .get(&fs.resolve_entry(path)?)
+            .is_some_and(Node::file))
     }
     fn read_file_to_string(&self, path: &Path) -> Result<String> {
         String::from_utf8(self.read_file_bytes(path)?)
@@ -529,6 +558,7 @@ impl MockEnv {
 
     fn commit_user_file(&self, path: &Path, content: &str, policy: Publication) -> Result<PathBuf> {
         let mut fs = self.fs.borrow_mut();
+        let dest = fs.resolve_entry(path)?;
         let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
         if policy == Publication::Private {
             fs.private(parent)?;
@@ -550,7 +580,7 @@ impl MockEnv {
         } else {
             0o644
         };
-        if let Some(old) = fs.nodes.get(path) {
+        if let Some(old) = fs.nodes.get(&dest) {
             if policy == Publication::CreateOnly {
                 return Err(ErrorKind::AlreadyExists.into());
             }
@@ -570,7 +600,7 @@ impl MockEnv {
         self.record(Operation::PublishUserFile(path.into()))?;
         let mut node = Node::new(Kind::Text(content.into()), USER, mode);
         node.gid = gid;
-        fs.nodes.insert(path.into(), node);
+        fs.nodes.insert(dest, node);
         Ok(parent.into())
     }
     fn publish(&self, dest: &Path, kind: Kind, mode: u32, compare: bool) -> Result<bool> {

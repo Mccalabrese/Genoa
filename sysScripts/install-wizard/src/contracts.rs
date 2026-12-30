@@ -322,3 +322,187 @@ fn failed_publication_preserves_contents_and_allows_a_retry() {
     assert!(!env.install_string_to_root_file(path, "new", "644").unwrap());
     assert_eq!(*env.operations.borrow(), [op.clone(), op]);
 }
+
+fn user_writes(sys: &(impl SystemProbe + UserConfig), base: &Path) {
+    sys.ensure_private_dir(base).unwrap();
+    let path = base.join("config");
+    let link = base.join("alias");
+    assert_eq!(
+        sys.edit_user_file_in_place(&path, "edit")
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+    sys.create_user_link(&path, &link).unwrap();
+    assert!(sys.edit_user_file_in_place(&link, "edit").is_err());
+    assert!(sys.publish_user_file(&link, "publish").is_err());
+    assert_eq!(
+        sys.create_user_file(&link, "seed").unwrap_err().kind(),
+        ErrorKind::AlreadyExists
+    );
+    assert!(!sys.path_exists(&path));
+    sys.create_user_file(&path, "seed").unwrap();
+    assert_eq!(
+        sys.create_user_file(&path, "replace").unwrap_err().kind(),
+        ErrorKind::AlreadyExists
+    );
+    assert!(sys.publish_user_file(&link, "replace").is_err());
+    assert_eq!(sys.read_file_to_string(&path).unwrap(), "seed");
+    sys.edit_user_file_in_place(&link, "edit").unwrap();
+    assert_eq!(sys.read_file_to_string(&path).unwrap(), "edit");
+    sys.publish_user_file(&path, "new").unwrap();
+    assert_eq!(sys.read_file_to_string(&link).unwrap(), "new");
+    assert!(sys.edit_user_file_in_place(base, "data").is_err());
+    assert!(sys.publish_user_file(base, "data").is_err());
+}
+
+#[test]
+fn user_file_publication_and_edit_contract() {
+    let tmp = tempfile::tempdir().unwrap();
+    user_writes(&LiveEnv, tmp.path());
+    user_writes(&MockEnv::default(), tmp.path());
+}
+
+fn permissions_contract(
+    sys: &(impl UserConfig + SystemProbe),
+    base: &Path,
+    chmod: impl Fn(&Path, u32),
+) {
+    let dest = base.join("file");
+    sys.ensure_private_dir(base).unwrap();
+    sys.publish_user_file(&dest, "old").unwrap();
+    for bits in [0o444, 0o400] {
+        chmod(&dest, bits);
+        for result in [
+            sys.publish_user_file(&dest, "replacement"),
+            sys.write_private_string_to_file(&dest, "secret"),
+        ] {
+            assert!(
+                matches!(result,Err(PublishError::BeforeCommit(e)) if e.kind()==ErrorKind::PermissionDenied)
+            );
+        }
+        assert_eq!(sys.read_file_to_string(&dest).unwrap(), "old");
+    }
+    chmod(&dest, 0o600);
+    for bits in [0o500, 0o300] {
+        chmod(base, bits);
+        let result = sys.publish_user_file(&dest, "replacement");
+        assert!(
+            matches!(result,Err(PublishError::BeforeCommit(e)) if e.kind()==ErrorKind::PermissionDenied)
+        );
+        assert_eq!(sys.read_file_to_string(&dest).unwrap(), "old");
+        sys.edit_user_file_in_place(&dest, "new").unwrap();
+        assert_eq!(sys.read_file_to_string(&dest).unwrap(), "new");
+        sys.edit_user_file_in_place(&dest, "old").unwrap();
+    }
+    chmod(base, 0o700);
+}
+
+#[test]
+fn file_and_directory_permissions_are_distinct() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let env = MockEnv::default();
+    permissions_contract(&env, tmp.path(), |path, mode| {
+        env.fs.borrow_mut().nodes.get_mut(path).unwrap().mode = mode
+    });
+    // Root can open directories regardless of the mode bits.
+    if !rustix::process::geteuid().is_root() {
+        permissions_contract(&LiveEnv, tmp.path(), |path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        });
+    }
+}
+
+#[test]
+fn mock_rejects_multi_link_and_foreign_files_without_falling_back() {
+    let env = MockEnv::default();
+    let path = Path::new("/home/test/config");
+    env.fs
+        .borrow_mut()
+        .insert(path.to_str().unwrap().into(), "old".into());
+    for (uid, gid, nlink) in [(1000, 1000, 2), (1000, 1001, 1), (1001, 1000, 1)] {
+        {
+            let mut fs = env.fs.borrow_mut();
+            let node = fs.nodes.get_mut(path).unwrap();
+            node.uid = uid;
+            node.gid = gid;
+            node.nlink = nlink;
+        }
+        assert!(matches!(
+            env.publish_user_file(path, "new"),
+            Err(PublishError::BeforeCommit(_))
+        ));
+        assert_eq!(env.fs.borrow()[path.to_str().unwrap()], "old");
+    }
+    assert!(env.operations.borrow().is_empty());
+}
+
+#[test]
+fn service_reload_follows_visible_changes_even_on_failure() {
+    use crate::mock_env::Operation;
+    let dir = Path::new("/home/test/.config/systemd/user");
+    let first = dir.join("first.service");
+    let second = dir.join("second.service");
+    for (failure, visible) in [
+        (Operation::PublishUserFile(first.clone()), false),
+        (Operation::SyncUserDirectory(dir.into()), true),
+        (Operation::PublishUserFile(second.clone()), true),
+    ] {
+        let env = MockEnv::default();
+        env.create_dir_all(dir).unwrap();
+        env.fail_next(failure.clone());
+        let err =
+            crate::publish_user_units(&env, [(first.clone(), "first"), (second.clone(), "second")])
+                .unwrap_err();
+        let publish_err = err
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<PublishError>()
+            .unwrap();
+        assert_eq!(
+            matches!(publish_err, PublishError::CommittedButNotDurable(_)),
+            matches!(failure, Operation::SyncUserDirectory(_))
+        );
+        assert_eq!(env.path_exists(&first), visible);
+        assert!(!env.path_exists(&second));
+        assert_eq!(env.user_commands().len(), usize::from(visible));
+        if visible {
+            assert_eq!(env.user_commands()[0].1, ["--user", "daemon-reload"]);
+        }
+    }
+}
+
+fn linked_directory(sys: &(impl UserConfig + SystemProbe), base: &Path) {
+    let repo = base.join("checkout");
+    let alias = base.join("waybar");
+    sys.create_dir_all(&repo).unwrap();
+    sys.create_user_link(&repo, &alias).unwrap();
+    let file = alias.join("config");
+    sys.create_user_file(&file, "first").unwrap();
+    assert!(sys.is_regular_file(&file).unwrap());
+    assert_eq!(
+        sys.read_file_to_string(&repo.join("config")).unwrap(),
+        "first"
+    );
+    sys.edit_user_file_in_place(&file, "edited").unwrap();
+    assert_eq!(
+        sys.read_file_to_string(&repo.join("config")).unwrap(),
+        "edited"
+    );
+    assert!(sys.create_user_file(&file, "seed again").is_err());
+    assert!(
+        sys.publish_user_file(&file.join("."), "unexpected")
+            .is_err()
+    );
+    assert!(sys.publish_user_file(&file.join(""), "unexpected").is_err());
+    assert_eq!(sys.read_file_to_string(&file).unwrap(), "edited");
+    assert!(sys.is_symlink(&alias));
+}
+
+#[test]
+fn published_templates_and_edits_follow_the_checkout_directory_link() {
+    let dir = tempfile::tempdir().unwrap();
+    linked_directory(&LiveEnv, dir.path());
+    linked_directory(&MockEnv::default(), dir.path());
+}

@@ -97,6 +97,17 @@ pub enum Publication {
     Private,
 }
 
+// Path::file_name normalizes trailing slashes and "/.". Do not silently turn
+// a directory-only spelling into permission to replace a regular file.
+pub(crate) fn user_file_name(path: &Path) -> IoResult<&std::ffi::OsStr> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.ends_with(b"/") || bytes.ends_with(b"/.") || bytes.contains(&0) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    path.file_name()
+        .ok_or_else(|| std::io::ErrorKind::InvalidInput.into())
+}
+
 pub trait UserConfig {
     fn remove_user_file(&self, path: &Path) -> IoResult<()>;
     fn copy_user_file(&self, src: &Path, dest: &Path, policy: CopyPolicy) -> IoResult<bool>;
