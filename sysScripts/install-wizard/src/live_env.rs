@@ -321,6 +321,10 @@ impl RootFiles for LiveEnv {
         let name = root_path(path)?;
         match symlink_metadata(path) {
             Ok(meta) if !meta.is_dir() => return Err(ErrorKind::NotADirectory.into()),
+            Ok(meta) if meta.uid() != 0 || meta.mode() & 0o022 != 0 => {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            Ok(_) => return Ok(()),
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
             _ => {}
         }
@@ -543,11 +547,17 @@ mod tests {
 
         assert!(LiveEnv.is_regular_file(&file).unwrap());
         assert!(!LiveEnv.is_regular_file(&missing).unwrap());
-        assert!(!LiveEnv.remove_root_regular_file(&missing).unwrap());
+        assert_eq!(
+            LiveEnv
+                .remove_root_regular_file(&missing)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
         for path in [dir.path(), &link, &dangling, &fifo] {
             assert!(!LiveEnv.is_regular_file(path).unwrap());
             let error = LiveEnv.remove_root_regular_file(path).unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied);
             assert!(fs::symlink_metadata(path).is_ok());
         }
         assert_eq!(fs::read_to_string(&file).unwrap(), "test");

@@ -1034,11 +1034,11 @@ mod tests {
         assert!(apply_nvidia_configs(&NvidiaArch::Modern, &env).is_err());
         assert!(nvidia_rebuild_pending(&env).unwrap());
         assert_eq!(
-            env.operations.borrow()[1],
+            env.operations.borrow()[0],
             Op::publish(NVIDIA_REBUILD_PENDING, 0o644)
         );
         assert_eq!(
-            env.operations.borrow()[2],
+            env.operations.borrow()[1],
             Op::publish("/etc/kernel/cmdline", 0o644)
         );
         assert!(

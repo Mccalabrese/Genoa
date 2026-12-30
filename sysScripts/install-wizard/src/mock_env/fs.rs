@@ -631,15 +631,17 @@ impl MockEnv {
 }
 impl RootFiles for MockEnv {
     fn remove_root_symlink(&self, path: &Path) -> Result<bool> {
-        root_path(path)?;
         let mut fs = self.fs.borrow_mut();
+        match fs.parents(path, false) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            result => result?,
+        }
         let Some(n) = fs.nodes.get(path) else {
             return Ok(false);
         };
         if !matches!(n.kind, Kind::Symlink(_)) {
             return Err(ErrorKind::InvalidInput.into());
         }
-        fs.parents(path, false)?;
         self.record(Operation::RemoveRootSymlink(path.into()))?;
         fs.nodes.remove(path);
         Ok(true)
@@ -663,31 +665,30 @@ impl RootFiles for MockEnv {
     fn create_root_dir_all(&self, path: &Path) -> Result<()> {
         let mut fs = self.fs.borrow_mut();
         fs.parents(path, true)?;
-        if fs
-            .nodes
-            .get(path)
-            .is_some_and(|n| n.kind != Kind::Directory)
-        {
-            return Err(ErrorKind::NotADirectory.into());
+        if let Some(node) = fs.nodes.get(path) {
+            if node.kind != Kind::Directory {
+                return Err(ErrorKind::NotADirectory.into());
+            }
+            if node.uid != 0 || node.mode & 0o022 != 0 {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            return Ok(());
         }
         self.record(Operation::CreateRootDirectory(path.into()))?;
-        fs.mkdir(path, 0, 0o755)?;
-        let dir = fs.nodes.get_mut(path).ok_or(ErrorKind::NotFound)?;
-        dir.uid = 0;
-        dir.gid = 0;
-        dir.mode = 0o755;
-        Ok(())
+        fs.mkdir(path, 0, 0o755)
     }
     fn remove_root_regular_file(&self, path: &Path) -> Result<bool> {
-        root_path(path)?;
         let mut fs = self.fs.borrow_mut();
+        match fs.parents(path, false) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            result => result?,
+        }
         let Some(node) = fs.nodes.get(path) else {
             return Ok(false);
         };
         if !node.file() {
             return Err(ErrorKind::InvalidInput.into());
         }
-        fs.parents(path, false)?;
         self.record(Operation::RemoveRootFile(path.into()))?;
         fs.nodes.remove(path);
         Ok(true)

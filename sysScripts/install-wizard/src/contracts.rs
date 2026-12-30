@@ -506,3 +506,53 @@ fn published_templates_and_edits_follow_the_checkout_directory_link() {
     linked_directory(&LiveEnv, dir.path());
     linked_directory(&MockEnv::default(), dir.path());
 }
+
+#[test]
+fn root_directory_creation_never_adopts_or_widens_an_existing_leaf() {
+    let env = MockEnv::default();
+    let path = Path::new("/etc/genoa");
+    env.fs.borrow_mut().dir(path.to_str().unwrap().into());
+    for (uid, mode, trusted) in [
+        (1000, 0o755, false),
+        (0, 0o775, false),
+        (0, 0o777, false),
+        (0, 0o700, true),
+        (0, 0o750, true),
+    ] {
+        let mut fs = env.fs.borrow_mut();
+        let dir = fs.nodes.get_mut(path).unwrap();
+        dir.uid = uid;
+        dir.gid = 42;
+        dir.mode = mode;
+        let before = fs.clone();
+        drop(fs);
+        assert_eq!(env.create_root_dir_all(path).is_ok(), trusted);
+        assert_eq!(*env.fs.borrow(), before);
+    }
+    assert!(env.operations.borrow().is_empty());
+}
+
+#[test]
+fn root_removal_checks_ancestors_before_reporting_absence() {
+    let env = MockEnv::default();
+    env.fs
+        .borrow_mut()
+        .link("/etc/redirect".into(), "/etc/kernel".into());
+    for path in ["/tmp/missing", "/etc/redirect/absent"] {
+        assert_eq!(
+            env.remove_root_regular_file(Path::new(path))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            env.remove_root_symlink(Path::new(path)).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+    }
+    assert!(
+        !env.remove_root_regular_file(Path::new("/etc/missing/file"))
+            .unwrap()
+    );
+    assert!(env.operations.borrow().is_empty());
+}

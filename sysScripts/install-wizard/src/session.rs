@@ -2016,12 +2016,11 @@ server_names = ['cloudflare']
         let result = enforce_session_order(&env, true, std::path::Path::new("/repo-root"));
         result.unwrap();
         let log = env.operations.borrow();
-        assert_eq!(log.len(), 4);
+        assert_eq!(log.len(), 3);
         assert_eq!(log[0], Op::publish("/usr/local/bin/genoa-proxy", 0o755));
-        assert_eq!(
-            log[1],
-            Op::CreateRootDirectory("/etc/greetd/genoa-sessions".into())
-        );
+        assert!(!log.contains(&Op::CreateRootDirectory(
+            "/etc/greetd/genoa-sessions".into()
+        )));
     }
     #[test]
     fn test_configure_tlp() {

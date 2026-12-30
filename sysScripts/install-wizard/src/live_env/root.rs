@@ -109,7 +109,10 @@ fn publish_with(
 /// Removal never follows the last component. The caller specifies the only
 /// acceptable entry type, keeping link retirement separate from regular files.
 pub(super) fn remove(path: &Path, symlink: bool) -> Result<bool> {
-    root_path(path)?;
+    match check_parents(path, false) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        result => result?,
+    }
     match symlink_metadata(path) {
         Ok(m) if (symlink && m.is_symlink()) || (!symlink && m.is_file()) => {}
         Ok(_) => {
@@ -121,7 +124,6 @@ pub(super) fn remove(path: &Path, symlink: bool) -> Result<bool> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     }
-    check_parents(path, false)?;
     run(elevated("rm").arg("--").arg(path))?;
     run(elevated("sync")
         .arg("--")
