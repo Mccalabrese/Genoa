@@ -1,7 +1,9 @@
 //! The only privileged boot command construction in the installer.
-use super::{LiveEnv, bootctl_result, command};
+use super::{LiveEnv, bootctl_result, command, root};
 use crate::kernel::{BootDirectory, BootImage, ImageBackup, LTS_PRESET_NAME, LTS_UKI_FILE_NAME};
+use crate::root_protocol::VERSION;
 use crate::traits::*;
+use std::io::Read;
 use std::io::{ErrorKind, Result};
 const GRUB_LOCATIONS: &[&str] = &[
     "-H",
@@ -114,27 +116,51 @@ impl BootManager for LiveEnv {
             image.path(),
         ]))
     }
-    fn reserve_backup(&self, image: BootImage<'_>) -> Result<String> {
+    fn backup_image(&self, image: BootImage<'_>) -> Result<String> {
         let (_, name) = image
             .path()
             .rsplit_once('/')
             .ok_or(ErrorKind::InvalidInput)?;
-        command::output(
-            command::elevated("mktemp").arg(format!("/var/tmp/genoa-{name}.XXXXXXXXXX")),
-        )
-    }
-    fn copy_to_backup(&self, image: BootImage<'_>, backup: &ImageBackup) -> Result<()> {
-        command::run(command::elevated("cp").args(["-T", "--", image.path(), backup.path()]))
+        let mut nonce = [0; 16];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+        let path = format!("/var/tmp/genoa-{name}.{:032x}", u128::from_ne_bytes(nonce));
+        boot_operation("boot-backup", image.path(), &path)?;
+        Ok(path)
     }
     fn restore_image(&self, backup: &ImageBackup, image: BootImage<'_>) -> Result<()> {
-        command::run(command::elevated("cp").args(["-T", "--", backup.path(), image.path()]))
+        boot_operation("boot-restore", image.path(), backup.path())
     }
     fn discard_backup(&self, backup: &ImageBackup) -> Result<()> {
-        command::run(command::elevated("rm").args(["--", backup.path()]))
+        boot_operation("boot-discard", "", backup.path())
     }
     fn remove_new_image(&self, image: BootImage<'_>) -> Result<()> {
-        command::run(command::elevated("rm").args(["--", image.path()]))
+        boot_operation("boot-remove", image.path(), "")
     }
+}
+
+fn boot_operation(action: &str, image: &str, backup: &str) -> Result<()> {
+    root::transact(
+        &[VERSION.into(), action.into(), image.into(), backup.into()],
+        None,
+    )
+    .map(drop)
+}
+
+// The worker independently checks bootctl's partitions without nesting sudo.
+pub(crate) fn worker_boot_roots() -> Result<Vec<String>> {
+    let mut roots = Vec::new();
+    for option in ["--print-boot-path", "--print-esp-path"] {
+        let output = command::system("bootctl")
+            .arg(option)
+            .env("LC_ALL", "C")
+            .output()?;
+        if let Some(path) =
+            bootctl_result(option, output.status.code(), &output.stdout, &output.stderr)?
+        {
+            roots.push(crate::kernel::boot_paths::parse_root(&path)?);
+        }
+    }
+    Ok(roots)
 }
 #[cfg(test)]
 mod tests {

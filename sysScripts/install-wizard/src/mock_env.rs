@@ -370,20 +370,16 @@ impl BootManager for MockEnv {
     fn sign_image(&self, image: BootImage<'_>) -> IoResult<()> {
         self.record(Operation::Sign(image.path().into()))
     }
-    fn reserve_backup(&self, image: BootImage<'_>) -> IoResult<String> {
+    fn backup_image(&self, image: BootImage<'_>) -> IoResult<String> {
         let (_, name) = image
             .path()
             .rsplit_once('/')
             .ok_or(ErrorKind::InvalidInput)?;
-        Ok(self.fs.borrow_mut().reserve_image_backup(name))
-    }
-    fn copy_to_backup(&self, image: BootImage<'_>, backup: &ImageBackup) -> IoResult<()> {
         self.record(Operation::Backup(image.path().into()))?;
-        // A mock snapshot records its source so swapping two backups fails.
         let mut fs = self.fs.borrow_mut();
-        let snapshot = fs.get_mut(backup.path()).ok_or(ErrorKind::NotFound)?;
-        *snapshot = image.path().into();
-        Ok(())
+        let path = fs.reserve_image_backup(name);
+        *fs.get_mut(&path).ok_or(ErrorKind::NotFound)? = image.path().into();
+        Ok(path)
     }
     fn restore_image(&self, backup: &ImageBackup, image: BootImage<'_>) -> IoResult<()> {
         self.record(Operation::Restore(image.path().into()))?;

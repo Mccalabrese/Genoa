@@ -365,8 +365,8 @@ pub trait BootManager {
     fn set_lts_default(&self) -> IoResult<()>;
     fn rebuild_initramfs(&self, scope: Presets) -> IoResult<()>;
     fn sign_image(&self, image: BootImage<'_>) -> IoResult<()>;
-    fn reserve_backup(&self, image: BootImage<'_>) -> IoResult<String>;
-    fn copy_to_backup(&self, image: BootImage<'_>, backup: &ImageBackup) -> IoResult<()>;
+    /// Publish a complete, synced 0600 snapshot off the boot filesystem.
+    fn backup_image(&self, image: BootImage<'_>) -> IoResult<String>;
     fn restore_image(&self, backup: &ImageBackup, image: BootImage<'_>) -> IoResult<()>;
     fn discard_backup(&self, backup: &ImageBackup) -> IoResult<()>;
     fn remove_new_image(&self, image: BootImage<'_>) -> IoResult<()>;

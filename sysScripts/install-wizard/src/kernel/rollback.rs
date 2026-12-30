@@ -19,24 +19,9 @@ pub(super) fn existing_image(sys: &impl BootManager, path: &str) -> Result<bool>
 
 fn backup_image(sys: &impl BootManager, image: &str) -> Result<ImageBackup> {
     // A root-owned 0600 copy off the ESP leaves room for mkinitcpio to build.
-    let (_, name) = image
-        .rsplit_once('/')
-        .ok_or_else(|| Error::other("Invalid boot image path"))?;
-    let prefix = format!("/var/tmp/genoa-{name}.");
-    let output = sys.reserve_backup(BootImage(image))?;
-    let backup = output.trim();
-    let suffix = backup.strip_prefix(&prefix).unwrap_or("");
-    if suffix.len() != 10 || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return Err(Error::other(
-            "Unexpected boot image backup path from mktemp",
-        ));
-    }
-    let backup = ImageBackup(backup.into());
-    if let Err(error) = sys.copy_to_backup(BootImage(image), &backup) {
-        discard_backup(sys, &backup);
-        return Err(error);
-    }
-    Ok(backup)
+    let path = sys.backup_image(BootImage(image))?;
+    super::boot_paths::backup_name(&path, Some(image))?;
+    Ok(ImageBackup(path))
 }
 
 fn discard_backup(sys: &impl BootManager, backup: &ImageBackup) {

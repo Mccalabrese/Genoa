@@ -11,12 +11,16 @@ fn discover(sys: &impl BootManager, option: Discovery) -> Result<Option<String>>
     let Some(output) = sys.bootctl_probe(option)? else {
         return Ok(None);
     };
+    parse_root(&output).map(Some)
+}
+
+pub(crate) fn parse_root(output: &str) -> Result<String> {
     let root = output.trim_end_matches('\n');
     // This value also goes into a quoted shell assignment in the LTS preset.
     if !root.starts_with('/') || !root[1..].split('/').all(safe_name) {
-        return Err(Error::other(format!("Invalid bootctl {option:?} result")));
+        return Err(Error::other("Invalid bootctl partition path"));
     }
-    Ok(Some(root.to_owned()))
+    Ok(root.to_owned())
 }
 
 pub(super) fn roots(sys: &(impl SystemProbe + BootManager)) -> Result<Vec<String>> {
@@ -83,4 +87,26 @@ pub(super) fn validate_initramfs(path: &str, roots: &[String]) -> Result<()> {
     Err(Error::other(format!(
         "Cannot safely back up initramfs at {path}"
     )))
+}
+
+pub(crate) fn validate_image(path: &str, roots: &[String]) -> Result<()> {
+    if path.ends_with(".efi") {
+        validate_uki(path, roots)
+    } else {
+        validate_initramfs(path, roots)
+    }
+}
+
+pub(crate) fn backup_name<'a>(path: &'a str, image: Option<&str>) -> Result<&'a str> {
+    if let Some(name) = path.strip_prefix("/var/tmp/")
+        && let Some((base, suffix)) = name.strip_prefix("genoa-").and_then(|n| n.rsplit_once('.'))
+        && safe_name(base)
+        && (base.ends_with(".efi") || base.ends_with(".img"))
+        && image.is_none_or(|p| p.rsplit_once('/').is_some_and(|(_, leaf)| leaf == base))
+        && suffix.len() == 32
+        && suffix.bytes().all(|c| c.is_ascii_hexdigit())
+    {
+        return Ok(name);
+    }
+    Err(std::io::ErrorKind::InvalidInput.into())
 }

@@ -4,7 +4,7 @@
 //! choice is written to `/etc/genoa/kernel-policy`, so later installer passes
 //! select matching NVIDIA modules instead of silently changing kernel tracks.
 
-mod boot_paths;
+pub(crate) mod boot_paths;
 mod hooks;
 pub mod inputs;
 mod rollback;
@@ -19,7 +19,7 @@ use crate::update::install_pacman_packages;
 const POLICY_PATH: &str = "/etc/genoa/kernel-policy";
 const LTS_PRESET_PATH: &str = "/etc/mkinitcpio.d/linux-lts.preset";
 // Only kernel policy can authorize mutation of a discovered image or a
-// checked mktemp backup. These paths may be on a private or FAT filesystem.
+// checked private backup. These paths may be on a private or FAT filesystem.
 pub struct BootImage<'a>(&'a str);
 pub struct BootDirectory<'a>(&'a str);
 pub struct ImageBackup(String);
@@ -955,7 +955,7 @@ mod tests {
     fn quiet_boot_stops_writing_after_image_recovery_fails() {
         let env = secure_env();
         let path = "/boot/EFI/Linux/zen.efi";
-        let backup = "/var/tmp/genoa-zen.efi.1234567890";
+        let backup = "/var/tmp/genoa-zen.efi.00000000000000000000001234567890";
         mock_uki(&env, "linux-zen", path);
         env.fs
             .borrow_mut()
@@ -1007,7 +1007,7 @@ mod tests {
             assert_eq!(count, usize::from(!preflight), "{error}");
             if restore_fails {
                 assert!(error.contains("Automatic recovery stopped"));
-                assert!(error.contains("/var/tmp/genoa-zen.efi.1234567890"));
+                assert!(error.contains("/var/tmp/genoa-zen.efi.00000000000000000000001234567890"));
                 assert_ne!(env.fs.borrow()["/etc/mkinitcpio.conf"], original);
             } else {
                 assert_eq!(env.fs.borrow()["/etc/mkinitcpio.conf"], original);
@@ -1056,11 +1056,11 @@ mod tests {
         let env = secure_env();
         let image = "/boot/EFI/Linux/main.efi";
         mock_uki(&env, "linux", image);
-        let backup = "/var/tmp/genoa-main.efi.1234567890";
+        let backup = "/var/tmp/genoa-main.efi.00000000000000000000001234567890";
         env.fail_next(Op::Backup(image.into()));
         assert!(rebuild_all(&env).is_err());
         let log = env.operations.borrow();
-        assert!(log.contains(&Op::DiscardBackup(backup.into())));
+        assert!(!log.contains(&Op::DiscardBackup(backup.into())));
         assert!(!env.path_exists(Path::new(backup)));
         assert!(!log.contains(&Op::RebuildAll));
     }
@@ -1092,7 +1092,7 @@ mod tests {
     fn failed_build_keeps_the_backup_if_restore_also_fails() {
         let env = secure_env();
         let path = "/boot/EFI/Linux/zen.efi";
-        let backup = "/var/tmp/genoa-zen.efi.1234567890";
+        let backup = "/var/tmp/genoa-zen.efi.00000000000000000000001234567890";
         mock_uki(&env, "linux-zen", path);
         env.fail_next(Op::RebuildAll);
         env.fail_next(Op::Restore(path.into()));

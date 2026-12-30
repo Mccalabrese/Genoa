@@ -1,6 +1,7 @@
 //! One operation per invocation. The only production starting point is /.
 //! Directory descriptors pin each lookup. Other privileged writers are trusted,
 //! and rechecks catch concurrent changes without serializing administrators.
+mod boot;
 use crate::root_protocol::{self, Action, Failure, HELPER, Outcome, Request, VERSION};
 use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
@@ -40,12 +41,23 @@ pub fn dispatch() -> Option<i32> {
 }
 
 fn run(args: &[String]) -> Outcome {
-    let request = Request::parse(args)?;
     let root = Root {
         dir: File::open("/")?,
         uid: Uid::ROOT,
         gid: Gid::ROOT,
     };
+    if let [version, op, image, backup] = args
+        && version == VERSION
+        && op.starts_with("boot-")
+    {
+        let roots = if op == "boot-discard" {
+            vec![]
+        } else {
+            crate::live_env::worker_boot_roots()?
+        };
+        return root.boot(op, image, backup, &roots, File::sync_all);
+    }
+    let request = Request::parse(args)?;
     root.execute(&request, std::io::stdin().lock(), File::sync_all)
 }
 
@@ -206,43 +218,64 @@ impl Root {
         bytes: &[u8],
         old: Option<&Metadata>,
     ) -> Result<()> {
-        // mkstemp semantics relative to the pinned directory. No stage name
-        // crosses the privilege boundary. The file starts private.
-        let mut random = [0u8; 16];
-        File::open("/dev/urandom")?.read_exact(&mut random)?;
-        let stage = format!(".genoa-install.{:032x}", u128::from_ne_bytes(random));
-        let mut file = File::from(fs::openat(
-            dir,
-            stage.as_str(),
-            SAFE | OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY,
-            Mode::from_raw_mode(0o600),
-        )?);
-        let result = (|| -> Result<()> {
+        staged_replace(dir, name, old, bytes.len() as u64, |file| {
             file.write_all(bytes)?;
-            self.set_metadata(&file, mode)?;
-            file.sync_all()?;
-            let m = file.metadata()?;
-            if !m.is_file() || m.nlink() != 1 || m.len() != bytes.len() as u64 {
-                return Err(Error::other("Incomplete root stage"));
-            }
-            let current = inspect(dir, name, Action::Publish(mode))?;
-            check_snapshot(old, current.as_ref())?;
-            if old.is_some() {
-                fs::renameat(dir, stage.as_str(), dir, name)?;
-            } else {
-                fs::renameat_with(dir, stage.as_str(), dir, name, RenameFlags::NOREPLACE)?;
-            }
-            Ok(())
-        })();
-        if let Err(error) = &result
-            && let Err(cleanup) = fs::unlinkat(dir, stage.as_str(), AtFlags::empty())
-        {
-            return Err(Error::other(format!(
-                "{error}. Cleanup of {stage} failed: {cleanup}"
-            )));
-        }
-        result
+            self.set_metadata(file, mode)
+        })
     }
+}
+
+fn staged_replace(
+    dir: &File,
+    name: &OsStr,
+    old: Option<&Metadata>,
+    len: u64,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
+    // mkstemp semantics relative to the pinned directory. No stage name
+    // crosses the privilege boundary. The file starts private.
+    let mut random = [0u8; 16];
+    File::open("/dev/urandom")?.read_exact(&mut random)?;
+    let stage = format!(".genoa-install.{:032x}", u128::from_ne_bytes(random));
+    let mut file = File::from(fs::openat(
+        dir,
+        stage.as_str(),
+        SAFE | OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY,
+        Mode::from_raw_mode(0o600),
+    )?);
+    let result = (|| -> Result<()> {
+        write(&mut file)?;
+        file.sync_all()?;
+        let m = file.metadata()?;
+        if !m.is_file() || m.nlink() != 1 || m.len() != len {
+            return Err(Error::other("Incomplete root stage"));
+        }
+        let current = regular_entry(dir, name)?;
+        check_snapshot(Some(&m), regular_entry(dir, OsStr::new(&stage))?.as_ref())?;
+        check_snapshot(old, current.as_ref())?;
+        if old.is_some() {
+            fs::renameat(dir, stage.as_str(), dir, name)?;
+        } else {
+            fs::renameat_with(dir, stage.as_str(), dir, name, RenameFlags::NOREPLACE)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = &result
+        && let Err(cleanup) = fs::unlinkat(dir, stage.as_str(), AtFlags::empty())
+    {
+        return Err(Error::other(format!(
+            "{error}. Cleanup of {stage} failed: {cleanup}"
+        )));
+    }
+    result
+}
+
+fn regular_entry(dir: &File, name: &OsStr) -> Result<Option<Metadata>> {
+    let entry = inspect(dir, name, Action::Remove)?;
+    if entry.as_ref().is_some_and(|m| m.nlink() != 1) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    Ok(entry)
 }
 
 fn check_snapshot(expected: Option<&Metadata>, current: Option<&Metadata>) -> Result<()> {

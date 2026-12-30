@@ -222,3 +222,131 @@ fn unchanged_bytes_cannot_hide_a_replaced_inode() {
     ));
     assert_eq!(fs::read(file).unwrap(), b"old");
 }
+
+const IMAGE: &str = "/boot/EFI/Linux/main.efi";
+const SAVED: &str = "/var/tmp/genoa-main.efi.0123456789abcdef0123456789abcdef";
+
+fn boot_fixture() -> (
+    tempfile::TempDir,
+    Root,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let (tmp, root) = fixture();
+    let image = tmp.path().join(&IMAGE[1..]);
+    let saved = tmp.path().join(&SAVED[1..]);
+    fs::create_dir_all(image.parent().unwrap()).unwrap();
+    fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    fs::set_permissions(saved.parent().unwrap(), Permissions::from_mode(0o1777)).unwrap();
+    fs::write(&image, b"original").unwrap();
+    (tmp, root, image, saved)
+}
+
+#[test]
+fn boot_recovery_replaces_atomically_and_keeps_snapshot_on_sync_failure() {
+    let (_tmp, root, image, saved) = boot_fixture();
+    let roots = ["/boot".into()];
+    let run = |op, src, dst| root.boot(op, src, dst, &roots, File::sync_all);
+    assert!(run("boot-backup", IMAGE, SAVED).unwrap());
+    assert_eq!(fs::metadata(&saved).unwrap().mode() & 0o7777, 0o600);
+    fs::write(&image, b"failed build").unwrap();
+    let old = File::open(&image).unwrap();
+    assert!(run("boot-backup", IMAGE, SAVED).is_err());
+    assert!(matches!(
+        root.boot("boot-restore", IMAGE, SAVED, &roots, |_| Err(Error::other(
+            "sync"
+        ))),
+        Err(Failure::Committed(_))
+    ));
+    assert_eq!(fs::read(&image).unwrap(), b"original");
+    assert_eq!(fs::read(&saved).unwrap(), b"original");
+    assert_ne!(
+        old.metadata().unwrap().ino(),
+        fs::metadata(&image).unwrap().ino()
+    );
+    fs::remove_file(&image).unwrap();
+    assert!(run("boot-restore", IMAGE, SAVED).unwrap());
+    assert_eq!(fs::read(&image).unwrap(), b"original");
+    assert!(run("boot-discard", "", SAVED).unwrap());
+    assert!(run("boot-remove", IMAGE, "").unwrap());
+    assert!(!saved.exists() && !image.exists());
+}
+
+#[test]
+fn boot_worker_rejects_links_untrusted_parents_and_wrong_partitions() {
+    let (tmp, root, image, saved) = boot_fixture();
+    let target = tmp.path().join("other");
+    fs::write(&target, "unrelated").unwrap();
+    let run = |op, src, dst| root.boot(op, src, dst, &["/boot".into()], File::sync_all);
+    assert!(
+        root.boot(
+            "boot-backup",
+            IMAGE,
+            SAVED,
+            &["/efi".into()],
+            File::sync_all
+        )
+        .is_err()
+    );
+    assert!(
+        run(
+            "boot-backup",
+            IMAGE,
+            "/var/tmp/genoa-other.efi.0123456789abcdef0123456789abcdef"
+        )
+        .is_err()
+    );
+    assert!(run("boot-backup", "/boot/../etc/foo.img", SAVED).is_err());
+    fs::set_permissions(saved.parent().unwrap(), Permissions::from_mode(0o777)).unwrap();
+    assert!(run("boot-backup", IMAGE, SAVED).is_err());
+    fs::set_permissions(saved.parent().unwrap(), Permissions::from_mode(0o1777)).unwrap();
+    symlink(&target, &saved).unwrap();
+    for op in ["boot-backup", "boot-restore"] {
+        assert!(run(op, IMAGE, SAVED).is_err());
+    }
+    assert!(run("boot-discard", "", SAVED).is_err());
+    fs::remove_file(&saved).unwrap();
+    run("boot-backup", IMAGE, SAVED).unwrap();
+    fs::remove_file(&image).unwrap();
+    symlink(&target, &image).unwrap();
+    assert!(run("boot-restore", IMAGE, SAVED).is_err());
+    assert!(run("boot-remove", IMAGE, "").is_err());
+    assert!(image.is_symlink());
+    assert_eq!(fs::read(&target).unwrap(), b"unrelated");
+    fs::remove_file(&image).unwrap();
+    let moved = tmp.path().join("moved");
+    fs::rename(image.parent().unwrap(), &moved).unwrap();
+    symlink(moved, image.parent().unwrap()).unwrap();
+    assert!(run("boot-restore", IMAGE, SAVED).is_err());
+    assert_eq!(fs::read(saved).unwrap(), b"original");
+}
+
+#[test]
+fn out_of_space_never_truncates_image_or_consumes_backup() {
+    let (_tmp, root, image, saved) = boot_fixture();
+    root.boot(
+        "boot-backup",
+        IMAGE,
+        SAVED,
+        &["/boot".into()],
+        File::sync_all,
+    )
+    .unwrap();
+    fs::write(&image, b"current").unwrap();
+    let dir = File::open(image.parent().unwrap()).unwrap();
+    let error = staged_replace(
+        &dir,
+        image.file_name().unwrap(),
+        Some(&fs::metadata(&image).unwrap()),
+        8,
+        |stage| {
+            stage.write_all(b"par")?;
+            Err(ErrorKind::StorageFull.into())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::StorageFull);
+    assert_eq!(fs::read(&image).unwrap(), b"current");
+    assert_eq!(fs::read(saved).unwrap(), b"original");
+    assert_eq!(fs::read_dir(image.parent().unwrap()).unwrap().count(), 1);
+}

@@ -211,6 +211,14 @@ impl std::error::Error for Failure {
 pub type Outcome = std::result::Result<bool, Failure>;
 
 impl Failure {
+    pub fn context(self, label: &str) -> Self {
+        let wrap = |e: Error| Error::new(e.kind(), format!("{label}: {e}"));
+        match self {
+            Self::Rejected(e) => Self::Rejected(wrap(e)),
+            Self::Committed(e) => Self::Committed(wrap(e)),
+            Self::Unconfirmed(e) => Self::Unconfirmed(wrap(e)),
+        }
+    }
     pub fn into_io(self) -> Error {
         let kind = match &self {
             Self::Rejected(e) | Self::Committed(e) | Self::Unconfirmed(e) => e.kind(),

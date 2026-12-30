@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tempfile::Builder as TempFileBuilder;
 mod boot;
+pub(crate) use boot::worker_boot_roots;
 mod command;
 mod root;
 mod user_files;

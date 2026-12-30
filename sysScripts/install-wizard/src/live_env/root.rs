@@ -23,7 +23,7 @@ pub(super) fn transact(args: &[String], source: Option<File>) -> Result<bool> {
     cmd.args(["--", HELPER])
         .args(args)
         .stdin(source.map_or_else(Stdio::null, Stdio::from));
-    root_protocol::channel::invoke(&mut cmd).map_err(Failure::into_io)
+    root_protocol::channel::invoke(&mut cmd).map_err(|e| e.context(&args.join(" ")).into_io())
 }
 
 // Only the fixed bootstrap path needs to be searchable by the caller.

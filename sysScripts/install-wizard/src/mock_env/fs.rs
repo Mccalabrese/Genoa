@@ -140,7 +140,7 @@ impl FileSystem {
     }
     pub(super) fn reserve_image_backup(&mut self, name: &str) -> String {
         for suffix in 1_234_567_890_u64.. {
-            let path = format!("/var/tmp/genoa-{name}.{suffix}");
+            let path = format!("/var/tmp/genoa-{name}.{suffix:032}");
             if let std::collections::hash_map::Entry::Vacant(entry) =
                 self.nodes.entry(PathBuf::from(&path))
             {
