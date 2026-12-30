@@ -377,7 +377,7 @@ mod tests {
     #[test]
     fn test_get_ignored_packages_parses_values() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/pacman.conf".to_string(),
             "IgnorePkg = foo bar\n#IgnorePkg = baz\nIgnorePkg=qux\n".to_string(),
         );
@@ -388,14 +388,14 @@ mod tests {
     #[test]
     fn test_optimize_pacman_config_removes_noextract() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/pacman.conf".to_string(),
             "[options]\nNoExtract = usr/share/wayland-sessions/niri.desktop\nHoldPkg = pacman\n"
                 .to_string(),
         );
         let result = optimize_pacman_config(&env);
         assert!(result.is_ok());
-        let binding = env.mock_files.borrow();
+        let binding = env.fs.borrow();
         let updated = binding.get("/etc/pacman.conf").unwrap();
         assert!(!updated.contains("NoExtract = usr/share/wayland-sessions"));
     }

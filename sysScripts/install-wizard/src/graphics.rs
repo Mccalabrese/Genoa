@@ -661,15 +661,15 @@ mod tests {
         vendor_hex: &str,
         device_hex: &str,
     ) {
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             format!("/sys/bus/pci/devices/{}/class", bdf),
             class_hex.to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             format!("/sys/bus/pci/devices/{}/vendor", bdf),
             vendor_hex.to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             format!("/sys/bus/pci/devices/{}/device", bdf),
             device_hex.to_string(),
         );
@@ -754,7 +754,7 @@ mod tests {
         assert_eq!(rhit_dell_pro_max_niri_render_device(&env), None);
         assert!(!configure_rhit_dell_pro_max_niri(&env).expect("configuration should succeed"));
         assert!(
-            !env.mock_files
+            !env.fs
                 .borrow()
                 .contains_key("/etc/genoa/niri-render-drm-device")
         );
@@ -768,9 +768,7 @@ mod tests {
 
         assert!(configure_rhit_dell_pro_max_niri(&env).expect("configuration should succeed"));
         assert_eq!(
-            env.mock_files
-                .borrow()
-                .get("/etc/genoa/niri-render-drm-device"),
+            env.fs.borrow().get("/etc/genoa/niri-render-drm-device"),
             Some(&"/dev/dri/by-path/pci-0000:c7:00.0-render\n".to_string())
         );
     }
@@ -778,7 +776,7 @@ mod tests {
     fn test_find_igpu_intel() {
         let env = MockEnv::default();
         // Simulate an Intel iGPU at /dev/dri/card0
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/sys/class/drm/card0/device/vendor".to_string(),
             "0x8086".to_string(),
         );
@@ -792,7 +790,7 @@ mod tests {
     fn test_find_igpu_amd() {
         let env = MockEnv::default();
         // Simulate an AMD iGPU at /dev/dri/card0
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/sys/class/drm/card0/device/vendor".to_string(),
             "0x1002".to_string(),
         );
@@ -806,7 +804,7 @@ mod tests {
     fn test_find_igpu_none() {
         let env = MockEnv::default();
         // No valid iGPU entries
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/sys/class/drm/card0/device/vendor".to_string(),
             "0x1234".to_string(),
         );
@@ -817,11 +815,11 @@ mod tests {
     #[test]
     fn test_find_igpu_ignores_non_card_entries() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/sys/class/drm/card0-DP-1/device/vendor".to_string(),
             "0x8086".to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/sys/class/drm/card1/device/vendor".to_string(),
             "0x1002".to_string(),
         );
@@ -835,14 +833,14 @@ mod tests {
     #[test]
     fn test_create_sway_hybrid_script_intel() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/sys/class/drm/card0/device/vendor".to_string(),
             "0x8086".to_string(),
         );
         let modified = create_sway_hybrid_script(&env).expect("script creation failed");
         assert!(modified);
 
-        let binding = env.mock_files.borrow();
+        let binding = env.fs.borrow();
         let content = binding
             .get("/usr/local/bin/sway-hybrid")
             .expect("script missing");
@@ -856,7 +854,7 @@ mod tests {
         let modified = create_sway_hybrid_script(&env).expect("script creation failed");
         assert!(modified);
 
-        let binding = env.mock_files.borrow();
+        let binding = env.fs.borrow();
         let content = binding
             .get("/usr/local/bin/sway-hybrid")
             .expect("script missing");
@@ -928,21 +926,21 @@ mod tests {
         env.operations.borrow_mut().clear();
         env.cmd_log.borrow_mut().clear();
         let custom = "MODULES=(\n  amdgpu\n)\n";
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert("/etc/mkinitcpio.conf".into(), custom.into());
         apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
-        assert_eq!(env.mock_files.borrow()["/etc/mkinitcpio.conf"], custom);
+        assert_eq!(env.fs.borrow()["/etc/mkinitcpio.conf"], custom);
         assert!(env.operations.borrow().is_empty());
     }
 
     fn legacy_nvidia_env() -> MockEnv {
         let env = MockEnv::with_uki();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             LEGACY_UVM_BLACKLIST_PATH.to_string(),
             LEGACY_UVM_BLACKLIST_CONTENT.to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/mkinitcpio.conf".to_string(),
             "MODULES=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)\n".to_string(),
         );
@@ -953,7 +951,7 @@ mod tests {
     #[test]
     fn duplicate_ukis_stop_driver_setup_before_the_marker_or_any_boot_writes() {
         let env = legacy_nvidia_env();
-        let mut files = env.mock_files.borrow_mut();
+        let mut files = env.fs.borrow_mut();
         files.insert("/etc/kernel/cmdline".into(), "rw\n".into());
         files.insert(
             "/etc/mkinitcpio.d/linux-zen.preset".into(),
@@ -965,7 +963,7 @@ mod tests {
         for arch in [NvidiaArch::Modern, NvidiaArch::Turing] {
             let error = apply_nvidia_configs(&arch, &env).unwrap_err();
             assert!(error.to_string().contains("Multiple presets"));
-            assert_eq!(*env.mock_files.borrow(), original);
+            assert_eq!(*env.fs.borrow(), original);
             assert!(env.operations.borrow().is_empty());
         }
     }
@@ -981,7 +979,7 @@ mod tests {
             assert!(!env.path_exists(Path::new(LEGACY_UVM_BLACKLIST_PATH)));
             assert!(env.path_exists(Path::new(NVIDIA_REBUILD_PENDING)));
             assert_eq!(
-                env.mock_files.borrow()["/etc/mkinitcpio.conf"],
+                env.fs.borrow()["/etc/mkinitcpio.conf"],
                 "MODULES=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)\n"
             );
 
@@ -1006,10 +1004,11 @@ mod tests {
     #[test]
     fn marker_write_failure_leaves_all_boot_files_untouched() {
         let env = legacy_nvidia_env();
-        let original = env.mock_files.borrow().clone();
+        env.fs.borrow_mut().dir("/etc/genoa/migrations".into());
+        let original = env.fs.borrow().clone();
         fail_install(&env, NVIDIA_REBUILD_PENDING);
         assert!(apply_nvidia_configs(&NvidiaArch::Modern, &env).is_err());
-        assert_eq!(*env.mock_files.borrow(), original);
+        assert_eq!(*env.fs.borrow(), original);
 
         env.failing_commands.borrow_mut().clear();
         apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
@@ -1041,7 +1040,7 @@ mod tests {
     fn cmdline_only_change_retries_even_when_all_files_already_match() {
         let env = legacy_nvidia_env();
         apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert("/etc/kernel/cmdline".into(), "quiet\n".into());
         env.operations.borrow_mut().clear();
@@ -1089,21 +1088,19 @@ mod tests {
     fn changes_during_elevation_are_not_overwritten() {
         let env = legacy_nvidia_env();
         let path = "/etc/mkinitcpio.conf";
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(path.into(), "MODULES=()\n".into());
         let plan = plan_nvidia_boot(&NvidiaArch::Modern, &env).unwrap();
         let edited = "MODULES=(amdgpu)\n";
-        env.mock_files
-            .borrow_mut()
-            .insert(path.into(), edited.into());
+        env.fs.borrow_mut().insert(path.into(), edited.into());
         assert!(rebuild_nvidia_initramfs(&env, plan).is_err());
-        assert_eq!(env.mock_files.borrow()[path], edited);
+        assert_eq!(env.fs.borrow()[path], edited);
         assert!(nvidia_rebuild_pending(&env).unwrap());
 
         apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
         assert_eq!(
-            env.mock_files.borrow()[path],
+            env.fs.borrow()[path],
             "MODULES=(amdgpu nvidia nvidia_modeset nvidia_drm)\n"
         );
         assert!(!nvidia_rebuild_pending(&env).unwrap());
@@ -1114,7 +1111,7 @@ mod tests {
         let env = legacy_nvidia_env();
         // Exercise removal as the only change on an otherwise current machine.
         apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             LEGACY_UVM_BLACKLIST_PATH.into(),
             LEGACY_UVM_BLACKLIST_CONTENT.into(),
         );
@@ -1132,10 +1129,10 @@ mod tests {
     #[test]
     fn missing_mkinitcpio_config_leaves_the_blacklist_for_a_later_attempt() {
         let env = legacy_nvidia_env();
-        env.mock_files.borrow_mut().remove("/etc/mkinitcpio.conf");
-        let original = env.mock_files.borrow().clone();
+        env.fs.borrow_mut().remove("/etc/mkinitcpio.conf");
+        let original = env.fs.borrow().clone();
         assert!(apply_nvidia_configs(&NvidiaArch::Modern, &env).is_err());
-        assert_eq!(*env.mock_files.borrow(), original);
+        assert_eq!(*env.fs.borrow(), original);
         assert!(env.operations.borrow().is_empty());
     }
 
@@ -1146,20 +1143,20 @@ mod tests {
         env.operations.borrow_mut().clear();
         env.cmd_log.borrow_mut().clear();
         let custom = "blacklist nvidia_uvm\n# local policy\n";
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(LEGACY_UVM_BLACKLIST_PATH.into(), custom.into());
         apply_nvidia_configs(&NvidiaArch::Turing, &env).unwrap();
-        assert_eq!(env.mock_files.borrow()[LEGACY_UVM_BLACKLIST_PATH], custom);
+        assert_eq!(env.fs.borrow()[LEGACY_UVM_BLACKLIST_PATH], custom);
         assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
     fn symlink_marker_stops_setup_before_any_writes() {
         let env = legacy_nvidia_env();
-        env.symlink_paths
+        env.fs
             .borrow_mut()
-            .insert(NVIDIA_REBUILD_PENDING.into(), "/missing/target".into());
+            .link(NVIDIA_REBUILD_PENDING.into(), "/missing/target".into());
         assert!(apply_nvidia_configs(&NvidiaArch::Modern, &env).is_err());
         assert!(env.operations.borrow().is_empty());
         assert!(env.is_symlink(Path::new(NVIDIA_REBUILD_PENDING)));
@@ -1201,12 +1198,12 @@ mod tests {
     #[test]
     fn unexpected_marker_is_preserved_and_stops_cleanup() {
         let env = legacy_nvidia_env();
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(NVIDIA_REBUILD_PENDING.into(), "custom".into());
         assert!(apply_nvidia_configs(&NvidiaArch::Modern, &env).is_err());
         assert!(env.path_exists(Path::new(LEGACY_UVM_BLACKLIST_PATH)));
-        assert_eq!(env.mock_files.borrow()[NVIDIA_REBUILD_PENDING], "custom");
+        assert_eq!(env.fs.borrow()[NVIDIA_REBUILD_PENDING], "custom");
         assert!(env.operations.borrow().is_empty());
     }
 
@@ -1257,11 +1254,11 @@ mod tests {
     #[test]
     fn test_enable_nvidia_sleep_services_only_enables_needed_packaged_units() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/usr/lib/systemd/system/nvidia-suspend.service".to_string(),
             String::new(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/usr/lib/systemd/system/nvidia-resume.service".to_string(),
             String::new(),
         );
@@ -1300,26 +1297,26 @@ mod tests {
         let options = "/etc/modprobe.d/nvidia.conf";
         let rules = "/etc/udev/rules.d/90-nvidia-pm.rules";
         for path in [options, rules] {
-            env.mock_files
+            env.fs
                 .borrow_mut()
                 .insert(path.into(), "# local policy".into());
         }
         apply_nvidia_configs(&NvidiaArch::Turing, &env).unwrap();
         assert!(env.operations.borrow().is_empty());
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(options.into(), nvidia_modprobe(false));
         apply_nvidia_configs(&NvidiaArch::Turing, &env).unwrap();
-        assert_eq!(env.mock_files.borrow()[options], nvidia_modprobe(true));
-        assert_eq!(env.mock_files.borrow()[rules], "# local policy");
+        assert_eq!(env.fs.borrow()[options], nvidia_modprobe(true));
+        assert_eq!(env.fs.borrow()[rules], "# local policy");
         env.operations.borrow_mut().clear();
         env.cmd_log.borrow_mut().clear();
-        env.symlink_paths
+        env.fs
             .borrow_mut()
-            .insert(options.into(), "/etc/custom".into());
-        env.mock_files
+            .link(options.into(), "/etc/custom".into());
+        env.fs
             .borrow_mut()
-            .insert(options.into(), nvidia_modprobe(false));
+            .insert("/etc/custom".into(), nvidia_modprobe(false));
         apply_nvidia_configs(&NvidiaArch::Turing, &env).unwrap();
         assert!(env.operations.borrow().is_empty());
     }
@@ -1330,12 +1327,12 @@ mod tests {
         create_sway_hybrid_script(&env).unwrap();
         env.operations.borrow_mut().clear();
         env.cmd_log.borrow_mut().clear();
-        env.mock_dirs.borrow_mut().insert("/etc/cmdline.d".into());
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().dir("/etc/cmdline.d".into());
+        env.fs.borrow_mut().insert(
             "/etc/cmdline.d/extra.conf".into(),
             "nvidia-drm.modeset=0".into(),
         );
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert("/etc/kernel/cmdline".into(), "rw".into());
         assert!(
@@ -1346,29 +1343,29 @@ mod tests {
                 .any(|c| c.path == Path::new("/etc/kernel/cmdline"))
         );
         env.available_commands.insert("dracut".into());
-        let original = env.mock_files.borrow().clone();
+        let original = env.fs.borrow().clone();
         apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
         setup_turing_gpu(KernelFlavor::Mainline, &env).unwrap();
-        assert_eq!(*env.mock_files.borrow(), original);
+        assert_eq!(*env.fs.borrow(), original);
         assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
     fn unknown_loader_leaves_nvidia_and_initramfs_inputs_alone() {
         let env = legacy_nvidia_env();
-        env.mock_files
+        env.fs
             .borrow_mut()
             .remove(crate::kernel::inputs::LOADER_INFO);
         create_sway_hybrid_script(&env).unwrap();
         env.operations.borrow_mut().clear();
         env.cmd_log.borrow_mut().clear();
-        let original = env.mock_files.borrow().clone();
+        let original = env.fs.borrow().clone();
 
         crate::session::migrate_mkinitcpio_to_systemd_initramfs(&env).unwrap();
         setup_turing_gpu(KernelFlavor::Lts, &env).unwrap();
         apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
 
-        assert_eq!(*env.mock_files.borrow(), original);
+        assert_eq!(*env.fs.borrow(), original);
         assert!(env.operations.borrow().is_empty());
     }
 
@@ -1377,14 +1374,14 @@ mod tests {
         let mut env = MockEnv::with_systemd_boot();
         env.installed_packages
             .insert("nvidia-580xx-dkms".to_string());
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/pacman.conf".to_string(),
             "[options]\nHoldPkg = pacman\n#[multilib]\n#Include = /etc/pacman.d/mirrorlist\n"
                 .to_string(),
         );
         let result = setup_turing_gpu(KernelFlavor::Mainline, &env);
         assert!(result.is_ok());
-        let binding = env.mock_files.borrow();
+        let binding = env.fs.borrow();
         let updated = binding.get("/etc/pacman.conf").unwrap();
         assert!(updated.contains("[multilib]"));
         assert!(updated.contains("Include = /etc/pacman.d/mirrorlist"));

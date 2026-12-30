@@ -650,7 +650,7 @@ mod tests {
     fn regular_file_matches_ignores_surrounding_whitespace() {
         let env = MockEnv::default();
         let path = Path::new("/etc/modprobe.d/99-nvidia-uvm-blacklist.conf");
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             path.display().to_string(),
             "blacklist nvidia_uvm\n\n".to_string(),
         );
@@ -664,7 +664,7 @@ mod tests {
         let env = MockEnv::default();
 
         let custom = Path::new("/etc/modprobe.d/custom.conf");
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             custom.display().to_string(),
             "blacklist nvidia_uvm\noptions nvidia NVreg_Temp=1\n".to_string(),
         );
@@ -672,11 +672,11 @@ mod tests {
         assert!(env.path_exists(custom));
 
         let link = Path::new("/etc/modprobe.d/link.conf");
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             link.display().to_string(),
             "blacklist nvidia_uvm\n".to_string(),
         );
-        env.symlink_paths.borrow_mut().insert(
+        env.fs.borrow_mut().link(
             link.display().to_string(),
             "/etc/custom-target.conf".to_string(),
         );
@@ -684,7 +684,7 @@ mod tests {
         assert!(env.is_symlink(link));
 
         let dir = Path::new("/etc/modprobe.d/dir.conf");
-        env.mock_dirs.borrow_mut().insert(dir.display().to_string());
+        env.fs.borrow_mut().dir(dir.display().to_string());
         assert!(!regular_file_matches(&env, dir, "blacklist nvidia_uvm\n").unwrap());
         assert!(env.operations.borrow().is_empty());
     }

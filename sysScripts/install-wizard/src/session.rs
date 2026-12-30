@@ -933,7 +933,7 @@ mod tests {
     #[test]
     fn test_configure_dns_execution_order() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/dnscrypt-proxy/dnscrypt-proxy.toml".to_string(),
             "\nserver_names = ['quad9-dnscrypt-ip4-filter-pri']\nlisten_addresses = ['127.0.0.1:5353']\n".to_string(),
         );
@@ -952,7 +952,7 @@ mod tests {
     #[test]
     fn test_configure_dns_no_update_needed() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/dnscrypt-proxy/dnscrypt-proxy.toml".to_string(),
             "\nserver_names = ['cloudflare']\nlisten_addresses = ['127.0.0.1:53', '[::1]:53']"
                 .to_string()
@@ -974,7 +974,7 @@ mod tests {
     #[test]
     fn test_dns_config_repairs_invalid_static_entries() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/dnscrypt-proxy/dnscrypt-proxy.toml".to_string(),
             r#"# server_names = ['scaleway-fr', 'google']
 listen_addresses = ['127.0.0.1:53', '[::1]:53']
@@ -987,7 +987,7 @@ server_names = ['cloudflare']
 
         configure_dns(&env).expect("DNS configuration should repair old installer output");
         let updated = env
-            .mock_files
+            .fs
             .borrow()
             .get("/etc/dnscrypt-proxy/dnscrypt-proxy.toml")
             .unwrap()
@@ -1014,7 +1014,7 @@ server_names = ['cloudflare']
     #[test]
     fn test_mkinit() {
         let env = MockEnv::with_systemd_boot();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/mkinitcpio.conf".to_string(),
             "\ntest config content\no\"".to_string(),
         );
@@ -1024,7 +1024,7 @@ server_names = ['cloudflare']
                 .borrow()
                 .contains(&Op::publish("/etc/mkinitcpio.conf", 0o644))
         );
-        let binding = env.mock_files.borrow();
+        let binding = env.fs.borrow();
         let updated = binding.get("/etc/mkinitcpio.conf").unwrap();
         assert_eq!(updated, "\ntest config content\n");
     }
@@ -1037,14 +1037,14 @@ server_names = ['cloudflare']
             "o\" \n",
         ] {
             let env = MockEnv::with_systemd_boot();
-            env.mock_files
+            env.fs
                 .borrow_mut()
                 .insert(MKINITCPIO_CONFIG_PATH.into(), value.into());
             sanitize_mkinitcpio(&env).unwrap();
             assert!(env.operations.borrow().is_empty(), "{value}");
         }
         let mut env = MockEnv::with_systemd_boot();
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(MKINITCPIO_CONFIG_PATH.into(), "# keep\r\no”\r\n\r\n".into());
         env.available_commands.insert("booster".into());
@@ -1052,16 +1052,13 @@ server_names = ['cloudflare']
         assert!(env.operations.borrow().is_empty());
         env.available_commands.remove("booster");
         sanitize_mkinitcpio(&env).unwrap();
-        assert_eq!(
-            env.mock_files.borrow()[MKINITCPIO_CONFIG_PATH],
-            "# keep\r\n\r\n"
-        );
+        assert_eq!(env.fs.borrow()[MKINITCPIO_CONFIG_PATH], "# keep\r\n\r\n");
     }
 
     #[test]
     fn test_mkinit_clean_config() {
         let env = MockEnv::with_systemd_boot();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/mkinitcpio.conf".to_string(),
             "\ntest config content\n".to_string(),
         );
@@ -1233,14 +1230,12 @@ server_names = ['cloudflare']
         ] {
             let env = MockEnv::with_uki();
             for path in [KERNEL_CMDLINE_PATH, "/proc/cmdline"] {
-                env.mock_files
-                    .borrow_mut()
-                    .insert(path.into(), input.into());
+                env.fs.borrow_mut().insert(path.into(), input.into());
             }
             assert!(add_quiet_boot_parameters(input).is_err(), "{input}");
             configure_quiet_boot(&env).unwrap();
             configure_quiet_boot(&env).unwrap();
-            assert_eq!(env.mock_files.borrow()[KERNEL_CMDLINE_PATH], input);
+            assert_eq!(env.fs.borrow()[KERNEL_CMDLINE_PATH], input);
             assert!(env.operations.borrow().is_empty(), "{input}");
         }
     }
@@ -1248,7 +1243,7 @@ server_names = ['cloudflare']
     #[test]
     fn quiet_boot_only_repairs_a_confirmed_missing_live_flag() {
         let env = MockEnv::with_uki();
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(KERNEL_CMDLINE_PATH.into(), "quiet loglevel=3".into());
         for live in [
@@ -1258,7 +1253,7 @@ server_names = ['cloudflare']
             "bad=\"a\"b quiet",
             "root=LABEL=O'Brien quiet",
         ] {
-            env.mock_files
+            env.fs
                 .borrow_mut()
                 .insert("/proc/cmdline".into(), live.into());
             configure_quiet_boot(&env).unwrap();
@@ -1270,7 +1265,7 @@ server_names = ['cloudflare']
             "root=LABEL=O'Brien",
             "bad=\"a\"b",
         ] {
-            env.mock_files
+            env.fs
                 .borrow_mut()
                 .insert("/proc/cmdline".into(), live.into());
             let images = crate::kernel::inputs::uki_default_images(&env).unwrap();
@@ -1356,10 +1351,10 @@ server_names = ['cloudflare']
     fn systemd_initramfs_migration_refuses_drop_ins_and_custom_preset_configs() {
         let drop_in_env = MockEnv::default();
         drop_in_env
-            .mock_dirs
+            .fs
             .borrow_mut()
-            .insert(MKINITCPIO_DROP_IN_DIRECTORY.to_string());
-        drop_in_env.mock_files.borrow_mut().insert(
+            .dir(MKINITCPIO_DROP_IN_DIRECTORY.to_string());
+        drop_in_env.fs.borrow_mut().insert(
             format!("{MKINITCPIO_DROP_IN_DIRECTORY}/custom.conf"),
             "HOOKS=(custom)\n".to_string(),
         );
@@ -1367,10 +1362,10 @@ server_names = ['cloudflare']
 
         let preset_env = MockEnv::default();
         preset_env
-            .mock_dirs
+            .fs
             .borrow_mut()
-            .insert(MKINITCPIO_PRESET_DIRECTORY.to_string());
-        preset_env.mock_files.borrow_mut().insert(
+            .dir(MKINITCPIO_PRESET_DIRECTORY.to_string());
+        preset_env.fs.borrow_mut().insert(
             format!("{MKINITCPIO_PRESET_DIRECTORY}/custom.preset"),
             "ALL_config=\"/etc/custom-mkinitcpio.conf\"\n".to_string(),
         );
@@ -1378,10 +1373,10 @@ server_names = ['cloudflare']
 
         let default_preset_env = MockEnv::default();
         default_preset_env
-            .mock_dirs
+            .fs
             .borrow_mut()
-            .insert(MKINITCPIO_PRESET_DIRECTORY.to_string());
-        default_preset_env.mock_files.borrow_mut().insert(
+            .dir(MKINITCPIO_PRESET_DIRECTORY.to_string());
+        default_preset_env.fs.borrow_mut().insert(
             format!("{MKINITCPIO_PRESET_DIRECTORY}/linux.preset"),
             "default_config=\"/etc/custom-mkinitcpio.conf\"\n".to_string(),
         );
@@ -1391,10 +1386,10 @@ server_names = ['cloudflare']
     #[test]
     fn systemd_initramfs_migration_accepts_the_default_preset_config() {
         let env = MockEnv::default();
-        env.mock_dirs
+        env.fs
             .borrow_mut()
-            .insert(MKINITCPIO_PRESET_DIRECTORY.to_string());
-        env.mock_files.borrow_mut().insert(
+            .dir(MKINITCPIO_PRESET_DIRECTORY.to_string());
+        env.fs.borrow_mut().insert(
             format!("{MKINITCPIO_PRESET_DIRECTORY}/linux.preset"),
             "ALL_config=\"/etc/mkinitcpio.conf\"\n".to_string(),
         );
@@ -1404,7 +1399,7 @@ server_names = ['cloudflare']
     #[test]
     fn systemd_initramfs_migration_builds_after_saving_a_root_backup() {
         let env = MockEnv::with_conventional_image();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/mkinitcpio.conf".to_string(),
             STANDARD_LEGACY_HOOKS.to_string(),
         );
@@ -1420,7 +1415,7 @@ server_names = ['cloudflare']
 
         migrate_mkinitcpio_to_systemd_initramfs(&env).unwrap();
 
-        let files = env.mock_files.borrow();
+        let files = env.fs.borrow();
         assert_eq!(
             files.get("/etc/mkinitcpio.conf"),
             Some(&STANDARD_SYSTEMD_HOOKS.to_string())
@@ -1442,20 +1437,18 @@ server_names = ['cloudflare']
     #[test]
     fn standard_luks_migration_backs_up_and_updates_the_kernel_command_line() {
         let env = MockEnv::with_uki();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/mkinitcpio.conf".to_string(),
             "HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block encrypt filesystems fsck)\n"
                 .to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             KERNEL_CMDLINE_PATH.to_string(),
             "cryptdevice=UUID=01234567-89ab-cdef-0123-456789abcdef:cryptroot root=/dev/mapper/cryptroot rw\n"
                 .to_string(),
         );
-        let live = env.mock_files.borrow()[KERNEL_CMDLINE_PATH].clone();
-        env.mock_files
-            .borrow_mut()
-            .insert("/proc/cmdline".into(), live);
+        let live = env.fs.borrow()[KERNEL_CMDLINE_PATH].clone();
+        env.fs.borrow_mut().insert("/proc/cmdline".into(), live);
         for hook in ["systemd", "sd-vconsole", "sd-encrypt"] {
             env.command_outputs.borrow_mut().insert(
                 (
@@ -1468,7 +1461,7 @@ server_names = ['cloudflare']
 
         migrate_mkinitcpio_to_systemd_initramfs(&env).unwrap();
 
-        let files = env.mock_files.borrow();
+        let files = env.fs.borrow();
         assert!(files[MKINITCPIO_CONFIG_PATH].contains("sd-encrypt"));
         assert_eq!(
             files.get(KERNEL_CMDLINE_PATH),
@@ -1483,7 +1476,7 @@ server_names = ['cloudflare']
     #[test]
     fn standard_luks_migration_resolves_an_archinstall_partuuid() {
         let env = MockEnv::with_uki();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             KERNEL_CMDLINE_PATH.to_string(),
             "cryptdevice=PARTUUID=01234567-89ab-cdef-0123-456789abcdef:cryptroot root=/dev/mapper/cryptroot rw\n"
                 .to_string(),
@@ -1503,10 +1496,8 @@ server_names = ['cloudflare']
             "fedcba98-7654-3210-fedc-ba9876543210\n".to_string(),
         );
 
-        let live = env.mock_files.borrow()[KERNEL_CMDLINE_PATH].clone();
-        env.mock_files
-            .borrow_mut()
-            .insert("/proc/cmdline".into(), live);
+        let live = env.fs.borrow()[KERNEL_CMDLINE_PATH].clone();
+        env.fs.borrow_mut().insert("/proc/cmdline".into(), live);
         let migration = standard_luks_command_line_migration(&env)
             .unwrap()
             .expect("the resolved PARTUUID layout should be eligible");
@@ -1522,14 +1513,14 @@ server_names = ['cloudflare']
         let env = MockEnv::with_uki();
         let cmd = "cryptdevice=UUID=01234567-89ab-cdef-0123-456789abcdef:vault root=/dev/mapper/vault rw\n";
         for path in [KERNEL_CMDLINE_PATH, "/proc/cmdline"] {
-            env.mock_files.borrow_mut().insert(path.into(), cmd.into());
+            env.fs.borrow_mut().insert(path.into(), cmd.into());
         }
         assert!(
             standard_luks_command_line_migration(&env)
                 .unwrap()
                 .is_some()
         );
-        env.mock_files
+        env.fs
             .borrow_mut()
             .get_mut("/etc/mkinitcpio.d/linux.preset")
             .unwrap()
@@ -1545,7 +1536,7 @@ server_names = ['cloudflare']
     #[test]
     fn standard_luks_migration_refuses_an_active_root_only_crypttab() {
         let env = MockEnv::with_uki();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             KERNEL_CMDLINE_PATH.to_string(),
             "cryptdevice=UUID=01234567-89ab-cdef-0123-456789abcdef:cryptroot root=/dev/mapper/cryptroot rw\n"
                 .to_string(),
@@ -1553,7 +1544,7 @@ server_names = ['cloudflare']
         // Presence is enough to model Archinstall's 0600 crypttab; the
         // contents can be supplied only through the privileged fixed-path
         // read used by the real installer.
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(CRYPTTAB_PATH.to_string(), String::new());
         env.command_outputs.borrow_mut().insert(
@@ -1574,7 +1565,7 @@ server_names = ['cloudflare']
     #[test]
     fn systemd_initramfs_migration_restores_the_prior_config_and_retries_its_build() {
         let env = MockEnv::with_conventional_image();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/mkinitcpio.conf".to_string(),
             STANDARD_LEGACY_HOOKS.to_string(),
         );
@@ -1594,7 +1585,7 @@ server_names = ['cloudflare']
 
         assert!(migrate_mkinitcpio_to_systemd_initramfs(&env).is_err());
         assert_eq!(
-            env.mock_files.borrow().get("/etc/mkinitcpio.conf"),
+            env.fs.borrow().get("/etc/mkinitcpio.conf"),
             Some(&STANDARD_LEGACY_HOOKS.to_string())
         );
         let rebuild_attempts = env
@@ -1612,7 +1603,7 @@ server_names = ['cloudflare']
     #[test]
     fn systemd_initramfs_migration_ignores_an_orphaned_mkinitcpio_config() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/mkinitcpio.conf".to_string(),
             STANDARD_LEGACY_HOOKS.to_string(),
         );
@@ -1620,11 +1611,11 @@ server_names = ['cloudflare']
         migrate_mkinitcpio_to_systemd_initramfs(&env).unwrap();
 
         assert_eq!(
-            env.mock_files.borrow().get("/etc/mkinitcpio.conf"),
+            env.fs.borrow().get("/etc/mkinitcpio.conf"),
             Some(&STANDARD_LEGACY_HOOKS.to_string())
         );
         assert!(
-            !env.mock_files
+            !env.fs
                 .borrow()
                 .contains_key(MKINITCPIO_MIGRATION_BACKUP_PATH)
         );
@@ -1668,7 +1659,7 @@ server_names = ['cloudflare']
         let mut env = MockEnv::default();
         env.env_vars
             .insert("USER".to_string(), "testuser".to_string());
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/home/testuser/.tmux/plugins/tpm".to_string(),
             "".to_string(),
         );
@@ -1692,7 +1683,7 @@ server_names = ['cloudflare']
     #[test]
     fn test_config_logind_happy_path() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/systemd/logind.conf".to_string(),
             "\n[Login]\nKillUserProcesses=yes\n".to_string(),
         );
@@ -1708,7 +1699,7 @@ server_names = ['cloudflare']
     #[test]
     fn test_config_logind_replacement_path() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/systemd/logind.conf".to_string(),
             "\n[Login]\n#KillUserProcesses=no\n".to_string(),
         );
@@ -1718,14 +1709,14 @@ server_names = ['cloudflare']
                 .borrow()
                 .contains(&Op::publish("/etc/systemd/logind.conf", 0o644))
         );
-        let binding = env.mock_files.borrow();
+        let binding = env.fs.borrow();
         let updated = binding.get("/etc/systemd/logind.conf").unwrap();
         assert!(updated.contains("KillUserProcesses=yes"));
     }
     #[test]
     fn test_config_logind_insertion_path() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/systemd/logind.conf".to_string(),
             "\n[Login]\n# Some other config\n".to_string(),
         );
@@ -1739,7 +1730,7 @@ server_names = ['cloudflare']
     #[test]
     fn test_config_logind_no_login_section() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/systemd/logind.conf".to_string(),
             "\n[SomeOtherSection]\nConfig=Value\n".to_string(),
         );
@@ -1753,7 +1744,7 @@ server_names = ['cloudflare']
     #[test]
     fn test_config_greetd_happy_path() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/greetd/config.toml".to_string(),
             "[terminal]\nvt = 1\n[default_session]\ncommand = \"tuigreet --time --remember --sessions /etc/greetd/genoa-sessions\"\nuser = \"greeter\"".to_string());
         let result = configure_greetd(&env);
@@ -1787,7 +1778,7 @@ server_names = ['cloudflare']
     #[test]
     fn test_config_greetd_update_path() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/greetd/config.toml".to_string(),
             "other data".to_string(),
         );
@@ -1797,19 +1788,19 @@ server_names = ['cloudflare']
                 .borrow()
                 .contains(&Op::publish("/etc/greetd/config.toml", 0o644))
         );
-        let binding = env.mock_files.borrow();
+        let binding = env.fs.borrow();
         let updated = binding.get("/etc/greetd/config.toml").unwrap();
         assert!(updated.contains("/etc/greetd/genoa-sessions"));
     }
     #[test]
     fn test_config_system_env_setup() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/dnscrypt-proxy/dnscrypt-proxy.toml".to_string(),
             "\nserver_names = ['cloudflare']\nlisten_addresses = ['127.0.0.1:53', '[::1]:53']"
                 .to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/systemd/logind.conf".to_string(),
             "\n[Login]\n# Some other config\n".to_string(),
         );
@@ -1817,7 +1808,7 @@ server_names = ['cloudflare']
         let path = "/home/testuser/.config/environment.d/99-cargo-path.conf".to_string();
         assert!(result.is_ok());
         assert_eq!(
-            env.mock_files.borrow().get(&path).unwrap(),
+            env.fs.borrow().get(&path).unwrap(),
             "PATH=$HOME/.cargo/bin:$PATH\n"
         );
     }
@@ -1867,7 +1858,7 @@ server_names = ['cloudflare']
                 env.mock_output("sudo", GRUB_MENU, path);
             }
             configure_quiet_boot(&env).unwrap();
-            env.mock_files
+            env.fs
                 .borrow_mut()
                 .insert(KERNEL_CMDLINE_PATH.into(), "rw\n".into());
             configure_quiet_boot(&env).unwrap();
@@ -1878,39 +1869,39 @@ server_names = ['cloudflare']
     #[test]
     fn quiet_boot_requires_a_regular_cmdline_and_an_unambiguous_uki() {
         let mut env = MockEnv::with_uki();
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(KERNEL_CMDLINE_PATH.into(), "rw\n".into());
-        env.symlink_paths
+        env.fs
             .borrow_mut()
-            .insert(KERNEL_CMDLINE_PATH.into(), "/etc/custom".into());
+            .link(KERNEL_CMDLINE_PATH.into(), "/etc/custom".into());
         configure_quiet_boot(&env).unwrap();
-        env.symlink_paths.borrow_mut().clear();
+        env.fs
+            .borrow_mut()
+            .insert(KERNEL_CMDLINE_PATH.into(), "rw\n".into());
 
         let drop_in = "/etc/cmdline.d/custom.conf";
-        env.mock_files
-            .borrow_mut()
-            .insert(drop_in.into(), "debug".into());
+        env.fs.borrow_mut().insert(drop_in.into(), "debug".into());
         configure_quiet_boot(&env).unwrap();
         env.unreadable_files.insert("/etc/cmdline.d".into());
         assert!(configure_quiet_boot(&env).is_err());
         env.unreadable_files.clear();
-        env.mock_files.borrow_mut().remove(drop_in);
+        env.fs.borrow_mut().remove(drop_in);
 
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/mkinitcpio.d/linux.preset".into(),
             "ALL_kver=/boot/vmlinuz-linux\nPRESETS=(default)\ndefault_image=/boot/linux.img\n"
                 .into(),
         );
         configure_quiet_boot(&env).unwrap();
-        assert_eq!(env.mock_files.borrow()[KERNEL_CMDLINE_PATH], "rw\n");
+        assert_eq!(env.fs.borrow()[KERNEL_CMDLINE_PATH], "rw\n");
         assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
     fn test_configure_quiet_boot_updates_kernel_cmdline_once() {
         let env = MockEnv::with_uki();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/kernel/cmdline".to_string(),
             "root=UUID=example rw\n".to_string(),
         );
@@ -1918,13 +1909,13 @@ server_names = ['cloudflare']
         configure_quiet_boot(&env).expect("quiet boot configuration should succeed");
 
         assert_eq!(
-            env.mock_files.borrow().get("/etc/kernel/cmdline"),
+            env.fs.borrow().get("/etc/kernel/cmdline"),
             Some(&"root=UUID=example rw quiet loglevel=3\n".to_string())
         );
         assert_eq!(env.operations.borrow().len(), 3);
         assert_eq!(env.operations.borrow()[1], Op::RebuildAll);
 
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/proc/cmdline".to_string(),
             "root=UUID=example rw quiet loglevel=3".to_string(),
         );
@@ -1938,15 +1929,13 @@ server_names = ['cloudflare']
         let env = MockEnv::with_uki();
         let original = "root=UUID=example rw quiet\n";
         for path in ["/etc/kernel/cmdline", "/proc/cmdline"] {
-            env.mock_files
-                .borrow_mut()
-                .insert(path.into(), original.into());
+            env.fs.borrow_mut().insert(path.into(), original.into());
         }
         env.failing_commands
             .borrow_mut()
             .insert(("sudo".into(), vec!["mkinitcpio".into(), "-P".into()]));
         assert!(configure_quiet_boot(&env).is_err());
-        assert_eq!(env.mock_files.borrow()["/etc/kernel/cmdline"], original);
+        assert_eq!(env.fs.borrow()["/etc/kernel/cmdline"], original);
         env.failing_commands.borrow_mut().clear();
         configure_quiet_boot(&env).unwrap();
         assert_eq!(
@@ -1962,11 +1951,11 @@ server_names = ['cloudflare']
     #[test]
     fn test_configure_quiet_boot_rebuilds_stale_uki_from_existing_cmdline() {
         let env = MockEnv::with_uki();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/kernel/cmdline".to_string(),
             "root=UUID=example rw quiet loglevel=3\n".to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/proc/cmdline".to_string(),
             "root=UUID=example rw".to_string(),
         );
@@ -1978,7 +1967,7 @@ server_names = ['cloudflare']
         assert_eq!(commands.len(), 2);
         configure_quiet_boot(&env).unwrap();
         assert_eq!(*env.operations.borrow(), commands);
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             KERNEL_CMDLINE_PATH.into(),
             "root=UUID=example rw quiet loglevel=5\n".into(),
         );
@@ -1990,7 +1979,7 @@ server_names = ['cloudflare']
     #[test]
     fn test_configure_printing_services_enables_resolver_cups_and_avahi() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/nsswitch.conf".to_string(),
             "hosts: mymachines resolve [!UNAVAIL=return] files myhostname dns\n".to_string(),
         );
@@ -1998,7 +1987,7 @@ server_names = ['cloudflare']
         configure_printing_services(&env).expect("printing services should be enabled");
 
         assert_eq!(
-            env.mock_files.borrow().get("/etc/nsswitch.conf"),
+            env.fs.borrow().get("/etc/nsswitch.conf"),
             Some(
                 &"hosts: mymachines mdns_minimal [NOTFOUND=return] resolve [!UNAVAIL=return] files myhostname dns\n"
                     .to_string()
@@ -2021,7 +2010,7 @@ server_names = ['cloudflare']
     #[test]
     fn test_dns_config_partial_update() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/dnscrypt-proxy/dnscrypt-proxy.toml".to_string(),
             "\nserver_names = ['cloudflare']\nlisten_addresses = ['8.8.8.8:53']\n".to_string(),
         );
@@ -2041,14 +2030,14 @@ server_names = ['cloudflare']
     #[test]
     fn test_dns_config_missing_lines_appended() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/dnscrypt-proxy/dnscrypt-proxy.toml".to_string(),
             "\n# dnscrypt-proxy config\n".to_string(),
         );
         let result = configure_dns(&env);
         assert!(result.is_ok());
 
-        let binding = env.mock_files.borrow();
+        let binding = env.fs.borrow();
         let updated_file = binding
             .get("/etc/dnscrypt-proxy/dnscrypt-proxy.toml")
             .unwrap();
@@ -2058,16 +2047,18 @@ server_names = ['cloudflare']
     #[test]
     fn test_enforce_session_order() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/usr/share/wayland-sessions/10-niri.desktop".to_string(),
             "Name=Niri\nExec=/usr/bin/niri\n".to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/usr/share/wayland-sessions/50-sway.desktop".to_string(),
             "Name=Sway\nExec=/usr/bin/sway\n".to_string(),
         );
-        env.write_string_to_file("/repo-root/scripts/session-launch.sh", "proxy")
-            .unwrap();
+        env.fs.borrow_mut().insert(
+            "/repo-root/scripts/session-launch.sh".into(),
+            "proxy".into(),
+        );
         let result = enforce_session_order(&env, true, std::path::Path::new("/repo-root"));
         result.unwrap();
         let log = env.operations.borrow();
@@ -2090,31 +2081,33 @@ server_names = ['cloudflare']
     #[test]
     fn test_enforce_session_order_no_changes_still_configures_greetd() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/usr/share/wayland-sessions/10-niri.desktop".to_string(),
             "Name=Niri\nExec=/usr/bin/niri\n".to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/usr/share/wayland-sessions/50-sway.desktop".to_string(),
             "Name=Sway\nExec=/usr/bin/sway\n".to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/greetd/genoa-sessions/10-niri.desktop".to_string(),
             "Name=1. Niri\nExec=/usr/local/bin/genoa-proxy /usr/share/wayland-sessions/10-niri.desktop"
                 .to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/greetd/genoa-sessions/20-sway.desktop".to_string(),
             "Name=2. Sway (Battery)\nExec=/usr/local/bin/sway-hybrid".to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/greetd/config.toml".to_string(),
             "[terminal]\nvt = 1\n[default_session]\ncommand = \"tuigreet --time --remember --sessions /etc/greetd/genoa-sessions\"\nuser = \"greeter\""
                 .to_string(),
         );
 
-        env.write_string_to_file("/repo-root/scripts/session-launch.sh", "proxy")
-            .unwrap();
+        env.fs.borrow_mut().insert(
+            "/repo-root/scripts/session-launch.sh".into(),
+            "proxy".into(),
+        );
         let result = enforce_session_order(&env, true, std::path::Path::new("/repo-root"));
         result.unwrap();
         let log = env.operations.borrow();
@@ -2128,10 +2121,10 @@ server_names = ['cloudflare']
     #[test]
     fn test_configure_tlp() {
         let env = MockEnv::default();
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert("/repo-root/tlp.conf".to_string(), "new config".to_string());
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert("/etc/tlp.conf".to_string(), "old config".to_string());
         configure_tlp(&env, std::path::Path::new("/repo-root")).unwrap();
@@ -2144,7 +2137,7 @@ server_names = ['cloudflare']
             env.cmd_log.borrow().last().unwrap().1,
             ["systemctl", "restart", "tlp.service"]
         );
-        let binding = env.mock_files.borrow();
+        let binding = env.fs.borrow();
         let updated = binding.get("/etc/tlp.conf").unwrap();
         assert_eq!(updated, "new config");
     }
@@ -2152,14 +2145,14 @@ server_names = ['cloudflare']
     #[test]
     fn test_configure_tlp_symlink_cleanup() {
         let env = MockEnv::default();
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert("/repo-root/tlp.conf".to_string(), "new config".to_string());
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "mock_symlink_target".to_string(),
             "legacy link target contents".to_string(),
         );
-        env.symlink_paths.borrow_mut().insert(
+        env.fs.borrow_mut().link(
             "/etc/tlp.conf".to_string(),
             "mock_symlink_target".to_string(),
         );
@@ -2178,7 +2171,7 @@ server_names = ['cloudflare']
             env.cmd_log.borrow().last().unwrap().1,
             ["systemctl", "restart", "tlp.service"]
         );
-        let binding = env.mock_files.borrow();
+        let binding = env.fs.borrow();
         let updated = binding.get("/etc/tlp.conf").unwrap();
         assert_eq!(updated, "new config");
     }
@@ -2188,8 +2181,10 @@ server_names = ['cloudflare']
         let env = MockEnv::default();
         env.create_dir_all(Path::new("/usr/share/wayland-sessions"))
             .unwrap();
-        env.write_string_to_file("/repo-root/scripts/session-launch.sh", "proxy")
-            .unwrap();
+        env.fs.borrow_mut().insert(
+            "/repo-root/scripts/session-launch.sh".into(),
+            "proxy".into(),
+        );
         let result = enforce_session_order(&env, false, std::path::Path::new("/repo-root"));
         assert!(result.is_ok());
 
@@ -2206,21 +2201,23 @@ server_names = ['cloudflare']
     #[test]
     fn test_enforce_session_order_non_nvidia_exec_lines() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/usr/share/wayland-sessions/10-niri.desktop".to_string(),
             "Name=Niri\nExec=/usr/bin/niri\n".to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/usr/share/wayland-sessions/50-sway.desktop".to_string(),
             "Name=Sway\nExec=/usr/bin/sway\n".to_string(),
         );
 
-        env.write_string_to_file("/repo-root/scripts/session-launch.sh", "proxy")
-            .unwrap();
+        env.fs.borrow_mut().insert(
+            "/repo-root/scripts/session-launch.sh".into(),
+            "proxy".into(),
+        );
         let result = enforce_session_order(&env, false, std::path::Path::new("/repo-root"));
         assert!(result.is_ok());
 
-        let binding = env.mock_files.borrow();
+        let binding = env.fs.borrow();
         let niri_session = binding
             .get("/etc/greetd/genoa-sessions/10-niri.desktop")
             .unwrap();

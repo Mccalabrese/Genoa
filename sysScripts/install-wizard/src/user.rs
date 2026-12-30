@@ -1357,12 +1357,12 @@ mod tests {
         let home = Path::new("/home/testuser");
         let niri_path = home.join(".config/niri/config.kdl");
         let sway_path = home.join(".config/sway/UserConfigs/Startup_Apps.conf");
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             niri_path.to_string_lossy().to_string(),
             "spawn-at-startup \"/usr/lib/gsd-datetime\"\nspawn-at-startup \"nm-applet\"\n"
                 .to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             sway_path.to_string_lossy().to_string(),
             "# startup\nexec /usr/lib/gsd-datetime\nexec nm-applet\n".to_string(),
         );
@@ -1385,7 +1385,7 @@ mod tests {
         let home = Path::new("/home/testuser");
         let niri_path = home.join(".config/niri/config.kdl");
         let original = "spawn-at-startup \"/usr/lib/gsd-datetime\"\nspawn-at-startup \"/usr/lib/geoclue-2.0/demos/agent\"\n";
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             niri_path.to_string_lossy().to_string(),
             original.to_string(),
         );
@@ -1402,7 +1402,7 @@ mod tests {
         let niri_path = home.join(".config/niri/config.kdl");
         let legacy = IDLE_SERVICE_CONFIG_MIGRATIONS[0].1[0].0;
         let managed = IDLE_SERVICE_CONFIG_MIGRATIONS[0].1[0].1;
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             niri_path.to_string_lossy().to_string(),
             format!("{legacy}\ncustom line\n"),
         );
@@ -1420,7 +1420,7 @@ mod tests {
         let env = MockEnv::default();
         let home = Path::new("/home/testuser");
         let path = home.join(SWAY_STARTUP_PATH);
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             path.to_string_lossy().to_string(),
             format!(
                 "exec {SWAY_DBUS_ENVIRONMENT_COMMAND} SWAYSOCK SWAYSOCK # activation\nexec {SWAY_SYSTEMD_ENVIRONMENT_COMMAND} SWAYSOCK SWAYSOCK\n"
@@ -1459,7 +1459,7 @@ mod tests {
             legacy.push_str(block);
         }
         legacy.push_str("window-rule { open-floating true }\n");
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(path.to_string_lossy().to_string(), legacy);
 
@@ -1480,7 +1480,7 @@ mod tests {
         let home = Path::new("/home/testuser");
         let path = home.join(NIRI_CONFIG_PATH);
         let custom = format!("{}\ncustom startup\n", NIRI_MANAGED_STARTUP_LINES[0]);
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(path.to_string_lossy().to_string(), custom.clone());
 
@@ -1504,13 +1504,13 @@ mod tests {
             "{}\nbindsym Mod4+Return exec ghostty\n",
             SWAY_MANAGED_LOCK_PREFIXES.join("\n")
         );
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(startup_path.to_string_lossy().to_string(), startup);
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(keybinds_path.to_string_lossy().to_string(), keybinds);
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             config_path.to_string_lossy().to_string(),
             "include $UserConfigs/UserKeybinds.conf\n".to_string(),
         );
@@ -1542,6 +1542,7 @@ mod tests {
         let mut env = MockEnv::default();
         env.available_commands.insert("gsettings".to_string());
         let config_dir = Path::new("/home/testuser/.config/rust-dotfiles");
+        env.ensure_private_dir(config_dir).unwrap();
 
         configure_automatic_timezone(&env, config_dir);
         configure_automatic_timezone(&env, config_dir);
@@ -1580,6 +1581,7 @@ mod tests {
     fn automatic_timezone_migration_retries_when_gsettings_is_unavailable() {
         let env = MockEnv::default();
         let config_dir = Path::new("/home/testuser/.config/rust-dotfiles");
+        env.ensure_private_dir(config_dir).unwrap();
 
         configure_automatic_timezone(&env, config_dir);
 
@@ -1592,7 +1594,7 @@ mod tests {
         let env = MockEnv::default();
         let home = Path::new("/home/testuser");
         let niri_path = home.join(".config/niri/config.kdl");
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             niri_path.to_string_lossy().to_string(),
             "spawn-sh \"flock -n /tmp/gtklock.lock gtklock -d; systemctl suspend\"\n".to_string(),
         );
@@ -1600,9 +1602,9 @@ mod tests {
         assert!(migrate_gtklock_lock_commands(&env, home).unwrap());
 
         let migrated = env
-            .mock_files
+            .fs
             .borrow()
-            .get(&niri_path.to_string_lossy().to_string())
+            .get(niri_path.to_string_lossy().as_ref())
             .cloned()
             .unwrap();
         assert_eq!(
@@ -1616,7 +1618,7 @@ mod tests {
         let env = MockEnv::default();
         let home = Path::new("/home/testuser");
         let sway_path = home.join(".config/sway/swayidle.sh");
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             sway_path.to_string_lossy().to_string(),
             "timeout 30 'gtklock --custom-flag'\n".to_string(),
         );
@@ -1629,9 +1631,9 @@ mod tests {
         let env = MockEnv::default();
         let home = Path::new("/home/testuser");
         let config_dir = home.join(".config/gtklock");
-        env.mock_dirs
+        env.fs
             .borrow_mut()
-            .insert(config_dir.to_string_lossy().to_string());
+            .dir(config_dir.to_string_lossy().to_string());
 
         remove_retired_gtklock_config(&env, home).unwrap();
 
@@ -1661,7 +1663,7 @@ setting = "preserved"
     fn local_finance_config_migration_removes_the_retired_api_key() {
         let env = MockEnv::default();
         let config_path = Path::new("/home/student/.config/waybar-finance/config.json");
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             config_path.display().to_string(),
             r#"{
   "api_key": "existing-key",
@@ -1905,12 +1907,12 @@ url = https://location.services.mozilla.com/v1/geolocate
     fn test_setup_waybar_configs_copies_template() {
         let env = MockEnv::default();
         let home = Path::new("/home/testuser");
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/home/testuser/.config/waybar/swayConfig.jsonc.template".to_string(),
             "{\"test\": true}".to_string(),
         );
         setup_waybar_configs(&env, home);
-        let binding = env.mock_files.borrow();
+        let binding = env.fs.borrow();
         let created = binding
             .get("/home/testuser/.config/waybar/swayConfig.jsonc")
             .unwrap();

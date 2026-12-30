@@ -256,7 +256,7 @@ mod tests {
             (KERNEL_CMDLINE_PATH, CMD),
             ("/proc/cmdline", CMD),
         ] {
-            env.mock_files.borrow_mut().insert(file.into(), text.into());
+            env.fs.borrow_mut().insert(file.into(), text.into());
         }
         for hook in ["systemd", "sd-vconsole", "sd-encrypt"] {
             env.command_outputs.borrow_mut().insert(
@@ -276,7 +276,7 @@ mod tests {
             (MKINITCPIO_CONFIG_PATH, hooks),
             (KERNEL_CMDLINE_PATH, cmd),
         ] {
-            env.mock_files.borrow_mut().insert(file.into(), text.into());
+            env.fs.borrow_mut().insert(file.into(), text.into());
         }
         env
     }
@@ -286,14 +286,14 @@ mod tests {
         use kernel::inputs::{GRUB_LOCATIONS, GRUB_MENU, LOADER_INFO};
 
         let assert_stopped = |env: &MockEnv| {
-            let before = env.mock_files.borrow().clone();
+            let before = env.fs.borrow().clone();
             assert!(migrate(env).unwrap_err().to_string().contains(PENDING));
-            assert_eq!(*env.mock_files.borrow(), before);
+            assert_eq!(*env.fs.borrow(), before);
             assert!(env.operations.borrow().is_empty());
         };
 
         let env = interrupted(NEW, CMD);
-        env.mock_files.borrow_mut().remove(LOADER_INFO);
+        env.fs.borrow_mut().remove(LOADER_INFO);
         assert_stopped(&env);
 
         let env = interrupted(NEW, CMD);
@@ -315,7 +315,7 @@ mod tests {
         assert_stopped(&env);
 
         let env = interrupted(NEW, CMD);
-        env.mock_files
+        env.fs
             .borrow_mut()
             .get_mut("/etc/mkinitcpio.d/linux.preset")
             .unwrap()
@@ -332,7 +332,7 @@ mod tests {
             ErrorKind::PermissionDenied
         );
         env.unreadable_files.clear();
-        env.symlink_paths.borrow_mut().insert(
+        env.fs.borrow_mut().link(
             "/etc/mkinitcpio.d/linux.preset".into(),
             "/etc/custom.preset".into(),
         );
@@ -350,16 +350,14 @@ mod tests {
         ] {
             env.unreadable_files.insert(path.into());
             env.mock_output("sudo", &["cat", "--", path], contents);
-            env.symlink_paths
-                .borrow_mut()
-                .insert(path.into(), "/other".into());
+            env.fs.borrow_mut().link(path.into(), "/other".into());
             assert!(migrate(&env).is_err());
             assert!(pending(&env).unwrap());
             assert!(env.operations.borrow().is_empty());
-            env.symlink_paths.borrow_mut().clear();
+            env.fs.borrow_mut().insert(path.into(), contents.into());
         }
         migrate(&env).unwrap();
-        assert_eq!(env.mock_files.borrow()[KERNEL_CMDLINE_PATH], UPDATED);
+        assert_eq!(env.fs.borrow()[KERNEL_CMDLINE_PATH], UPDATED);
         assert!(!pending(&env).unwrap());
     }
 
@@ -385,7 +383,7 @@ mod tests {
             let result = recover_hook_migration(&env, OLD, NEW, Some(&plan), retry, &state);
             assert_eq!(result.is_ok(), complete, "{state:?}, retry={retry}");
             assert_eq!(pending(&env).unwrap(), !complete);
-            let files = env.mock_files.borrow();
+            let files = env.fs.borrow();
             if !complete {
                 assert_eq!(files[MKINITCPIO_CONFIG_PATH], NEW);
                 assert_eq!(files[KERNEL_CMDLINE_PATH], UPDATED);
@@ -400,7 +398,7 @@ mod tests {
     #[test]
     fn preflight_failure_after_booting_the_new_uki_keeps_both_inputs() {
         let env = interrupted(NEW, UPDATED);
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert("/proc/cmdline".into(), UPDATED.into());
         kernel::mock_firmware(&env, 2);
@@ -408,8 +406,8 @@ mod tests {
         let error = migrate(&env).unwrap_err().to_string();
         assert!(error.contains("Unexpected Secure Boot firmware value"));
         assert!(error.contains(PENDING));
-        assert_eq!(env.mock_files.borrow()[MKINITCPIO_CONFIG_PATH], NEW);
-        assert_eq!(env.mock_files.borrow()[KERNEL_CMDLINE_PATH], UPDATED);
+        assert_eq!(env.fs.borrow()[MKINITCPIO_CONFIG_PATH], NEW);
+        assert_eq!(env.fs.borrow()[KERNEL_CMDLINE_PATH], UPDATED);
         assert!(pending(&env).unwrap());
         assert!(env.operations.borrow().is_empty());
 
@@ -425,8 +423,8 @@ mod tests {
         let error = migrate(&env).unwrap_err().to_string();
         assert!(error.contains("Unexpected Secure Boot firmware value"));
         assert!(error.contains("Original configuration restored"));
-        assert_eq!(env.mock_files.borrow()[MKINITCPIO_CONFIG_PATH], OLD);
-        assert_eq!(env.mock_files.borrow()[KERNEL_CMDLINE_PATH], CMD);
+        assert_eq!(env.fs.borrow()[MKINITCPIO_CONFIG_PATH], OLD);
+        assert_eq!(env.fs.borrow()[KERNEL_CMDLINE_PATH], CMD);
         assert!(!pending(&env).unwrap());
     }
 
@@ -437,7 +435,7 @@ mod tests {
                 *env.edit_during_rebuild.borrow_mut() = Some((path.into(), "admin edit".into()));
                 let error = migrate(&env).unwrap_err().to_string();
                 assert!(error.contains(path), "{error}");
-                let files = env.mock_files.borrow();
+                let files = env.fs.borrow();
                 assert_eq!(files[path], "admin edit");
                 assert_eq!(files[MKINITCPIO_MIGRATION_BACKUP_PATH], OLD);
                 assert_eq!(files[LUKS_CMDLINE_MIGRATION_BACKUP_PATH], CMD);
@@ -488,9 +486,7 @@ mod tests {
     fn live_arguments_allow_apostrophes_but_keep_the_unlock_guards() {
         let env = fixture();
         let eligible = |live: String| {
-            env.mock_files
-                .borrow_mut()
-                .insert("/proc/cmdline".into(), live);
+            env.fs.borrow_mut().insert("/proc/cmdline".into(), live);
             plan_luks_migration(&env, CMD.into()).unwrap().is_some()
         };
         assert!(eligible(format!("# label=O'Brien {CMD}")));
@@ -517,14 +513,14 @@ mod tests {
             assert!(!eligible(format!("{CMD} label=O'Brien {extra}")), "{extra}");
         }
         let env = interrupted(NEW, UPDATED);
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/proc/cmdline".into(),
             UPDATED.replace("rd.luks.name=", r#""rd.luks.name=""#),
         );
         assert!(migrate(&env).is_err());
         assert!(pending(&env).unwrap());
         assert!(env.operations.borrow().is_empty());
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/proc/cmdline".into(),
             UPDATED.replace("root=/dev/mapper/vault", r#"root="/dev/mapper/vault""#),
         );
@@ -537,12 +533,9 @@ mod tests {
         for (hooks, cmd) in [(OLD, CMD), (NEW, CMD), (NEW, UPDATED), (OLD, UPDATED)] {
             let env = interrupted(hooks, cmd);
             migrate(&env).unwrap();
-            assert_eq!(env.mock_files.borrow()[MKINITCPIO_CONFIG_PATH], NEW);
-            assert_eq!(env.mock_files.borrow()[KERNEL_CMDLINE_PATH], UPDATED);
-            assert_eq!(
-                env.mock_files.borrow()[MKINITCPIO_MIGRATION_BACKUP_PATH],
-                OLD
-            );
+            assert_eq!(env.fs.borrow()[MKINITCPIO_CONFIG_PATH], NEW);
+            assert_eq!(env.fs.borrow()[KERNEL_CMDLINE_PATH], UPDATED);
+            assert_eq!(env.fs.borrow()[MKINITCPIO_MIGRATION_BACKUP_PATH], OLD);
             assert!(!pending(&env).unwrap());
             migrate(&env).unwrap();
             assert_eq!(
@@ -559,14 +552,14 @@ mod tests {
     #[test]
     fn a_reboot_into_the_exact_new_arguments_can_finish_recovery() {
         let env = interrupted(NEW, UPDATED);
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert("/proc/cmdline".into(), UPDATED.into());
         migrate(&env).unwrap();
         assert!(!pending(&env).unwrap());
         let fresh = fixture();
         fresh
-            .mock_files
+            .fs
             .borrow_mut()
             .insert("/proc/cmdline".into(), UPDATED.into());
         assert!(plan_luks_migration(&fresh, CMD.into()).unwrap().is_none());
@@ -579,8 +572,8 @@ mod tests {
         let error = migrate(&env).unwrap_err().to_string();
         assert!(error.contains("LUKS command line write failed"));
         assert!(error.contains("Do not reboot"));
-        assert_eq!(env.mock_files.borrow()[MKINITCPIO_CONFIG_PATH], NEW);
-        assert_eq!(env.mock_files.borrow()[KERNEL_CMDLINE_PATH], CMD);
+        assert_eq!(env.fs.borrow()[MKINITCPIO_CONFIG_PATH], NEW);
+        assert_eq!(env.fs.borrow()[KERNEL_CMDLINE_PATH], CMD);
         assert_eq!(*env.operations.borrow(), [install(KERNEL_CMDLINE_PATH)]);
         assert!(pending(&env).unwrap());
     }
@@ -593,12 +586,10 @@ mod tests {
             (PENDING, "unknown"),
         ] {
             let env = interrupted(NEW, CMD);
-            env.mock_files
-                .borrow_mut()
-                .insert(path.into(), value.into());
+            env.fs.borrow_mut().insert(path.into(), value.into());
             assert!(migrate(&env).is_err());
             assert!(env.operations.borrow().is_empty());
-            assert_eq!(env.mock_files.borrow()[path], value);
+            assert_eq!(env.fs.borrow()[path], value);
         }
     }
 
@@ -611,7 +602,7 @@ mod tests {
         let env = fixture();
         env.fail_next(install(KERNEL_CMDLINE_PATH));
         assert!(migrate(&env).is_err());
-        assert_eq!(env.mock_files.borrow()[MKINITCPIO_CONFIG_PATH], OLD);
+        assert_eq!(env.fs.borrow()[MKINITCPIO_CONFIG_PATH], OLD);
         assert!(pending(&env).unwrap());
         let log = env.operations.borrow();
         let position = |path| log.iter().position(|cmd| *cmd == install(path)).unwrap();
@@ -630,10 +621,10 @@ mod tests {
             ("/proc/cmdline", "root=/dev/other"),
         ] {
             let env = fixture();
-            env.mock_dirs
+            env.fs
                 .borrow_mut()
-                .insert(Path::new(file).parent().unwrap().to_str().unwrap().into());
-            env.mock_files.borrow_mut().insert(file.into(), text.into());
+                .dir(Path::new(file).parent().unwrap().to_str().unwrap().into());
+            env.fs.borrow_mut().insert(file.into(), text.into());
             assert!(
                 plan_luks_migration(&env, CMD.into()).unwrap().is_none(),
                 "{file}"

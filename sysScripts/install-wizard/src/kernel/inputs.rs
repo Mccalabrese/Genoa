@@ -293,7 +293,7 @@ mod tests {
         env.unreadable_files.insert(LOADER_INFO.into());
         assert!(!manages_boot(&env));
         env.unreadable_files.clear();
-        env.mock_files.borrow_mut().remove(LOADER_INFO);
+        env.fs.borrow_mut().remove(LOADER_INFO);
         assert!(!manages_boot(&env));
         for name in [
             "GRUB 2.12\0",
@@ -303,7 +303,7 @@ mod tests {
         ] {
             let mut bytes = vec![6, 0, 0, 0];
             bytes.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
-            env.mock_files
+            env.fs
                 .borrow_mut()
                 .insert(LOADER_INFO.into(), String::from_utf8(bytes).unwrap());
             assert!(!manages_boot(&env), "{name:?}");
@@ -352,9 +352,7 @@ mod tests {
     #[test]
     fn reject_bad_or_duplicate_uki_outputs_before_cmdline_edits() {
         let env = MockEnv::with_uki();
-        env.mock_files
-            .borrow_mut()
-            .insert(CMDLINE.into(), "rw\n".into());
+        env.fs.borrow_mut().insert(CMDLINE.into(), "rw\n".into());
         let secondary = "/etc/mkinitcpio.d/linux-zen.preset";
         for output in [
             "bad",
@@ -363,7 +361,7 @@ mod tests {
             "/boot/EFI/Linux/arch-linux.efi",
             "/boot/EFI/Linux/ARCH-linux.efi",
         ] {
-            env.mock_files.borrow_mut().insert(
+            env.fs.borrow_mut().insert(
                 secondary.into(),
                 format!(
                     "ALL_kver=/boot/vmlinuz-linux-zen\nPRESETS=(default)\ndefault_uki={output}\n"
@@ -373,7 +371,7 @@ mod tests {
             assert!(!can_migrate_encrypted_root(&env).unwrap(), "{output}");
             crate::session::configure_quiet_boot(&env).unwrap();
             assert!(crate::kernel::rebuild_all(&env).is_err(), "{output}");
-            assert_eq!(env.mock_files.borrow()[CMDLINE], "rw\n");
+            assert_eq!(env.fs.borrow()[CMDLINE], "rw\n");
             assert!(env.operations.borrow().is_empty(), "{output}");
         }
     }
@@ -381,9 +379,7 @@ mod tests {
     #[test]
     fn cmdline_requires_a_discovered_partition_and_a_real_uki_directory() {
         let env = MockEnv::with_uki();
-        env.mock_files
-            .borrow_mut()
-            .insert(CMDLINE.into(), "rw".into());
+        env.fs.borrow_mut().insert(CMDLINE.into(), "rw".into());
         env.mock_output("sudo", &["bootctl", "--print-boot-path"], "/other");
         assert!(uki_default_images(&env).unwrap().is_empty());
         env.mock_output("sudo", &["bootctl", "--print-esp-path"], "/boot");
@@ -401,9 +397,7 @@ mod tests {
     #[test]
     fn a_conventional_fallback_still_needs_an_unambiguous_preset() {
         let env = MockEnv::with_uki();
-        env.mock_files
-            .borrow_mut()
-            .insert(CMDLINE.into(), "rw".into());
+        env.fs.borrow_mut().insert(CMDLINE.into(), "rw".into());
         let path = "/etc/mkinitcpio.d/linux.preset";
         let preset = "ALL_kver=/boot/vmlinuz-linux\nPRESETS=(default fallback)\ndefault_uki=/boot/EFI/Linux/arch-linux.efi\n";
         let fallback = "fallback_image=/boot/initramfs-linux-fallback.img\n";
@@ -414,12 +408,12 @@ mod tests {
             "fallback_options='--cmdline /etc/other'",
         ] {
             let output = if extra.is_empty() { "" } else { fallback };
-            env.mock_files
+            env.fs
                 .borrow_mut()
                 .insert(path.into(), format!("{preset}{output}{extra}"));
             assert!(uki_default_images(&env).unwrap().is_empty(), "{extra}");
         }
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             path.into(),
             format!("{preset}{fallback}fallback_options='-S autodetect'"),
         );
@@ -433,9 +427,7 @@ mod tests {
     #[test]
     fn stub_case_variants_require_the_same_file_on_a_fat_mount() {
         let env = MockEnv::with_uki();
-        env.mock_files
-            .borrow_mut()
-            .insert(CMDLINE.into(), "rw".into());
+        env.fs.borrow_mut().insert(CMDLINE.into(), "rw".into());
         let stub = "/boot/efi/linux/ARCH-linux.EFI";
         let image = "/boot/EFI/Linux/arch-linux.efi";
         let output = |args: &[&str], value: &str| {
@@ -485,11 +477,9 @@ mod tests {
     #[test]
     fn only_confirm_a_shared_source_for_all_active_entries() {
         let env = MockEnv::with_uki();
-        env.mock_files
-            .borrow_mut()
-            .insert(CMDLINE.into(), "rw".into());
+        env.fs.borrow_mut().insert(CMDLINE.into(), "rw".into());
         let path = "/etc/mkinitcpio.d/linux.preset";
-        let stock = env.mock_files.borrow()[path].clone();
+        let stock = env.fs.borrow()[path].clone();
         assert!(secure_boot::parse_images(
             "ALL_kver=/boot/vmlinuz-linux\nPRESETS=(default fallback)\ndefault_uki=/boot/EFI/Linux/linux.efi\nfallback_uki=/boot/EFI/Linux/fallback.efi\nfallback_options='-S autodetect'", Some(CmdlinePolicy::EncryptedRoot)
         ).is_some());
@@ -502,19 +492,19 @@ mod tests {
             "default_options='-S sd-encrypt'",
             "default_config='/etc/custom.conf'",
         ] {
-            env.mock_files
+            env.fs
                 .borrow_mut()
                 .insert(path.into(), format!("{stock}{extra}\n"));
             assert!(uki_default_images(&env).unwrap().is_empty(), "{extra}");
         }
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             path.into(),
             format!(
                 "{stock}fallback_cmdline=/etc/unused\ndefault_options='--splash /boot/splash.bmp'"
             ),
         );
         assert!(can_migrate_encrypted_root(&env).unwrap());
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/mkinitcpio.d/linux-zen.preset".into(),
             "ALL_kver=/boot/vmlinuz-linux-zen\nPRESETS=(default)\ndefault_image=/boot/zen.img"
                 .into(),
@@ -534,7 +524,7 @@ mod tests {
             assert!(env.operations.borrow().is_empty());
         }
         let env = MockEnv::with_uki();
-        env.symlink_paths.borrow_mut().insert(
+        env.fs.borrow_mut().link(
             "/etc/pacman.d/hooks/90-mkinitcpio-install.hook".into(),
             "/dev/null".into(),
         );

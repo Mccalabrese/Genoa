@@ -1225,7 +1225,7 @@ mod tests {
         let env = MockEnv::default();
         let repo = Path::new("/repo");
         let source = repo.join(CF_TOGGLE_HELPER_SOURCE);
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             source.to_string_lossy().to_string(),
             "compiled helper".to_string(),
         );
@@ -1237,11 +1237,8 @@ mod tests {
                 .borrow()
                 .contains(&Op::publish(CF_TOGGLE_HELPER_PATH, 0o755))
         );
-        assert_eq!(
-            env.mock_files.borrow()[CF_TOGGLE_HELPER_PATH],
-            "compiled helper"
-        );
-        let policy = env.mock_files.borrow();
+        assert_eq!(env.fs.borrow()[CF_TOGGLE_HELPER_PATH], "compiled helper");
+        let policy = env.fs.borrow();
         let contents = policy.get(CF_TOGGLE_POLICY_PATH).unwrap();
         assert!(contents.contains("org.freedesktop.policykit.exec.path"));
         assert!(contents.contains("org.freedesktop.policykit.exec.argv1\">toggle"));
@@ -1257,26 +1254,26 @@ mod tests {
         let helper_source = repo.join(GENOA_LOCK_PAM_HELPER_SOURCE);
         let sway_config = home.join(".config/sway/UserConfigs/UserKeybinds.conf");
         let gtklock_config = home.join(".config/gtklock");
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             source.to_string_lossy().to_string(),
             "compiled Genoa Lock".to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             idle_suspend_source.to_string_lossy().to_string(),
             "compiled Genoa idle suspend helper".to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             helper_source.to_string_lossy().to_string(),
             "compiled Genoa Lock PAM helper".to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             sway_config.to_string_lossy().to_string(),
             "bindsym Control+Mod1+l exec sh -c 'flock -n /tmp/gtklock.lock gtklock -d'\n"
                 .to_string(),
         );
-        env.mock_dirs
+        env.fs
             .borrow_mut()
-            .insert(gtklock_config.to_string_lossy().to_string());
+            .dir(gtklock_config.to_string_lossy().to_string());
         env.installed_packages.insert("gtklock".to_string());
         env.installed_packages
             .insert("gtklock-runshell-module".to_string());
@@ -1298,14 +1295,14 @@ mod tests {
         }
         assert!(log[..retire].contains(&Op::publish(GENOA_LOCK_PAM_PATH, 0o644)));
         assert!(
-            env.mock_files
+            env.fs
                 .borrow()
-                .get(&sway_config.to_string_lossy().to_string())
+                .get(sway_config.to_string_lossy().as_ref())
                 .is_some_and(|contents| contents.contains("/usr/local/bin/genoa-lock"))
         );
         assert!(!env.path_exists(&gtklock_config));
         assert_eq!(
-            env.mock_files.borrow().get(GENOA_LOCK_PAM_PATH),
+            env.fs.borrow().get(GENOA_LOCK_PAM_PATH),
             Some(&GENOA_LOCK_PAM_POLICY.to_string())
         );
     }
@@ -1317,11 +1314,11 @@ mod tests {
 
         setup_idle_services(home, &env).unwrap();
 
-        let files = env.mock_files.borrow();
+        let files = env.fs.borrow();
         for (name, contents) in IDLE_SERVICE_UNITS {
             let destination = home.join(".config/systemd/user").join(name);
             assert_eq!(
-                files.get(&destination.to_string_lossy().to_string()),
+                files.get(destination.to_string_lossy().as_ref()),
                 Some(&contents.to_string())
             );
             assert!(
@@ -1341,7 +1338,7 @@ mod tests {
         let env = MockEnv::default();
         let home = Path::new("/home/testuser");
         let service = home.join(".config/systemd/user/genoa-sway-idle.service");
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             service.to_string_lossy().to_string(),
             format!("{LEGACY_GENOA_SWAY_IDLE_SERVICE_V1}\n"),
         );
@@ -1360,7 +1357,7 @@ mod tests {
         let home = Path::new("/home/testuser");
         let service = home.join(".config/systemd/user/genoa-sway-idle.service");
         let custom = "[Service]\nExecStart=/home/testuser/bin/my-idle\n";
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(service.to_string_lossy().to_string(), custom.to_string());
 
@@ -1375,13 +1372,13 @@ mod tests {
         let home = Path::new("/home/testuser");
         let sway_config = home.join(".config/sway/swayidle.sh");
         let gtklock_config = home.join(".config/gtklock");
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             sway_config.to_string_lossy().to_string(),
             "timeout 30 'gtklock --custom-flag'\n".to_string(),
         );
-        env.mock_dirs
+        env.fs
             .borrow_mut()
-            .insert(gtklock_config.to_string_lossy().to_string());
+            .dir(gtklock_config.to_string_lossy().to_string());
         env.installed_packages.insert("gtklock".to_string());
 
         retire_gtklock(&env, home).unwrap();
@@ -1395,11 +1392,11 @@ mod tests {
     #[test]
     fn test_setup_battery_daemon() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/home/.config/systemd/user/battery-daemon.service".to_string(),
             "\nolder content\n".to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/UPower/UPower.conf".to_string(),
             "\nPercentageAction=5.0\nCriticalPowerAction=PowerOff\n".to_string(),
         );
@@ -1417,11 +1414,11 @@ mod tests {
     #[test]
     fn test_setup_battery_daemon_without_update() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/home/.config/systemd/user/battery-daemon.service".to_string(),
             include_str!("../../battery-daemon/battery-daemon.service").to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/UPower/UPower.conf".to_string(),
             "\nPercentageAction=5.0\nCriticalPowerAction=PowerOff\n".to_string(),
         );
@@ -1457,7 +1454,7 @@ mod tests {
     #[test]
     fn test_configure_upower() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/UPower/UPower.conf".to_string(),
             "\n#PercentageAction=2.0\nCriticalPowerAction=Hibernate\n".to_string(),
         );
@@ -1474,7 +1471,7 @@ mod tests {
     #[test]
     fn test_configure_upower_without_update() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/UPower/UPower.conf".to_string(),
             "\nPercentageAction=5.0\nCriticalPowerAction=PowerOff\n".to_string(),
         );

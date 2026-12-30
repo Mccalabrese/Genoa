@@ -95,7 +95,7 @@ mod tests {
             ("pacman-conf".into(), vec!["HookDir".into()]),
             "/usr/share/libalpm/hooks/\n/etc/pacman.d/hooks/\n/custom/hooks/\n".into(),
         );
-        let mut files = env.mock_files.borrow_mut();
+        let mut files = env.fs.borrow_mut();
         files.insert(SBCTL_HOOK_PATH.into(), stock_hooks()[0].clone());
         files.insert(POST.into(), "post".into());
         files.insert(PACMAN.into(), "pacman".into());
@@ -108,12 +108,12 @@ mod tests {
         for content in stock_hooks() {
             let env = fixture();
             let custom = format!("{content}# local\n");
-            env.mock_files
+            env.fs
                 .borrow_mut()
                 .insert(SBCTL_HOOK_PATH.into(), custom.clone());
             retire_signing_hook(&env).unwrap();
-            assert_eq!(env.mock_files.borrow()[SBCTL_HOOK_PATH], custom);
-            env.mock_files
+            assert_eq!(env.fs.borrow()[SBCTL_HOOK_PATH], custom);
+            env.fs
                 .borrow_mut()
                 .insert(SBCTL_HOOK_PATH.into(), format!("\n{content}\n"));
             retire_signing_hook(&env).unwrap();
@@ -144,15 +144,13 @@ mod tests {
             SBCTL_HOOK_PATH,
         ] {
             let env = fixture();
-            env.symlink_paths
-                .borrow_mut()
-                .insert(path.into(), "/dev/null".into());
+            env.fs.borrow_mut().link(path.into(), "/dev/null".into());
             retire_signing_hook(&env).unwrap();
             assert!(env.operations.borrow().is_empty());
         }
         for path in [POST, PACMAN] {
             let env = fixture();
-            env.mock_files.borrow_mut().remove(path);
+            env.fs.borrow_mut().remove(path);
             retire_signing_hook(&env).unwrap();
             assert!(env.operations.borrow().is_empty());
         }

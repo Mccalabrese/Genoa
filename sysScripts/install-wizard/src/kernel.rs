@@ -313,7 +313,7 @@ fn set_default_uki(preset: &str, uki_path: &Path) -> Result<String, std::io::Err
 
 #[cfg(test)]
 pub(crate) fn mock_firmware(env: &crate::mock_env::MockEnv, value: u8) {
-    env.mock_files.borrow_mut().insert(
+    env.fs.borrow_mut().insert(
         secure_boot::SECURE_BOOT_VAR.into(),
         String::from_utf8(vec![6, 0, 0, 0, value]).unwrap(),
     );
@@ -357,7 +357,7 @@ mod tests {
     }
 
     fn mock_uki(env: &MockEnv, kernel: &str, image: &str) {
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             format!("/etc/mkinitcpio.d/{kernel}.preset"),
             format!(
                 "ALL_kver=/boot/vmlinuz-{kernel}\nPRESETS=('default')\ndefault_uki=\"{image}\"\n"
@@ -406,11 +406,11 @@ mod tests {
     #[test]
     fn reads_only_known_kernel_policy_values() {
         let env = MockEnv::default();
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(POLICY_PATH.into(), "lts\n".into());
         assert_eq!(read_kernel_flavor(&env), Some(KernelFlavor::Lts));
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(POLICY_PATH.into(), "invalid\n".into());
         assert_eq!(read_kernel_flavor(&env), None);
@@ -420,7 +420,7 @@ mod tests {
     fn prepares_lts_uki_at_the_discovered_boot_path() {
         let mut env = MockEnv::with_systemd_boot();
         env.available_commands.insert("bootctl".to_string());
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             LTS_PRESET_PATH.to_string(),
             "ALL_kver=\"/boot/vmlinuz-linux-lts\"\ndefault_image=\"/boot/initramfs-linux-lts.img\"\n"
                 .to_string(),
@@ -443,11 +443,9 @@ mod tests {
             uki.path,
             PathBuf::from("/boot/EFI/Linux/genoa-linux-lts.efi")
         );
-        assert!(
-            env.mock_files.borrow().get(LTS_PRESET_PATH).is_some_and(
-                |preset| preset.contains("default_uki=\"/boot/EFI/Linux/genoa-linux-lts.efi\"")
-            )
-        );
+        assert!(env.fs.borrow().get(LTS_PRESET_PATH).is_some_and(|preset| {
+            preset.contains("default_uki=\"/boot/EFI/Linux/genoa-linux-lts.efi\"")
+        }));
         assert!(env.cmd_log.borrow().iter().any(|entry| {
             entry.0 == "sudo"
                 && entry.1
@@ -472,7 +470,7 @@ mod tests {
         let mut env = MockEnv::with_systemd_boot();
         env.available_commands.insert("bootctl".into());
         mock_boot_path(&env, "--print-boot-path", "/boot");
-        let mut files = env.mock_files.borrow_mut();
+        let mut files = env.fs.borrow_mut();
         files.insert(LTS_PRESET_PATH.into(), concat!(
             "ALL_kver=/boot/vmlinuz-linux-lts\nPRESETS=('default' 'fallback')\n",
             "default_image=/boot/initramfs-linux-lts.img\n",
@@ -492,7 +490,7 @@ mod tests {
         );
         crate::graphics::apply_nvidia_configs(&crate::graphics::NvidiaArch::Modern, &env).unwrap();
         crate::session::configure_quiet_boot(&env).unwrap();
-        let args = env.mock_files.borrow()[inputs::CMDLINE].clone();
+        let args = env.fs.borrow()[inputs::CMDLINE].clone();
         for flag in [
             "quiet",
             "loglevel=3",
@@ -526,7 +524,7 @@ mod tests {
         let original = "ALL_kver=/boot/vmlinuz-linux-lts\nPRESETS=(default)\ndefault_image=/boot/initramfs-linux-lts.img\n";
         for has_sbctl in [false, true] {
             let mut env = secure_env();
-            env.mock_files
+            env.fs
                 .borrow_mut()
                 .insert(LTS_PRESET_PATH.into(), original.into());
             env.installed_packages
@@ -546,7 +544,7 @@ mod tests {
 
             let err = prepare_lts_uki(&env).unwrap_err();
             assert!(err.to_string().contains(reason), "{err}");
-            assert_eq!(env.mock_files.borrow()[LTS_PRESET_PATH], original);
+            assert_eq!(env.fs.borrow()[LTS_PRESET_PATH], original);
             assert!(env.cmd_log.borrow().is_empty());
             rebuild_all(&env).unwrap();
             assert_eq!(env.cmd_log.borrow()[0].1, ["mkinitcpio", "-P"]);
@@ -568,14 +566,10 @@ mod tests {
     #[test]
     fn absent_secure_boot_variable_allows_rebuild_only_on_mounted_efivarfs() {
         let mut env = MockEnv::with_conventional_image();
-        env.mock_files
-            .borrow_mut()
-            .remove(secure_boot::SECURE_BOOT_VAR);
+        env.fs.borrow_mut().remove(secure_boot::SECURE_BOOT_VAR);
         let vars = "/sys/firmware/efi/efivars";
-        env.mock_dirs
-            .borrow_mut()
-            .insert("/sys/firmware/efi".into());
-        env.mock_dirs.borrow_mut().insert(vars.into());
+        env.fs.borrow_mut().dir("/sys/firmware/efi".into());
+        env.fs.borrow_mut().dir(vars.into());
         let args = ["-nro", "FSTYPE", "-M", vars];
         assert_eq!(
             rebuild_all(&env).unwrap_err().recovery,
@@ -607,13 +601,13 @@ mod tests {
             env.installed_packages
                 .extend(LTS_KERNEL_PACKAGES.iter().copied().map(String::from));
             mock_uki(&env, "linux-lts", "/boot/EFI/Linux/current.efi");
-            let original = env.mock_files.borrow()[LTS_PRESET_PATH].clone();
+            let original = env.fs.borrow()[LTS_PRESET_PATH].clone();
             env.unreadable_files.insert(path.into());
             assert_eq!(
                 prepare_lts_uki(&env).unwrap_err().kind(),
                 ErrorKind::PermissionDenied
             );
-            assert_eq!(env.mock_files.borrow()[LTS_PRESET_PATH], original);
+            assert_eq!(env.fs.borrow()[LTS_PRESET_PATH], original);
             let err = rebuild_all(&env).unwrap_err();
             assert_eq!(err.recovery, RecoveryState::Unmodified);
             assert_eq!(err.error.kind(), ErrorKind::PermissionDenied);
@@ -625,7 +619,7 @@ mod tests {
     fn malformed_secure_boot_values_stop_before_build() {
         let env = MockEnv::with_systemd_boot();
         for value in ["", "\x06\0\0\0", "\x06\0\0\0\x02", "\x06\0\0\0\0\0"] {
-            env.mock_files
+            env.fs
                 .borrow_mut()
                 .insert(secure_boot::SECURE_BOOT_VAR.into(), value.into());
             let err = rebuild_all(&env).unwrap_err();
@@ -695,7 +689,7 @@ mod tests {
     fn symlinked_parent_prevents_preset_edits_and_rebuilds() {
         let env = secure_env();
         mock_uki(&env, "linux-lts", "/boot/EFI/Linux/current.efi");
-        let original = env.mock_files.borrow()[LTS_PRESET_PATH].clone();
+        let original = env.fs.borrow()[LTS_PRESET_PATH].clone();
         for mode in ["-m", "-e"] {
             mock_output(
                 &env,
@@ -705,7 +699,7 @@ mod tests {
             );
         }
         assert!(prepare_lts_uki(&env).is_err());
-        assert_eq!(env.mock_files.borrow()[LTS_PRESET_PATH], original);
+        assert_eq!(env.fs.borrow()[LTS_PRESET_PATH], original);
         assert!(rebuild_all(&env).is_err());
         assert!(
             !env.cmd_log
@@ -819,7 +813,7 @@ mod tests {
         mock_uki(&env, "linux-lts", lts);
         mock_uki(&env, "linux-zen", zen);
         mock_uki(&env, "linux-zen", rescue);
-        let mut files = env.mock_files.borrow_mut();
+        let mut files = env.fs.borrow_mut();
         files.insert(POLICY_PATH.into(), "mainline\n".into());
         files
             .get_mut("/etc/mkinitcpio.d/linux.preset")
@@ -858,7 +852,7 @@ mod tests {
         for firmware in [0, 1] {
             let env = MockEnv::with_systemd_boot();
             mock_firmware(&env, firmware);
-            env.mock_files.borrow_mut().insert("/etc/mkinitcpio.d/linux-zen.preset".into(),
+            env.fs.borrow_mut().insert("/etc/mkinitcpio.d/linux-zen.preset".into(),
                 "PRESETS=(default)\nALL_kver=/boot/vmlinuz-linux-zen\ndefault_image=/boot/initramfs-linux-zen.img\n#default_uki=/efi/EFI/Linux/unused.efi\n".into());
             rebuild_all(&env).unwrap();
             assert_eq!(
@@ -897,7 +891,7 @@ mod tests {
             "source /tmp/other",
         ] {
             let env = secure_env();
-            env.mock_files.borrow_mut().insert(
+            env.fs.borrow_mut().insert(
                 LTS_PRESET_PATH.into(),
                 format!("PRESETS=(default)\nALL_kver=/boot/vmlinuz-linux-lts\n{line}\n"),
             );
@@ -970,7 +964,7 @@ mod tests {
         let initramfs = "/boot/initramfs-linux-lts.img";
         mock_uki(&env, "linux-lts", first);
         mock_uki(&env, "linux", second);
-        env.mock_files
+        env.fs
             .borrow_mut()
             .get_mut(LTS_PRESET_PATH)
             .unwrap()
@@ -1034,7 +1028,7 @@ mod tests {
         let path = "/boot/EFI/Linux/zen.efi";
         let backup = "/var/tmp/genoa-zen.efi.1234567890";
         mock_uki(&env, "linux-zen", path);
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert("/etc/kernel/cmdline".into(), "rw\n".into());
         mock_output(&env, "sudo", &["sbctl", "verify", "--json", path], "[]");
@@ -1045,7 +1039,7 @@ mod tests {
         let error = crate::session::configure_quiet_boot(&env).unwrap_err();
         assert!(error.to_string().contains(backup));
         assert_eq!(
-            env.mock_files.borrow()["/etc/kernel/cmdline"],
+            env.fs.borrow()["/etc/kernel/cmdline"],
             "rw quiet loglevel=3\n"
         );
         assert_eq!(
@@ -1062,7 +1056,7 @@ mod tests {
             let mut env = secure_env();
             mock_uki(&env, "linux-zen", path);
             env.available_commands.insert("mkinitcpio".into());
-            env.mock_files
+            env.fs
                 .borrow_mut()
                 .insert("/etc/mkinitcpio.conf".into(), original.into());
             for hook in ["systemd", "sd-vconsole"] {
@@ -1093,9 +1087,9 @@ mod tests {
             if restore_fails {
                 assert!(error.contains("Automatic recovery stopped"));
                 assert!(error.contains("/var/tmp/genoa-zen.efi.1234567890"));
-                assert_ne!(env.mock_files.borrow()["/etc/mkinitcpio.conf"], original);
+                assert_ne!(env.fs.borrow()["/etc/mkinitcpio.conf"], original);
             } else {
-                assert_eq!(env.mock_files.borrow()["/etc/mkinitcpio.conf"], original);
+                assert_eq!(env.fs.borrow()["/etc/mkinitcpio.conf"], original);
                 assert!(error.contains(if preflight {
                     "sbctl is unavailable"
                 } else {
@@ -1112,7 +1106,7 @@ mod tests {
             rebuild_all(&env).unwrap_err().recovery,
             RecoveryState::Unmodified
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             LTS_PRESET_PATH.into(),
             "source /etc/custom-presets.sh\n".into(),
         );

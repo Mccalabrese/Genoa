@@ -1,0 +1,475 @@
+//! One directory entry per path. Fixture helpers create ancestors, runtime
+//! writes require existing parents. The simulated installer runs as 1000:1000.
+use super::{MockEnv, Operation};
+use crate::traits::*;
+use std::{
+    collections::HashMap,
+    io::{Error, ErrorKind, Result},
+    path::{Path, PathBuf},
+};
+const USER: u32 = 1000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kind {
+    Text(String),
+    Binary(Vec<u8>),
+    Directory,
+    Symlink(PathBuf),
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Node {
+    pub kind: Kind,
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+}
+impl Node {
+    fn new(kind: Kind, uid: u32, mode: u32) -> Self {
+        Self {
+            kind,
+            uid,
+            gid: uid,
+            mode,
+        }
+    }
+    fn file(&self) -> bool {
+        matches!(self.kind, Kind::Text(_) | Kind::Binary(_))
+    }
+    fn bytes(&self) -> Result<&[u8]> {
+        match &self.kind {
+            Kind::Text(s) => Ok(s.as_bytes()),
+            Kind::Binary(b) => Ok(b),
+            _ => Err(ErrorKind::InvalidInput.into()),
+        }
+    }
+    fn readable(&self) -> bool {
+        self.mode
+            & (if self.uid == USER {
+                0o400
+            } else if self.gid == USER {
+                0o040
+            } else {
+                0o004
+            })
+            != 0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileSystem {
+    pub nodes: HashMap<PathBuf, Node>,
+}
+impl Default for FileSystem {
+    fn default() -> Self {
+        let mut fs = Self {
+            nodes: HashMap::new(),
+        };
+        for dir in [
+            "/etc",
+            "/etc/kernel",
+            "/etc/modprobe.d",
+            "/etc/udev/rules.d",
+            "/usr/local/bin",
+            "/etc/greetd",
+            "/etc/systemd",
+            "/etc/pacman.d/hooks",
+            "/run",
+            "/etc/geoclue",
+            "/etc/UPower",
+        ] {
+            fs.mkdir(Path::new(dir), 0, 0o755).unwrap();
+        }
+        fs
+    }
+}
+
+fn owner(path: &Path) -> u32 {
+    if ["/etc", "/usr", "/boot", "/sys", "/proc", "/run", "/"]
+        .iter()
+        .any(|p| path == Path::new(p) || (*p != "/" && path.starts_with(p)))
+    {
+        0
+    } else {
+        USER
+    }
+}
+impl FileSystem {
+    fn mkdir(&mut self, path: &Path, uid: u32, mode: u32) -> Result<()> {
+        let parents: Vec<_> = path
+            .ancestors()
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
+        for dir in parents.into_iter().rev() {
+            let node = self
+                .nodes
+                .entry(dir.into())
+                .or_insert_with(|| Node::new(Kind::Directory, uid, mode));
+            if !matches!(node.kind, Kind::Directory) {
+                return Err(ErrorKind::NotADirectory.into());
+            }
+        }
+        Ok(())
+    }
+    fn seed(&mut self, path: String, kind: Kind, mode: u32) {
+        let path = PathBuf::from(path);
+        let uid = owner(&path);
+        if let Some(parent) = path.parent() {
+            self.mkdir(parent, uid, 0o755).unwrap();
+        }
+        self.nodes.insert(path, Node::new(kind, uid, mode));
+    }
+    pub fn dir(&mut self, path: String) {
+        self.seed(path, Kind::Directory, 0o755)
+    }
+    pub fn link(&mut self, path: String, target: String) {
+        self.seed(path, Kind::Symlink(target.into()), 0o777)
+    }
+    pub fn insert(&mut self, path: String, value: String) {
+        let mode = if owner(Path::new(&path)) == 0 {
+            0o644
+        } else {
+            0o600
+        };
+        self.seed(path, Kind::Text(value), mode)
+    }
+    pub fn binary(&mut self, path: String, value: Vec<u8>) {
+        self.seed(path, Kind::Binary(value), 0o644)
+    }
+    pub fn remove(&mut self, path: &str) {
+        self.nodes.remove(Path::new(path));
+    }
+    pub fn contains_key(&self, path: &str) -> bool {
+        self.nodes.contains_key(Path::new(path))
+    }
+    pub fn get(&self, path: &str) -> Option<&String> {
+        match &self.nodes.get(Path::new(path))?.kind {
+            Kind::Text(s) => Some(s),
+            _ => None,
+        }
+    }
+    pub fn get_mut(&mut self, path: &str) -> Option<&mut String> {
+        match &mut self.nodes.get_mut(Path::new(path))?.kind {
+            Kind::Text(s) => Some(s),
+            _ => None,
+        }
+    }
+    fn lookup(&self, path: &Path) -> Result<&Node> {
+        let mut path = path.to_owned();
+        for _ in 0..40 {
+            let node = self.nodes.get(&path).ok_or(ErrorKind::NotFound)?;
+            if let Kind::Symlink(target) = &node.kind {
+                path = path.parent().unwrap_or(Path::new("/")).join(target)
+            } else {
+                return Ok(node);
+            }
+        }
+        Err(Error::other("Too many symlinks"))
+    }
+    fn parents(&self, path: &Path, creating: bool) -> Result<()> {
+        root_path(path)?;
+        for p in path.ancestors().skip(1) {
+            match self.nodes.get(p) {
+                Some(n) if n.kind == Kind::Directory && n.uid == 0 && n.mode & 0o022 == 0 => {}
+                Some(_) => return Err(ErrorKind::PermissionDenied.into()),
+                None if creating => {}
+                None => {
+                    return Err(Error::new(
+                        ErrorKind::NotFound,
+                        format!("Missing parent {}", p.display()),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+    fn private(&mut self, path: &Path) -> Result<()> {
+        let n = self.nodes.get_mut(path).ok_or(ErrorKind::NotFound)?;
+        if n.kind != Kind::Directory || n.uid != USER {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        n.mode = 0o700;
+        Ok(())
+    }
+}
+impl std::ops::Index<&str> for FileSystem {
+    type Output = String;
+    fn index(&self, path: &str) -> &String {
+        self.get(path)
+            .unwrap_or_else(|| panic!("No text fixture at {path}"))
+    }
+}
+
+impl SystemProbe for MockEnv {
+    fn command_exists(&self, cmd: &str) -> bool {
+        self.available_commands.contains(cmd)
+    }
+    fn get_env_var(&self, key: &str) -> Option<String> {
+        self.env_vars.get(key).cloned()
+    }
+    fn path_exists(&self, path: &Path) -> bool {
+        self.fs.borrow().lookup(path).is_ok()
+    }
+    fn path_is_dir(&self, path: &Path) -> bool {
+        self.fs
+            .borrow()
+            .lookup(path)
+            .is_ok_and(|n| n.kind == Kind::Directory)
+    }
+    fn is_symlink(&self, path: &Path) -> bool {
+        self.fs
+            .borrow()
+            .nodes
+            .get(path)
+            .is_some_and(|n| matches!(n.kind, Kind::Symlink(_)))
+    }
+    fn is_regular_file(&self, path: &Path) -> Result<bool> {
+        Ok(self.fs.borrow().nodes.get(path).is_some_and(Node::file))
+    }
+    fn read_file_to_string(&self, path: &Path) -> Result<String> {
+        String::from_utf8(self.read_file_bytes(path)?)
+            .map_err(|e| Error::new(ErrorKind::InvalidData, e))
+    }
+    fn read_file_bytes(&self, path: &Path) -> Result<Vec<u8>> {
+        let fs = self.fs.borrow();
+        if self.unreadable_files.contains(super::key(path)?) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let node = fs.lookup(path)?;
+        if !node.readable() {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        Ok(node.bytes()?.to_vec())
+    }
+    fn read_small_file(&self, path: &Path, max: usize) -> Result<String> {
+        let text = self.read_file_to_string(path)?;
+        if text.len() > max {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(text)
+    }
+    fn directory_present(&self, path: &Path) -> Result<bool> {
+        if self.unreadable_files.contains(super::key(path)?) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        if self.path_is_dir(path) {
+            Ok(true)
+        } else if self.path_exists(path) {
+            Err(ErrorKind::NotADirectory.into())
+        } else {
+            Ok(false)
+        }
+    }
+    fn list_dir_file_names(&self, path: &Path) -> Result<Vec<String>> {
+        if !self.directory_present(path)? {
+            return Err(ErrorKind::NotFound.into());
+        }
+        let mut names = self
+            .fs
+            .borrow()
+            .nodes
+            .keys()
+            .filter(|p| p.parent() == Some(path))
+            .map(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .map(String::from)
+                    .ok_or_else(|| Error::from(ErrorKind::InvalidData))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        names.sort();
+        Ok(names)
+    }
+}
+
+impl UserConfig for MockEnv {
+    fn create_dir_all(&self, path: &Path) -> Result<()> {
+        self.fs.borrow_mut().mkdir(path, USER, 0o755)
+    }
+    fn create_private_dir_all(&self, path: &Path) -> Result<()> {
+        self.fs.borrow_mut().mkdir(path, USER, 0o700)
+    }
+    fn ensure_private_dir(&self, path: &Path) -> Result<()> {
+        self.create_private_dir_all(path)?;
+        self.fs.borrow_mut().private(path)
+    }
+    fn private_file_needs_repair(&self, path: &Path) -> Result<bool> {
+        let fs = self.fs.borrow();
+        let node = fs.nodes.get(path).ok_or(ErrorKind::NotFound)?;
+        if !node.file() || node.uid != USER {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        Ok(node.mode & 0o077 != 0)
+    }
+    fn write_string_to_file(&self, path: &str, contents: &str) -> Result<()> {
+        let path = Path::new(path);
+        let mut fs = self.fs.borrow_mut();
+        let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
+        if fs.lookup(parent)?.kind != Kind::Directory {
+            return Err(ErrorKind::NotADirectory.into());
+        }
+        let node = fs
+            .nodes
+            .entry(path.into())
+            .or_insert_with(|| Node::new(Kind::Text(String::new()), USER, 0o644));
+        if !node.file() || node.uid != USER {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        node.kind = Kind::Text(contents.into());
+        Ok(())
+    }
+    fn write_private_string_to_file(&self, path: &Path, contents: &str) -> Result<()> {
+        let mut fs = self.fs.borrow_mut();
+        fs.private(path.parent().ok_or(ErrorKind::InvalidInput)?)?;
+        if fs
+            .nodes
+            .get(path)
+            .is_some_and(|n| !n.file() || n.uid != USER)
+        {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        fs.nodes.insert(
+            path.into(),
+            Node::new(Kind::Text(contents.into()), USER, 0o600),
+        );
+        Ok(())
+    }
+    fn remove_dir_all(&self, path: &Path) -> Result<()> {
+        if !self.is_symlink(path) && !self.directory_present(path)? {
+            return Err(ErrorKind::NotFound.into());
+        }
+        self.fs
+            .borrow_mut()
+            .nodes
+            .retain(|key, _| !key.starts_with(path));
+        Ok(())
+    }
+    fn rename_path(&self, from: &Path, to: &Path) -> Result<()> {
+        let mut fs = self.fs.borrow_mut();
+        let node = fs.nodes.get(from).ok_or(ErrorKind::NotFound)?;
+        if from == to {
+            return Ok(());
+        }
+        if to.starts_with(from) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if fs.lookup(to.parent().ok_or(ErrorKind::InvalidInput)?)?.kind != Kind::Directory {
+            return Err(ErrorKind::NotADirectory.into());
+        }
+        if let Some(dst) = fs.nodes.get(to)
+            && ((dst.kind == Kind::Directory) != (node.kind == Kind::Directory)
+                || fs.nodes.keys().any(|k| k.parent() == Some(to)))
+        {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        let moves: Vec<_> = fs
+            .nodes
+            .keys()
+            .filter(|p| p.starts_with(from))
+            .cloned()
+            .collect();
+        for path in moves {
+            let suffix = path.strip_prefix(from).unwrap();
+            let dest = if suffix.as_os_str().is_empty() {
+                to.into()
+            } else {
+                to.join(suffix)
+            };
+            let value = fs.nodes.remove(&path).unwrap();
+            fs.nodes.insert(dest, value);
+        }
+        Ok(())
+    }
+}
+
+impl MockEnv {
+    fn publish(&self, dest: &Path, kind: Kind, mode: u32, compare: bool) -> Result<bool> {
+        let mut fs = self.fs.borrow_mut();
+        fs.parents(dest, false)?;
+        let wanted = Node::new(kind, 0, mode);
+        if let Some(node) = fs.nodes.get(dest) {
+            if !node.file() {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            if compare && node == &wanted && node.readable() {
+                if self.unreadable_files.contains(super::key(dest)?) {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+                return Ok(false);
+            }
+        }
+        self.record(Operation::publish(dest, mode))?;
+        fs.nodes.insert(dest.into(), wanted);
+        Ok(true)
+    }
+}
+impl RootFiles for MockEnv {
+    fn install_string_to_root_file(&self, dest: &Path, content: &str, mode: &str) -> Result<bool> {
+        self.publish(dest, Kind::Text(content.into()), root_mode(mode)?, true)
+    }
+    fn install_file_to_root(&self, source: &Path, dest: &Path, mode: &str) -> Result<()> {
+        if self.is_symlink(source) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let kind = match String::from_utf8(self.read_file_bytes(source)?) {
+            Ok(s) => Kind::Text(s),
+            Err(e) => Kind::Binary(e.into_bytes()),
+        };
+        self.publish(dest, kind, root_mode(mode)?, false).map(drop)
+    }
+    fn create_root_dir_all(&self, path: &Path) -> Result<()> {
+        let mut fs = self.fs.borrow_mut();
+        fs.parents(path, true)?;
+        self.record(Operation::CreateRootDirectory(path.into()))?;
+        fs.mkdir(path, 0, 0o755)?;
+        fs.nodes
+            .insert(path.into(), Node::new(Kind::Directory, 0, 0o755));
+        Ok(())
+    }
+    fn remove_root_regular_file(&self, path: &Path) -> Result<bool> {
+        root_path(path)?;
+        let mut fs = self.fs.borrow_mut();
+        let Some(node) = fs.nodes.get(path) else {
+            return Ok(false);
+        };
+        if !node.file() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        fs.parents(path, false)?;
+        self.record(Operation::RemoveRootFile(path.into()))?;
+        fs.nodes.remove(path);
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn protected_files_need_trusted_parents_and_obey_read_permissions() {
+        let env = MockEnv::default();
+        let path = Path::new("/etc/a/backup");
+        assert!(
+            env.install_string_to_root_file(path, "secret", "600")
+                .is_err()
+        );
+        env.create_root_dir_all(path.parent().unwrap()).unwrap();
+        env.install_string_to_root_file(path, "secret", "600")
+            .unwrap();
+        assert_eq!(
+            env.read_file_bytes(path).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        env.fs
+            .borrow_mut()
+            .nodes
+            .get_mut(Path::new("/etc/a"))
+            .unwrap()
+            .mode = 0o777;
+        assert!(env.remove_root_regular_file(path).is_err());
+        assert!(
+            env.install_string_to_root_file(path, "other", "600")
+                .is_err()
+        );
+        assert_eq!(env.fs.borrow()["/etc/a/backup"], "secret");
+    }
+}

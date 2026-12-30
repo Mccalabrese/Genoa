@@ -114,22 +114,20 @@ mod tests {
         for input in ["rw", "rw quiet loglevel=3"] {
             for symlink in [false, true] {
                 let env = MockEnv::with_uki();
-                env.mock_files
+                env.fs
                     .borrow_mut()
                     .insert(inputs::CMDLINE.into(), input.into());
-                env.mock_files
+                env.fs
                     .borrow_mut()
                     .insert("/proc/cmdline".into(), "rw".into());
                 if symlink {
-                    env.symlink_paths
-                        .borrow_mut()
-                        .insert(RECEIPT.into(), "/missing".into());
+                    env.fs.borrow_mut().link(RECEIPT.into(), "/missing".into());
                 } else {
-                    env.mock_dirs.borrow_mut().insert(RECEIPT.into());
+                    env.fs.borrow_mut().dir(RECEIPT.into());
                 }
                 let error = configure_quiet_boot(&env).unwrap_err();
                 assert!(error.to_string().contains("Unexpected quiet boot receipt"));
-                assert_eq!(env.mock_files.borrow()[inputs::CMDLINE], input);
+                assert_eq!(env.fs.borrow()[inputs::CMDLINE], input);
                 assert!(env.operations.borrow().is_empty());
             }
         }
@@ -139,10 +137,10 @@ mod tests {
     fn invalid_receipt_contents_stop_edits_and_stale_image_repairs() {
         for input in ["rw", "rw quiet loglevel=3"] {
             let env = MockEnv::with_uki();
-            env.mock_files
+            env.fs
                 .borrow_mut()
                 .insert(inputs::CMDLINE.into(), input.into());
-            env.mock_files
+            env.fs
                 .borrow_mut()
                 .insert("/proc/cmdline".into(), "rw".into());
             for text in [
@@ -152,13 +150,11 @@ mod tests {
                 format!("{}\n", "g".repeat(64)),
                 format!("{}\nextra", "a".repeat(64)),
             ] {
-                env.mock_files
-                    .borrow_mut()
-                    .insert(RECEIPT.into(), text.clone());
+                env.fs.borrow_mut().insert(RECEIPT.into(), text.clone());
                 let error = configure_quiet_boot(&env).unwrap_err();
                 assert!(error.to_string().contains("Unexpected quiet boot receipt"));
-                assert_eq!(env.mock_files.borrow()[inputs::CMDLINE], input);
-                assert_eq!(env.mock_files.borrow()[RECEIPT], text);
+                assert_eq!(env.fs.borrow()[inputs::CMDLINE], input);
+                assert_eq!(env.fs.borrow()[RECEIPT], text);
                 assert!(env.operations.borrow().is_empty());
             }
         }
@@ -167,26 +163,26 @@ mod tests {
     #[test]
     fn changed_source_is_never_recorded_as_built() {
         let env = MockEnv::with_uki();
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(inputs::CMDLINE.into(), "rw quiet loglevel=5".into());
         assert!(record_build(&env, "rw quiet loglevel=3").is_err());
-        assert!(!env.mock_files.borrow().contains_key(RECEIPT));
+        assert!(!env.fs.borrow().contains_key(RECEIPT));
         assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
     fn receipt_replaced_during_build_is_left_alone() {
         let env = MockEnv::with_uki();
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(inputs::CMDLINE.into(), "rw".into());
         assert!(needs_rebuild(&env, true).unwrap());
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(RECEIPT.into(), "unrelated".into());
         assert!(record_build(&env, "rw").is_err());
-        assert_eq!(env.mock_files.borrow()[RECEIPT], "unrelated");
+        assert_eq!(env.fs.borrow()[RECEIPT], "unrelated");
         assert!(env.operations.borrow().is_empty());
     }
 
@@ -214,7 +210,7 @@ mod tests {
         let restore = || restore_input(&env, "updated", "original", &"build failed");
         let error = restore().unwrap_err().to_string();
         assert!(error.contains("build failed") && error.contains(inputs::CMDLINE));
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(inputs::CMDLINE.into(), "edited".into());
         assert!(restore().unwrap_err().to_string().contains("build failed"));
@@ -224,10 +220,10 @@ mod tests {
     #[test]
     fn stale_repair_requires_the_running_uki_and_expires_on_reboot() {
         let env = MockEnv::with_uki();
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(inputs::CMDLINE.into(), "rw quiet loglevel=3".into());
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert("/proc/cmdline".into(), "rw".into());
         let stub = &["bootctl", "--print-stub-path"];
@@ -238,17 +234,14 @@ mod tests {
         }
         env.mock_output("sudo", stub, "/boot/EFI/Linux/arch-linux.efi");
         configure_quiet_boot(&env).unwrap();
-        assert_eq!(
-            env.mock_files.borrow()[RECEIPT],
-            format!("{}\n", "a".repeat(64))
-        );
+        assert_eq!(env.fs.borrow()[RECEIPT], format!("{}\n", "a".repeat(64)));
         env.operations.borrow_mut().clear();
         env.cmd_log.borrow_mut().clear();
         configure_quiet_boot(&env).unwrap();
         assert!(env.operations.borrow().is_empty());
 
         // Simulate a new boot where the managed image still lacks quiet.
-        env.mock_files.borrow_mut().remove(RECEIPT);
+        env.fs.borrow_mut().remove(RECEIPT);
         configure_quiet_boot(&env).unwrap();
         assert_eq!(env.operations.borrow()[0], Op::RebuildAll);
     }
@@ -256,19 +249,19 @@ mod tests {
     #[test]
     fn failed_stale_repair_does_not_suppress_a_retry() {
         let env = MockEnv::with_uki();
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(inputs::CMDLINE.into(), "rw quiet loglevel=3".into());
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert("/proc/cmdline".into(), "rw".into());
         env.failing_commands
             .borrow_mut()
             .insert(("sudo".into(), vec!["mkinitcpio".into(), "-P".into()]));
         assert!(configure_quiet_boot(&env).is_err());
-        assert!(!env.mock_files.borrow().contains_key(RECEIPT));
+        assert!(!env.fs.borrow().contains_key(RECEIPT));
         env.failing_commands.borrow_mut().clear();
         configure_quiet_boot(&env).unwrap();
-        assert!(env.mock_files.borrow().contains_key(RECEIPT));
+        assert!(env.fs.borrow().contains_key(RECEIPT));
     }
 }
