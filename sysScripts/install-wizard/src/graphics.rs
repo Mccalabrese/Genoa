@@ -982,12 +982,14 @@ mod tests {
     fn fail_install(env: &MockEnv, path: &str) {
         let args = [
             "install",
+            "-T",
             "-m",
             "644",
             "-o",
             "root",
             "-g",
             "root",
+            "--",
             "/tmp/mock_file",
             path,
         ];

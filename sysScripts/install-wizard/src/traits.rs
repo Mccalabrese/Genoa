@@ -59,3 +59,34 @@ pub trait CmdExecutor {
     /// Reject symlinks (including dangling ones), directories and special files.
     fn remove_root_regular_file(&self, path: &std::path::Path) -> std::io::Result<bool>;
 }
+
+/// Root operations never accept a relative path, a parent traversal or the root itself.
+pub(crate) fn root_path(path: &std::path::Path) -> std::io::Result<&str> {
+    use std::io::{Error, ErrorKind};
+    if !path.is_absolute()
+        || path.file_name().is_none()
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("Invalid root path {}", path.display()),
+        ));
+    }
+    path.to_str()
+        .filter(|p| !p.ends_with('/') && !p.ends_with("/.") && !p.contains('\0'))
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "Invalid root path"))
+}
+
+pub(crate) fn root_mode(mode: &str) -> std::io::Result<u32> {
+    match mode {
+        "600" => Ok(0o600),
+        "644" => Ok(0o644),
+        "755" => Ok(0o755),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Unsupported root file mode",
+        )),
+    }
+}

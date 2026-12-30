@@ -1246,12 +1246,14 @@ mod tests {
                 && args
                     == &vec![
                         "install".to_string(),
+                        "-T".to_string(),
                         "-m".to_string(),
                         "755".to_string(),
                         "-o".to_string(),
                         "root".to_string(),
                         "-g".to_string(),
                         "root".to_string(),
+                        "--".to_string(),
                         source.to_string_lossy().to_string(),
                         CF_TOGGLE_HELPER_PATH.to_string(),
                     ]
@@ -1305,12 +1307,14 @@ mod tests {
                 && args
                     == &vec![
                         "install".to_string(),
+                        "-T".to_string(),
                         "-m".to_string(),
                         "755".to_string(),
                         "-o".to_string(),
                         "root".to_string(),
                         "-g".to_string(),
                         "root".to_string(),
+                        "--".to_string(),
                         source.to_string_lossy().to_string(),
                         GENOA_LOCK_PATH.to_string(),
                     ]
@@ -1320,12 +1324,14 @@ mod tests {
                 && args
                     == &vec![
                         "install".to_string(),
+                        "-T".to_string(),
                         "-m".to_string(),
                         "755".to_string(),
                         "-o".to_string(),
                         "root".to_string(),
                         "-g".to_string(),
                         "root".to_string(),
+                        "--".to_string(),
                         idle_suspend_source.to_string_lossy().to_string(),
                         GENOA_IDLE_SUSPEND_PATH.to_string(),
                     ]
@@ -1335,12 +1341,14 @@ mod tests {
                 && args
                     == &vec![
                         "install".to_string(),
+                        "-T".to_string(),
                         "-m".to_string(),
                         "755".to_string(),
                         "-o".to_string(),
                         "root".to_string(),
                         "-g".to_string(),
                         "root".to_string(),
+                        "--".to_string(),
                         helper_source.to_string_lossy().to_string(),
                         GENOA_LOCK_PAM_HELPER_PATH.to_string(),
                     ]
@@ -1540,12 +1548,14 @@ mod tests {
                 "sudo".to_string(),
                 vec![
                     "install".to_string(),
+                    "-T".to_string(),
                     "-m".to_string(),
                     "644".to_string(),
                     "-o".to_string(),
                     "root".to_string(),
                     "-g".to_string(),
                     "root".to_string(),
+                    "--".to_string(),
                     "/tmp/mock_file".to_string(),
                     "/etc/UPower/UPower.conf".to_string(),
                 ]

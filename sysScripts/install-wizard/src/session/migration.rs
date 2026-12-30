@@ -602,12 +602,14 @@ mod tests {
             "sudo".to_owned(),
             [
                 "install",
+                "-T",
                 "-m",
                 "644",
                 "-o",
                 "root",
                 "-g",
                 "root",
+                "--",
                 "/tmp/mock_file",
                 path,
             ]

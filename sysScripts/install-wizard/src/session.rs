@@ -770,7 +770,7 @@ pub fn configure_tlp(sys: &impl CmdExecutor, repo_root: &Path) -> Result<(), std
     println!("    🔧 Configuring TLP (Power Management)...");
     let tlp_conf_src = repo_root.join("tlp.conf");
     let tlp_conf_dest = Path::new("/etc/tlp.conf");
-    if sys.path_exists(Path::new(tlp_conf_dest)) && sys.is_symlink(Path::new(tlp_conf_dest)) {
+    if sys.is_symlink(tlp_conf_dest) {
         println!("   ⚠️  Detected deprecated TLP symlink. Removing...");
         sys.run_cmd("sudo", &["rm", "-f", "/etc/tlp.conf"])?;
     }
@@ -802,31 +802,8 @@ pub fn enforce_session_order(
     let sessions_dir = "/usr/share/wayland-sessions";
     let proxy_dir = "/etc/greetd/genoa-sessions";
     let script_path = repo_root.join("scripts/session-launch.sh");
-    let script_src = match script_path.to_str() {
-        Some(s) => s,
-        None => {
-            eprintln!("   ⚠️  Invalid path for session launch script.");
-            return Err(std::io::Error::other("Invalid script path"));
-        }
-    };
-    let script_dest = "/usr/local/bin/genoa-proxy";
     let mut found_session = false;
-
-    //install /Genoa/scripts/session-launch.sh to /usr/local/bin/genoa-proxy in a single atomic step
-    sys.run_cmd(
-        "sudo",
-        &[
-            "install",
-            "-m",
-            "755",
-            "-o",
-            "root",
-            "-g",
-            "root",
-            script_src,
-            script_dest,
-        ],
-    )?;
+    sys.install_file_to_root(&script_path, Path::new("/usr/local/bin/genoa-proxy"), "755")?;
 
     sys.create_root_dir_all(Path::new(&proxy_dir))?;
     let session_files = sys.list_dir_file_names(Path::new(sessions_dir))?;
@@ -966,6 +943,7 @@ mod tests {
             log[1].0 == "sudo"
                 && log[1].1.starts_with(&[
                     "install".to_string(),
+                    "-T".to_string(),
                     "-m".to_string(),
                     "644".to_string()
                 ])
@@ -1154,6 +1132,7 @@ server_names = ['cloudflare']
             log[0].0 == "sudo"
                 && log[0].1.starts_with(&[
                     "install".to_string(),
+                    "-T".to_string(),
                     "-m".to_string(),
                     "644".to_string()
                 ])
@@ -1866,12 +1845,14 @@ server_names = ['cloudflare']
             log[0].0 == "sudo"
                 && log[0].1.starts_with(&[
                     "install".to_string(),
+                    "-T".to_string(),
                     "-m".to_string(),
                     "644".to_string(),
                     "-o".to_string(),
                     "root".to_string(),
                     "-g".to_string(),
                     "root".to_string(),
+                    "--".to_string(),
                 ])
         );
         let binding = env.mock_files.borrow();
@@ -1897,12 +1878,14 @@ server_names = ['cloudflare']
             log[0].0 == "sudo"
                 && log[0].1.starts_with(&[
                     "install".to_string(),
+                    "-T".to_string(),
                     "-m".to_string(),
                     "644".to_string(),
                     "-o".to_string(),
                     "root".to_string(),
                     "-g".to_string(),
                     "root".to_string(),
+                    "--".to_string(),
                 ])
         );
     }
@@ -1925,12 +1908,14 @@ server_names = ['cloudflare']
             log[0].0 == "sudo"
                 && log[0].1.starts_with(&[
                     "install".to_string(),
+                    "-T".to_string(),
                     "-m".to_string(),
                     "644".to_string(),
                     "-o".to_string(),
                     "root".to_string(),
                     "-g".to_string(),
                     "root".to_string(),
+                    "--".to_string(),
                 ])
         );
     }
@@ -1987,6 +1972,7 @@ server_names = ['cloudflare']
             log[0].0 == "sudo"
                 && log[0].1.starts_with(&[
                     "install".to_string(),
+                    "-T".to_string(),
                     "-m".to_string(),
                     "644".to_string()
                 ])
@@ -2245,12 +2231,14 @@ server_names = ['cloudflare']
                     "sudo".to_string(),
                     vec![
                         "install".to_string(),
+                        "-T".to_string(),
                         "-m".to_string(),
                         "644".to_string(),
                         "-o".to_string(),
                         "root".to_string(),
                         "-g".to_string(),
                         "root".to_string(),
+                        "--".to_string(),
                         "/tmp/mock_file".to_string(),
                         "/etc/nsswitch.conf".to_string(),
                     ],
@@ -2309,6 +2297,7 @@ server_names = ['cloudflare']
             log[1].0 == "sudo"
                 && log[1].1.starts_with(&[
                     "install".to_string(),
+                    "-T".to_string(),
                     "-m".to_string(),
                     "644".to_string()
                 ])
@@ -2393,6 +2382,8 @@ server_names = ['cloudflare']
             "/usr/share/wayland-sessions/50-sway.desktop".to_string(),
             "Name=Sway\nExec=/usr/bin/sway\n".to_string(),
         );
+        env.write_string_to_file("/repo-root/scripts/session-launch.sh", "proxy")
+            .unwrap();
         let result = enforce_session_order(&env, true, std::path::Path::new("/repo-root"));
         let log = env.cmd_log.borrow();
         assert!(result.is_ok());
@@ -2405,12 +2396,14 @@ server_names = ['cloudflare']
             log[0].0 == "sudo"
                 && log[0].1.starts_with(&[
                     "install".to_string(),
+                    "-T".to_string(),
                     "-m".to_string(),
                     "755".to_string(),
                     "-o".to_string(),
                     "root".to_string(),
                     "-g".to_string(),
                     "root".to_string(),
+                    "--".to_string(),
                     "/repo-root/scripts/session-launch.sh".to_string(),
                     "/usr/local/bin/genoa-proxy".to_string()
                 ])
@@ -2419,6 +2412,7 @@ server_names = ['cloudflare']
             log[2].0 == "sudo"
                 && log[2].1.starts_with(&[
                     "install".to_string(),
+                    "-T".to_string(),
                     "-m".to_string(),
                     "644".to_string(),
                     "-o".to_string(),
@@ -2433,6 +2427,7 @@ server_names = ['cloudflare']
             log[3].0 == "sudo"
                 && log[3].1.starts_with(&[
                     "install".to_string(),
+                    "-T".to_string(),
                     "-m".to_string(),
                     "644".to_string(),
                     "-o".to_string(),
@@ -2471,6 +2466,8 @@ server_names = ['cloudflare']
                 .to_string(),
         );
 
+        env.write_string_to_file("/repo-root/scripts/session-launch.sh", "proxy")
+            .unwrap();
         let result = enforce_session_order(&env, true, std::path::Path::new("/repo-root"));
         let log = env.cmd_log.borrow();
 
@@ -2527,12 +2524,14 @@ server_names = ['cloudflare']
             log[0].0 == "sudo"
                 && log[0].1.starts_with(&[
                     "install".to_string(),
+                    "-T".to_string(),
                     "-m".to_string(),
                     "644".to_string(),
                     "-o".to_string(),
                     "root".to_string(),
                     "-g".to_string(),
                     "root".to_string(),
+                    "--".to_string(),
                     "/tmp/mock_file".to_string(),
                     "/etc/tlp.conf".to_string()
                 ])
@@ -2604,12 +2603,14 @@ server_names = ['cloudflare']
             log[1].0 == "sudo"
                 && log[1].1.starts_with(&[
                     "install".to_string(),
+                    "-T".to_string(),
                     "-m".to_string(),
                     "644".to_string(),
                     "-o".to_string(),
                     "root".to_string(),
                     "-g".to_string(),
                     "root".to_string(),
+                    "--".to_string(),
                     "/tmp/mock_file".to_string(),
                     "/etc/tlp.conf".to_string()
                 ])
@@ -2624,6 +2625,8 @@ server_names = ['cloudflare']
         let env = MockEnv::default();
         env.create_dir_all(Path::new("/usr/share/wayland-sessions"))
             .unwrap();
+        env.write_string_to_file("/repo-root/scripts/session-launch.sh", "proxy")
+            .unwrap();
         let result = enforce_session_order(&env, false, std::path::Path::new("/repo-root"));
         assert!(result.is_ok());
 
@@ -2633,12 +2636,14 @@ server_names = ['cloudflare']
             log[0].0 == "sudo"
                 && log[0].1.starts_with(&[
                     "install".to_string(),
+                    "-T".to_string(),
                     "-m".to_string(),
                     "755".to_string(),
                     "-o".to_string(),
                     "root".to_string(),
                     "-g".to_string(),
                     "root".to_string(),
+                    "--".to_string(),
                     "/repo-root/scripts/session-launch.sh".to_string(),
                     "/usr/local/bin/genoa-proxy".to_string()
                 ])
@@ -2657,6 +2662,8 @@ server_names = ['cloudflare']
             "Name=Sway\nExec=/usr/bin/sway\n".to_string(),
         );
 
+        env.write_string_to_file("/repo-root/scripts/session-launch.sh", "proxy")
+            .unwrap();
         let result = enforce_session_order(&env, false, std::path::Path::new("/repo-root"));
         assert!(result.is_ok());
 

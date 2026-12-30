@@ -1,4 +1,4 @@
-use crate::traits::CmdExecutor;
+use crate::traits::{CmdExecutor, root_mode, root_path};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::{Error, ErrorKind};
@@ -139,6 +139,12 @@ impl CmdExecutor for MockEnv {
             return Err(std::io::Error::other(format!(
                 "Mocked command failed: {cmd} {args:?}"
             )));
+        }
+        if cmd == "sudo"
+            && let ["rm", "-f", path] = args
+        {
+            self.symlink_paths.borrow_mut().remove(*path);
+            self.mock_files.borrow_mut().remove(*path);
         }
         if cmd == "sudo"
             && args == ["mkinitcpio", "-P"]
@@ -425,9 +431,19 @@ impl CmdExecutor for MockEnv {
         content: &str,
         mode: &str,
     ) -> Result<bool, std::io::Error> {
-        let path_str = key(dest_path)?;
+        let path_str = root_path(dest_path)?;
+        let bits = root_mode(mode)?;
+        if self.is_symlink(dest_path) || self.path_is_dir(dest_path) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         if let Some(existing_content) = self.mock_files.borrow().get(path_str)
             && existing_content == content
+            && self
+                .owners
+                .borrow()
+                .get(path_str)
+                .is_none_or(|o| *o == (0, 0))
+            && self.modes.borrow().get(path_str).is_none_or(|m| *m == bits)
         {
             return Ok(false);
         }
@@ -435,19 +451,21 @@ impl CmdExecutor for MockEnv {
             "sudo",
             &[
                 "install",
+                "-T",
                 "-m",
                 mode,
                 "-o",
                 "root",
                 "-g",
                 "root",
+                "--",
                 "/tmp/mock_file",
                 path_str,
             ],
         )?;
-        self.mock_files
-            .borrow_mut()
-            .insert(path_str.to_string(), content.to_string());
+        self.write_string_to_file(path_str, content)?;
+        self.owners.borrow_mut().insert(path_str.into(), (0, 0));
+        self.modes.borrow_mut().insert(path_str.into(), bits);
         Ok(true)
     }
     fn install_file_to_root(
@@ -460,21 +478,29 @@ impl CmdExecutor for MockEnv {
             return Err(ErrorKind::NotFound.into());
         }
         let bytes = self.read_file_bytes(source_path)?;
-        let dest = key(dest_path)?;
+        let dest = root_path(dest_path)?;
+        let bits = root_mode(mode)?;
+        if self.is_symlink(dest_path) || self.path_is_dir(dest_path) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         self.run_cmd(
             "sudo",
             &[
                 "install",
+                "-T",
                 "-m",
                 mode,
                 "-o",
                 "root",
                 "-g",
                 "root",
+                "--",
                 key(source_path)?,
                 dest,
             ],
         )?;
+        self.owners.borrow_mut().insert(dest.into(), (0, 0));
+        self.modes.borrow_mut().insert(dest.into(), bits);
         match String::from_utf8(bytes) {
             Ok(text) => self.write_string_to_file(dest, &text)?,
             Err(e) => {
@@ -499,10 +525,19 @@ impl CmdExecutor for MockEnv {
                 "-g",
                 "root",
                 "--",
-                key(path)?,
+                root_path(path)?,
             ],
         )?;
-        self.create_dir_all(path)
+        let changed: Vec<_> = path
+            .ancestors()
+            .filter(|dir| *dir == path || !self.path_exists(dir))
+            .collect();
+        self.create_dir_all(path)?;
+        for dir in changed {
+            self.modes.borrow_mut().insert(key(dir)?.into(), 0o755);
+            self.owners.borrow_mut().insert(key(dir)?.into(), (0, 0));
+        }
+        Ok(())
     }
     fn list_dir_file_names(&self, path: &std::path::Path) -> Result<Vec<String>, std::io::Error> {
         let path_str = path
@@ -665,6 +700,35 @@ mod tests {
         assert_eq!(
             env.read_file_to_string(path).unwrap_err().kind(),
             ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn root_install_repairs_metadata_and_never_overwrites_a_directory() {
+        let env = MockEnv::default();
+        let file = Path::new("/app");
+        assert!(
+            env.install_string_to_root_file(file, "data", "755")
+                .unwrap()
+        );
+        assert!(
+            !env.install_string_to_root_file(file, "data", "755")
+                .unwrap()
+        );
+        for mode in ["600", "755"] {
+            assert!(env.install_string_to_root_file(file, "data", mode).unwrap());
+        }
+        env.owners.borrow_mut().insert("/app".into(), (0, 5));
+        assert!(
+            env.install_string_to_root_file(file, "data", "755")
+                .unwrap()
+        );
+        env.create_root_dir_all(Path::new("/usr/libexec/app"))
+            .unwrap();
+        assert_eq!(env.modes.borrow()["/usr/libexec"], 0o755);
+        assert!(
+            env.install_file_to_root(file, Path::new("/usr/libexec"), "755")
+                .is_err()
         );
     }
 }

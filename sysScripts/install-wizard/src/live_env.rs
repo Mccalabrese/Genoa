@@ -1,4 +1,4 @@
-use crate::traits::CmdExecutor;
+use crate::traits::{CmdExecutor, root_mode, root_path};
 use std::env::var;
 use std::fs::{
     DirBuilder, File, Permissions, create_dir_all, metadata, read, read_dir, read_to_string,
@@ -193,81 +193,77 @@ impl CmdExecutor for LiveEnv {
     }
     fn install_string_to_root_file(
         &self,
-        dest_path: &Path,
+        dest: &Path,
         content: &str,
         mode: &str,
-    ) -> Result<bool, Error> {
-        if let Ok(existing_content) = self.read_file_to_string(dest_path)
-            && existing_content == content
-        {
+    ) -> std::io::Result<bool> {
+        let destination = root_path(dest)?;
+        let bits = root_mode(mode)?;
+        if root_contents_match(dest, content, bits)? {
             return Ok(false);
         }
-        let mut temp_file = NamedTempFile::new()?;
-        temp_file.write_all(content.as_bytes())?;
-        let temp_path = temp_file.path();
+        let mut temp = NamedTempFile::new()?;
+        temp.write_all(content.as_bytes())?;
+        let source = temp.path().to_str().ok_or(ErrorKind::InvalidInput)?;
         self.run_cmd(
             "sudo",
             &[
                 "install",
+                "-T",
                 "-m",
                 mode,
                 "-o",
                 "root",
                 "-g",
                 "root",
-                temp_path.to_str().unwrap(),
-                dest_path.to_str().unwrap(),
+                "--",
+                source,
+                destination,
             ],
         )?;
         Ok(true)
     }
-    fn install_file_to_root(
-        &self,
-        source_path: &Path,
-        dest_path: &Path,
-        mode: &str,
-    ) -> Result<(), Error> {
-        if !source_path.is_file() {
+    fn install_file_to_root(&self, source: &Path, dest: &Path, mode: &str) -> std::io::Result<()> {
+        let destination = root_path(dest)?;
+        root_mode(mode)?;
+        regular_destination(dest)?;
+        if !symlink_metadata(source)?.is_file() {
             return Err(Error::new(
-                ErrorKind::NotFound,
-                format!(
-                    "Root helper source is not a regular file: {}",
-                    source_path.display()
-                ),
+                ErrorKind::InvalidInput,
+                format!("Expected a regular file at {}", source.display()),
             ));
         }
-        let source = source_path
-            .to_str()
-            .ok_or_else(|| Error::other("Root helper source path is not valid UTF-8"))?;
-        let destination = dest_path
-            .to_str()
-            .ok_or_else(|| Error::other("Root helper destination path is not valid UTF-8"))?;
+        let source = source.to_str().ok_or(ErrorKind::InvalidInput)?;
         self.run_cmd(
             "sudo",
             &[
                 "install",
+                "-T",
                 "-m",
                 mode,
                 "-o",
                 "root",
                 "-g",
                 "root",
+                "--",
                 source,
                 destination,
             ],
         )
     }
-    fn create_root_dir_all(&self, path: &Path) -> Result<(), Error> {
-        let path = path
-            .to_str()
-            .ok_or_else(|| Error::other("Root directory path is not valid UTF-8"))?;
-        self.run_cmd("sudo", &["mkdir", "-p", path])?;
-        self.run_cmd("sudo", &["chown", "root:root", path])?;
-        // mkdir honors the invoking user's umask and does not correct the mode
-        // of an existing directory. Root-owned helper directories must remain
-        // traversable by the unprivileged process that asks Polkit to run them.
-        self.run_cmd("sudo", &["chmod", "755", path])?;
-        Ok(())
+    fn create_root_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        let name = root_path(path)?;
+        match symlink_metadata(path) {
+            Ok(meta) if !meta.is_dir() => return Err(ErrorKind::NotADirectory.into()),
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        self.run_cmd(
+            "sudo",
+            &[
+                "install", "-d", "-m", "755", "-o", "root", "-g", "root", "--", name,
+            ],
+        )
     }
     fn list_dir_file_names(&self, path: &Path) -> Result<Vec<String>, Error> {
         let mut names = Vec::new();
@@ -313,6 +309,37 @@ impl CmdExecutor for LiveEnv {
             .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "Path contains invalid UTF-8"))?;
         self.run_cmd("sudo", &["/usr/bin/rm", "--", path_str])?;
         Ok(true)
+    }
+}
+
+fn regular_destination(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
+    match symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some(meta)),
+        Ok(_) => Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("Expected a regular file at {}", path.display()),
+        )),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn root_contents_match(path: &Path, content: &str, mode: u32) -> std::io::Result<bool> {
+    let Some(meta) = regular_destination(path)? else {
+        return Ok(false);
+    };
+    if meta.uid() != 0
+        || meta.gid() != 0
+        || meta.mode() & 0o7777 != mode
+        || meta.len() != content.len() as u64
+    {
+        return Ok(false);
+    }
+    match read(path) {
+        Ok(bytes) => Ok(bytes == content.as_bytes()),
+        // The installer runs unprivileged and cannot compare root-only backups.
+        Err(e) if e.kind() == ErrorKind::PermissionDenied && mode == 0o600 => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -531,5 +558,34 @@ mod tests {
             0
         );
         assert!(!env.private_file_needs_repair(&config_path).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod root_tests {
+    use super::*;
+    #[test]
+    fn root_installs_reject_special_entries_and_metadata_drift() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("wrapper");
+        write(&file, "same").unwrap();
+        std::fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
+        assert!(!root_contents_match(&file, "same", 0o755).unwrap());
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        for dest in [
+            tmp.path(),
+            &link,
+            Path::new("relative"),
+            Path::new("/etc/../tmp/file"),
+        ] {
+            assert!(
+                LiveEnv
+                    .install_string_to_root_file(dest, "same", "755")
+                    .is_err()
+            );
+            assert!(LiveEnv.install_file_to_root(&file, dest, "755").is_err());
+        }
+        assert!(LiveEnv.install_file_to_root(&link, &file, "755").is_err());
     }
 }
