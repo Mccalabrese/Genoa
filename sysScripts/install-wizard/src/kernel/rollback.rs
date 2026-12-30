@@ -1,7 +1,7 @@
 //! Snapshot only the exact outputs of the selected presets. Never unlink a
 //! file that was present before the build or follow a replacement symlink.
 use super::{RebuildError, RecoveryState, boot_paths};
-use crate::traits::CmdExecutor;
+use crate::traits::*;
 use std::io::{Error, Result};
 
 // Match exact names on native filesystems. A FAT mount can hold the
@@ -16,7 +16,7 @@ pub(super) fn image_query<'a>(directory: &'a str, name: &'a str) -> Vec<&'a str>
 
 // The ESP may be inaccessible to the desktop user. A successful find with
 // empty output means a new image, while a failed lookup must stop the build.
-pub(super) fn existing_image(sys: &impl CmdExecutor, path: &str) -> Result<bool> {
+pub(super) fn existing_image(sys: &impl UserCommands, path: &str) -> Result<bool> {
     let (directory, name) = path
         .rsplit_once('/')
         .ok_or_else(|| Error::other("Invalid boot image path"))?;
@@ -30,7 +30,7 @@ pub(super) fn existing_image(sys: &impl CmdExecutor, path: &str) -> Result<bool>
     }
 }
 
-fn backup_image(sys: &impl CmdExecutor, image: &str) -> Result<String> {
+fn backup_image(sys: &impl UserCommands, image: &str) -> Result<String> {
     // A root-owned 0600 copy off the ESP leaves room for mkinitcpio to build.
     let (_, name) = image
         .rsplit_once('/')
@@ -51,7 +51,7 @@ fn backup_image(sys: &impl CmdExecutor, image: &str) -> Result<String> {
     Ok(backup.to_owned())
 }
 
-fn discard_backup(sys: &impl CmdExecutor, backup: &str) {
+fn discard_backup(sys: &impl UserCommands, backup: &str) {
     if let Err(error) = sys.run_cmd("sudo", &["rm", "--", backup]) {
         eprintln!("   ⚠️  Could not remove boot image backup {backup}: {error}");
     }
@@ -63,7 +63,7 @@ enum PreviousImage {
 }
 
 impl PreviousImage {
-    fn capture(sys: &impl CmdExecutor, path: &str) -> Result<Self> {
+    fn capture(sys: &impl UserCommands, path: &str) -> Result<Self> {
         if existing_image(sys, path)? {
             Ok(Self::Existing(backup_image(sys, path)?))
         } else {
@@ -71,7 +71,7 @@ impl PreviousImage {
         }
     }
 
-    fn restore(&self, sys: &impl CmdExecutor, path: &str) -> Result<()> {
+    fn restore(&self, sys: &impl UserCommands, path: &str) -> Result<()> {
         let (dir, _) = path
             .rsplit_once('/')
             .ok_or_else(|| Error::other("Invalid image path"))?;
@@ -84,7 +84,7 @@ impl PreviousImage {
         }
     }
 
-    fn discard(self, sys: &impl CmdExecutor) {
+    fn discard(self, sys: &impl UserCommands) {
         if let Self::Existing(copy) = self {
             discard_backup(sys, &copy);
         }
@@ -92,7 +92,7 @@ impl PreviousImage {
 }
 
 pub(super) fn with_backups<'a>(
-    sys: &impl CmdExecutor,
+    sys: &impl UserCommands,
     paths: impl Iterator<Item = &'a String>,
     build_and_verify: impl FnOnce() -> Result<()>,
 ) -> std::result::Result<(), RebuildError> {

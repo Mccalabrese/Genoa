@@ -1,6 +1,6 @@
 //! Remember a successful quiet boot rebuild until the running kernel changes.
 use crate::kernel::inputs;
-use crate::{CmdExecutor, kernel_cmdline};
+use crate::{kernel_cmdline, traits::*};
 use std::io::{Error, ErrorKind, Result};
 use std::path::Path;
 
@@ -12,7 +12,7 @@ fn valid_digest(digest: &str) -> bool {
     digest.len() == DIGEST_LEN && digest.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn read_receipt(sys: &impl CmdExecutor, path: &Path) -> Result<Option<String>> {
+fn read_receipt(sys: &impl SystemProbe, path: &Path) -> Result<Option<String>> {
     if sys.is_regular_file(path)? {
         match sys.read_small_file(path, DIGEST_LEN + 1) {
             Ok(text) if text.strip_suffix('\n').is_some_and(valid_digest) => return Ok(Some(text)),
@@ -28,7 +28,7 @@ fn read_receipt(sys: &impl CmdExecutor, path: &Path) -> Result<Option<String>> {
     )))
 }
 
-pub(super) fn needs_rebuild(sys: &impl CmdExecutor, edited: bool) -> Result<bool> {
+pub(super) fn needs_rebuild(sys: &(impl SystemProbe + UserCommands), edited: bool) -> Result<bool> {
     // Check the destination before changing the input, even on a first install.
     let recorded = read_receipt(sys, Path::new(RECEIPT))?;
     match recorded {
@@ -39,7 +39,10 @@ pub(super) fn needs_rebuild(sys: &impl CmdExecutor, edited: bool) -> Result<bool
 
 /// A running kernel keeps its old arguments until reboot. Save only a digest
 /// of the source that built successfully, never another copy of the cmdline.
-pub(super) fn record_build(sys: &impl CmdExecutor, expected: &str) -> Result<()> {
+pub(super) fn record_build(
+    sys: &(impl SystemProbe + UserCommands + RootFiles),
+    expected: &str,
+) -> Result<()> {
     let path = Path::new(inputs::CMDLINE);
     let digest = source_digest(sys)?;
     if !sys.is_regular_file(path)? || sys.read_file_to_string(path)? != expected {
@@ -52,7 +55,7 @@ pub(super) fn record_build(sys: &impl CmdExecutor, expected: &str) -> Result<()>
     Ok(())
 }
 
-fn source_digest(sys: &impl CmdExecutor) -> Result<String> {
+fn source_digest(sys: &(impl SystemProbe + UserCommands)) -> Result<String> {
     if !sys.is_regular_file(Path::new(inputs::CMDLINE))? {
         return Err(Error::other(
             "Expected a regular file at /etc/kernel/cmdline.",
@@ -75,7 +78,7 @@ pub(super) fn add_quiet_boot_parameters(
 }
 
 pub(super) fn restore_input(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + RootFiles),
     expected: &str,
     original: &str,
     failure: &impl std::fmt::Display,

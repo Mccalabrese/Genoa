@@ -1,23 +1,5 @@
-/// Use bare system tool names, including the first argument to sudo.
-/// LiveEnv resolves both under /usr/bin. Only unprivileged custom scripts
-/// and probes outside that directory use explicit absolute paths.
-pub trait CmdExecutor {
-    fn run_cmd(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error>;
-    fn command_output(&self, cmd: &str, args: &[&str]) -> Result<String, std::io::Error>;
-    /// A negative bootctl discovery result is distinct from a failed probe.
-    fn bootctl_probe(&self, option: &str) -> std::io::Result<Option<String>>;
-    fn run_cmd_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error>;
-    fn run_cmd_silently_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error>;
-    fn run_cmd_in_dir(
-        &self,
-        dir: &std::path::Path,
-        cmd: &str,
-        args: &[&str],
-    ) -> Result<(), std::io::Error>;
+pub trait SystemProbe {
     fn command_exists(&self, cmd: &str) -> bool;
-    /// Return false only for a confirmed miss. Propagate database and command errors.
-    fn is_package_installed(&self, package: &str) -> std::io::Result<bool>;
-    fn dependency_satisfied(&self, dependency: &str) -> std::io::Result<bool>;
     fn read_file_to_string(&self, path: &std::path::Path) -> Result<String, std::io::Error>;
     fn read_file_bytes(&self, path: &std::path::Path) -> std::io::Result<Vec<u8>>;
     /// Reject oversized records instead of accepting a truncated prefix.
@@ -27,6 +9,13 @@ pub trait CmdExecutor {
     fn path_is_dir(&self, path: &std::path::Path) -> bool;
     /// Return false only for a missing directory. Propagate lookup and type errors.
     fn directory_present(&self, path: &std::path::Path) -> std::io::Result<bool>;
+    fn list_dir_file_names(&self, path: &std::path::Path) -> Result<Vec<String>, std::io::Error>;
+    fn is_symlink(&self, path: &std::path::Path) -> bool;
+    /// Check the directory entry itself, without following a final symlink.
+    fn is_regular_file(&self, path: &std::path::Path) -> std::io::Result<bool>;
+}
+
+pub trait UserConfig {
     fn write_string_to_file(&self, path: &str, content: &str) -> Result<(), std::io::Error>;
     fn write_private_string_to_file(
         &self,
@@ -43,6 +32,31 @@ pub trait CmdExecutor {
         from: &std::path::Path,
         to: &std::path::Path,
     ) -> Result<(), std::io::Error>;
+}
+
+/// Use bare system tool names, including the first argument to sudo.
+/// LiveEnv resolves both under /usr/bin. Only unprivileged custom scripts
+/// and probes outside that directory use explicit absolute paths.
+pub trait UserCommands {
+    fn run_cmd(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error>;
+    fn command_output(&self, cmd: &str, args: &[&str]) -> Result<String, std::io::Error>;
+    fn run_cmd_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error>;
+    fn run_cmd_silently_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error>;
+    fn run_cmd_in_dir(
+        &self,
+        dir: &std::path::Path,
+        cmd: &str,
+        args: &[&str],
+    ) -> Result<(), std::io::Error>;
+}
+
+pub trait PackageManager {
+    /// Return false only for a confirmed miss. Propagate database and command errors.
+    fn is_package_installed(&self, package: &str) -> std::io::Result<bool>;
+    fn dependency_satisfied(&self, dependency: &str) -> std::io::Result<bool>;
+}
+
+pub trait RootFiles {
     fn install_string_to_root_file(
         &self,
         dest_path: &std::path::Path,
@@ -56,13 +70,18 @@ pub trait CmdExecutor {
         mode: &str,
     ) -> Result<(), std::io::Error>;
     fn create_root_dir_all(&self, path: &std::path::Path) -> Result<(), std::io::Error>;
-    fn list_dir_file_names(&self, path: &std::path::Path) -> Result<Vec<String>, std::io::Error>;
-    fn is_symlink(&self, path: &std::path::Path) -> bool;
-    /// Check the directory entry itself, without following a final symlink.
-    fn is_regular_file(&self, path: &std::path::Path) -> std::io::Result<bool>;
     /// Remove a regular file at an absolute path. Return false only if absent.
     /// Reject symlinks (including dangling ones), directories and special files.
     fn remove_root_regular_file(&self, path: &std::path::Path) -> std::io::Result<bool>;
+}
+
+pub trait SystemServices {
+    fn reboot(&self) -> std::io::Result<()>;
+}
+
+pub trait BootManager {
+    /// A negative bootctl discovery result is distinct from a failed probe.
+    fn bootctl_probe(&self, option: &str) -> std::io::Result<Option<String>>;
 }
 
 /// Root operations never accept a relative path, a parent traversal or the root itself.

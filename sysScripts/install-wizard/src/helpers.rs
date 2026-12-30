@@ -1,5 +1,5 @@
-use crate::CmdExecutor;
 use crate::live_env::command;
+use crate::traits::*;
 use colored::*;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -525,7 +525,7 @@ pub fn expected_binary_names(app_path: &Path, app_name: &str) -> HashSet<String>
 
 /// Only compare regular files in trusted system directories.
 pub fn regular_file_matches(
-    sys: &impl CmdExecutor,
+    sys: &impl SystemProbe,
     path: &Path,
     expected: &str,
 ) -> Result<bool, std::io::Error> {

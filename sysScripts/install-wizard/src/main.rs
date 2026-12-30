@@ -49,7 +49,7 @@ use crate::session::{
     configure_dns, configure_printing_services, configure_quiet_boot, configure_system,
     configure_tlp, enforce_session_order, migrate_mkinitcpio_to_systemd_initramfs,
 };
-use crate::traits::CmdExecutor;
+use crate::traits::*;
 use crate::update::{
     get_ignored_packages, install_clepsydre_package, install_pacman_packages,
     optimize_pacman_config,
@@ -186,7 +186,7 @@ fn run_with_suspend_protection(home: &Path, arguments: &[String]) -> Option<i32>
 /// user-writable Cargo bin directory, then ties pkexec to that path and its
 /// single permitted argument.
 fn install_cloudflare_toggle_helper(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + RootFiles),
     repo_root: &Path,
 ) -> Result<(), std::io::Error> {
     let source = repo_root.join(CF_TOGGLE_HELPER_SOURCE);
@@ -210,7 +210,10 @@ fn install_cloudflare_toggle_helper(
 /// Installs the experimental locker at a fixed, root-owned path.  Every
 /// desktop integration invokes this exact path so a user-writable Cargo bin
 /// directory can never decide what locks the session.
-fn install_genoa_lock(sys: &impl CmdExecutor, repo_root: &Path) -> Result<(), std::io::Error> {
+fn install_genoa_lock(
+    sys: &(impl SystemProbe + RootFiles),
+    repo_root: &Path,
+) -> Result<(), std::io::Error> {
     let source = repo_root.join(GENOA_LOCK_SOURCE);
     let idle_suspend_source = repo_root.join(GENOA_IDLE_SUSPEND_SOURCE);
     let helper_source = repo_root.join(GENOA_LOCK_PAM_HELPER_SOURCE);
@@ -255,7 +258,10 @@ fn install_genoa_lock(sys: &impl CmdExecutor, repo_root: &Path) -> Result<(), st
 
 /// Deploys the compositor-specific idle units. Startup configuration selects
 /// exactly one unit and imports that compositor's Wayland socket first.
-fn setup_idle_services(home: &Path, sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
+fn setup_idle_services(
+    home: &Path,
+    sys: &(impl SystemProbe + UserConfig + UserCommands),
+) -> Result<(), std::io::Error> {
     let systemd_user_dir = home.join(".config/systemd/user");
     sys.create_dir_all(&systemd_user_dir)?;
 
@@ -324,7 +330,10 @@ fn is_recognized_legacy_idle_service(name: &str, contents: &str) -> bool {
 /// and every managed active configuration has been migrated.  A custom config
 /// that still invokes gtklock leaves the old package in place rather than
 /// risking a machine without a working screen lock.
-fn retire_gtklock(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::io::Error> {
+fn retire_gtklock(
+    sys: &(impl SystemProbe + UserConfig + UserCommands + PackageManager),
+    home: &Path,
+) -> Result<(), std::io::Error> {
     if !migrate_gtklock_lock_commands(sys, home)? {
         eprintln!(
             "   ⚠️  Gtklock is still referenced by a custom active config; leaving it installed."
@@ -620,7 +629,7 @@ fn main() {
                     .prompt()
                     .unwrap_or(true);
                 if should_reboot {
-                    let _ = live_sys.run_cmd("sudo", &["reboot"]);
+                    let _ = live_sys.reboot();
                 }
                 std::process::exit(0);
             }
@@ -951,7 +960,7 @@ fn main() {
 /// the driver checkpoint safely.
 fn configure_detected_nvidia(
     kernel_flavor: KernelFlavor,
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserCommands + PackageManager + RootFiles + SystemServices + BootManager),
 ) -> Result<bool, std::io::Error> {
     let GpuVendor::Nvidia(arch) = detect_gpu(sys) else {
         return Ok(false);
@@ -973,7 +982,10 @@ fn configure_detected_nvidia(
 
 // Installs the battery life warning and exectes systemctl poweroff to protect battery
 /// Installs the battery life warning and exectes systemctl poweroff to protect battery
-fn setup_battery_daemon(home: &Path, sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
+fn setup_battery_daemon(
+    home: &Path,
+    sys: &(impl SystemProbe + UserConfig + UserCommands + RootFiles),
+) -> Result<(), std::io::Error> {
     println!("   🔋 Configuring Battery Safety Daemon...");
 
     configure_upower(sys)?;
@@ -1009,7 +1021,9 @@ fn setup_battery_daemon(home: &Path, sys: &impl CmdExecutor) -> Result<(), std::
     Ok(())
 }
 
-fn configure_upower(sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
+fn configure_upower(
+    sys: &(impl SystemProbe + UserConfig + UserCommands + RootFiles),
+) -> Result<(), std::io::Error> {
     println!("🔋 Enforcing UPower Critical Shutdown at 5%...");
 
     let upower_conf = Path::new("/etc/UPower/UPower.conf");

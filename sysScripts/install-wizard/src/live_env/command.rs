@@ -1,4 +1,4 @@
-//! CmdExecutor callers supply command names. Pin system executables, including
+//! Application callers supply command names. Pin system executables, including
 //! the command passed to sudo, independently of the caller's environment.
 use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};

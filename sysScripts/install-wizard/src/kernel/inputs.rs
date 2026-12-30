@@ -1,6 +1,6 @@
 //! Decide which boot inputs Genoa can manage without evaluating shell presets.
 use super::secure_boot::{self, Image, Outputs};
-use crate::traits::CmdExecutor;
+use crate::traits::*;
 use std::io::Result;
 use std::path::Path;
 
@@ -9,7 +9,7 @@ const PRESETS: &str = "/etc/mkinitcpio.d";
 pub(crate) const LOADER_INFO: &str =
     "/sys/firmware/efi/efivars/LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
 
-fn uses_mkinitcpio(sys: &impl CmdExecutor) -> bool {
+fn uses_mkinitcpio(sys: &impl SystemProbe) -> bool {
     let hook = Path::new("/etc/pacman.d/hooks/90-mkinitcpio-install.hook");
     sys.command_exists("mkinitcpio")
         && !sys.command_exists("dracut")
@@ -20,7 +20,7 @@ fn uses_mkinitcpio(sys: &impl CmdExecutor) -> bool {
 
 /// An ESP can contain several loaders. LoaderInfo identifies the one used
 /// for this boot, while bootctl is-installed only checks files on the ESP.
-pub fn manages_boot(sys: &impl CmdExecutor) -> bool {
+pub fn manages_boot(sys: &(impl SystemProbe + UserCommands)) -> bool {
     if !uses_mkinitcpio(sys)
         || !sys
             .read_file_bytes(Path::new(LOADER_INFO))
@@ -64,7 +64,7 @@ pub(crate) const GRUB_MENU: &[&str] = &[
     "-quit",
 ];
 
-fn grub_config_present(sys: &impl CmdExecutor) -> Result<bool> {
+fn grub_config_present(sys: &impl UserCommands) -> Result<bool> {
     let matches = sys.command_output("sudo", GRUB_LOCATIONS)?;
     match matches.as_str() {
         "" => Ok(false),
@@ -161,11 +161,16 @@ pub(super) enum CmdlinePolicy {
     EncryptedRoot,
 }
 
-pub fn uki_default_images(sys: &impl CmdExecutor) -> Result<Vec<String>> {
+pub fn uki_default_images(
+    sys: &(impl SystemProbe + UserCommands + BootManager),
+) -> Result<Vec<String>> {
     cmdline_images(sys, CmdlinePolicy::UkiDefaults)
 }
 
-fn cmdline_images(sys: &impl CmdExecutor, policy: CmdlinePolicy) -> Result<Vec<String>> {
+fn cmdline_images(
+    sys: &(impl SystemProbe + UserCommands + BootManager),
+    policy: CmdlinePolicy,
+) -> Result<Vec<String>> {
     let drop_ins = Path::new("/etc/cmdline.d");
     let presets = Path::new(PRESETS);
     if !manages_boot(sys)
@@ -206,12 +211,14 @@ fn cmdline_images(sys: &impl CmdExecutor, policy: CmdlinePolicy) -> Result<Vec<S
         .collect())
 }
 
-pub fn can_migrate_encrypted_root(sys: &impl CmdExecutor) -> Result<bool> {
+pub fn can_migrate_encrypted_root(
+    sys: &(impl SystemProbe + UserCommands + BootManager),
+) -> Result<bool> {
     let images = cmdline_images(sys, CmdlinePolicy::EncryptedRoot)?;
     Ok(booted_from_uki(sys, &images))
 }
 
-pub fn booted_from_uki(sys: &impl CmdExecutor, images: &[String]) -> bool {
+pub fn booted_from_uki(sys: &impl UserCommands, images: &[String]) -> bool {
     if images.is_empty() {
         return false;
     }
@@ -241,7 +248,7 @@ pub fn booted_from_uki(sys: &impl CmdExecutor, images: &[String]) -> bool {
     candidates.next().is_none() && same_fat_image(sys, path, image)
 }
 
-fn same_fat_image(sys: &impl CmdExecutor, stub: &str, image: &str) -> bool {
+fn same_fat_image(sys: &impl UserCommands, stub: &str, image: &str) -> bool {
     let Ok(mount) = sys.command_output(
         "sudo",
         &[

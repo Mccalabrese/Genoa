@@ -3,8 +3,8 @@ use std::path::Path;
 
 use crate::kernel::KernelFlavor;
 use crate::{
-    CmdExecutor,
     helpers::regular_file_matches,
+    traits::*,
     update::{ensure_pinned_yay_for_legacy_nvidia, install_legacy_nvidia_aur_packages},
 };
 
@@ -43,7 +43,7 @@ pub enum GpuVendor {
 
 /// Parses PCI sysfs entries to identify GPU vendor IDs.
 /// 10de = NVIDIA, 1002 = AMD, 8086 = Intel.
-pub fn detect_gpu(sys: &impl CmdExecutor) -> GpuVendor {
+pub fn detect_gpu(sys: &impl SystemProbe) -> GpuVendor {
     let Ok(entries) = sys.list_dir_file_names(Path::new("/sys/bus/pci/devices")) else {
         eprintln!("⚠️ Failed to read PCI devices. Defaulting to Unknown");
         return GpuVendor::Unknown;
@@ -92,7 +92,7 @@ pub fn detect_gpu(sys: &impl CmdExecutor) -> GpuVendor {
 /// This intentionally does not apply to merely any NVIDIA + AMD system. It is
 /// a narrowly-scoped workaround for this fleet while Niri selects the NVIDIA
 /// card as its default renderer on these machines.
-pub fn rhit_dell_pro_max_niri_render_device(sys: &impl CmdExecutor) -> Option<String> {
+pub fn rhit_dell_pro_max_niri_render_device(sys: &impl SystemProbe) -> Option<String> {
     let entries = sys
         .list_dir_file_names(Path::new("/sys/bus/pci/devices"))
         .ok()?;
@@ -120,7 +120,9 @@ pub fn rhit_dell_pro_max_niri_render_device(sys: &impl CmdExecutor) -> Option<St
 /// Writes the opt-in marker consumed by the Niri session launcher. The marker
 /// contains only the iGPU's stable render-node path; it does not disable or
 /// otherwise restrict the NVIDIA GPU for CUDA or external displays.
-pub fn configure_rhit_dell_pro_max_niri(sys: &impl CmdExecutor) -> Result<bool, std::io::Error> {
+pub fn configure_rhit_dell_pro_max_niri(
+    sys: &(impl SystemProbe + RootFiles),
+) -> Result<bool, std::io::Error> {
     let Some(render_device) = rhit_dell_pro_max_niri_render_device(sys) else {
         return Ok(false);
     };
@@ -136,7 +138,7 @@ pub fn configure_rhit_dell_pro_max_niri(sys: &impl CmdExecutor) -> Result<bool, 
 
 /// Scans /sys/class/drm to find the integrated GPU (Intel or AMD).
 /// Returns a tuple: (Card Path, Vendor Type "intel"|"amd")
-pub fn find_igpu(sys: &impl CmdExecutor) -> Option<(String, String)> {
+pub fn find_igpu(sys: &impl SystemProbe) -> Option<(String, String)> {
     let Ok(mut entries) = sys.list_dir_file_names(Path::new("/sys/class/drm")) else {
         eprintln!("⚠️ Failed to read /sys/class/drm. Cannot detect iGPU.");
         return None;
@@ -175,7 +177,7 @@ pub fn find_igpu(sys: &impl CmdExecutor) -> Option<(String, String)> {
 /// approved before either Yay bootstrap or any driver migration begins.
 pub fn setup_turing_gpu(
     kernel_flavor: KernelFlavor,
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserCommands + PackageManager + RootFiles + SystemServices + BootManager),
 ) -> Result<(), std::io::Error> {
     if !crate::kernel::inputs::manages_boot(sys) {
         eprintln!("   ⚠️  Install the Turing driver and rebuild your boot images manually.");
@@ -250,7 +252,7 @@ pub fn setup_turing_gpu(
     }
     if needs_legacy_driver {
         crate::kernel::rebuild_all(sys)?; // Regenerate initramfs
-        let _ = sys.run_cmd_ignore_err("sudo", &["reboot"]); // Reboot to load new drivers safely
+        let _ = sys.reboot(); // Reboot to load new drivers safely
         std::process::exit(0); // In case reboot command fails, we still want to exit to prevent further issues
     }
     Ok(())
@@ -260,7 +262,7 @@ pub fn setup_turing_gpu(
 /// legacy AUR stack.  A fresh install normally has none, so attempting a
 /// removal would only create misleading "target not found" output.
 fn remove_conflicting_official_nvidia_packages(
-    sys: &impl CmdExecutor,
+    sys: &(impl UserCommands + PackageManager),
 ) -> Result<(), std::io::Error> {
     const CONFLICTING_PACKAGES: &[&str] = &[
         "nvidia-dkms",
@@ -290,7 +292,9 @@ fn remove_conflicting_official_nvidia_packages(
 }
 
 /// Generates the sway-hybrid wrapper script with DYNAMIC paths.
-pub fn create_sway_hybrid_script(sys: &impl CmdExecutor) -> Result<bool, std::io::Error> {
+pub fn create_sway_hybrid_script(
+    sys: &(impl SystemProbe + RootFiles),
+) -> Result<bool, std::io::Error> {
     println!("   🔧 Generating dynamic Sway-Hybrid wrapper...");
     // 1. Find the iGPU
     let script_content = match find_igpu(sys) {
@@ -345,7 +349,10 @@ exec sway
 }
 
 /// Finish boot configuration before touching services or the session wrapper.
-pub fn apply_nvidia_configs(arch: &NvidiaArch, sys: &impl CmdExecutor) -> std::io::Result<()> {
+pub fn apply_nvidia_configs(
+    arch: &NvidiaArch,
+    sys: &(impl SystemProbe + UserCommands + RootFiles + BootManager),
+) -> std::io::Result<()> {
     println!("    Applying NVIDIA configs for {arch:?} hardware...");
     if crate::kernel::inputs::manages_boot(sys) {
         let plan = plan_nvidia_boot(arch, sys)?;
@@ -374,7 +381,7 @@ struct NvidiaBootPlan {
     retire_blacklist: bool,
 }
 
-fn read_optional_config(sys: &impl CmdExecutor, path: &Path) -> std::io::Result<Option<String>> {
+fn read_optional_config(sys: &impl SystemProbe, path: &Path) -> std::io::Result<Option<String>> {
     match sys.read_file_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -392,7 +399,10 @@ fn nvidia_modprobe(turing: bool) -> String {
 
 /// Read all inputs before requesting elevation. A missing mkinitcpio.conf on
 /// modern hardware must stop the pass before any of the other files change.
-fn plan_nvidia_boot(arch: &NvidiaArch, sys: &impl CmdExecutor) -> std::io::Result<NvidiaBootPlan> {
+fn plan_nvidia_boot(
+    arch: &NvidiaArch,
+    sys: &(impl SystemProbe + UserCommands + BootManager),
+) -> std::io::Result<NvidiaBootPlan> {
     let mut changes = Vec::new();
     let modprobe = nvidia_modprobe(*arch == NvidiaArch::Turing);
     let modprobe_path = Path::new("/etc/modprobe.d/nvidia.conf");
@@ -483,11 +493,11 @@ fn plan_nvidia_boot(arch: &NvidiaArch, sys: &impl CmdExecutor) -> std::io::Resul
 }
 
 /// Only an empty regular file is a Genoa retry marker.
-fn nvidia_rebuild_pending(sys: &impl CmdExecutor) -> std::io::Result<bool> {
+fn nvidia_rebuild_pending(sys: &impl SystemProbe) -> std::io::Result<bool> {
     check_rebuild_marker(sys, Path::new(NVIDIA_REBUILD_PENDING))
 }
 
-fn check_rebuild_marker(sys: &impl CmdExecutor, path: &Path) -> std::io::Result<bool> {
+fn check_rebuild_marker(sys: &impl SystemProbe, path: &Path) -> std::io::Result<bool> {
     if sys.is_regular_file(path)? {
         match sys.read_file_to_string(path) {
             Ok(contents) if contents.is_empty() => return Ok(true),
@@ -503,7 +513,10 @@ fn check_rebuild_marker(sys: &impl CmdExecutor, path: &Path) -> std::io::Result<
     )))
 }
 
-fn rebuild_nvidia_initramfs(sys: &impl CmdExecutor, plan: NvidiaBootPlan) -> std::io::Result<()> {
+fn rebuild_nvidia_initramfs(
+    sys: &(impl SystemProbe + UserCommands + RootFiles + BootManager),
+    plan: NvidiaBootPlan,
+) -> std::io::Result<()> {
     let pending = Path::new(NVIDIA_REBUILD_PENDING);
     let retry = nvidia_rebuild_pending(sys)?;
     if !retry && plan.changes.is_empty() && !plan.retire_blacklist {
@@ -568,7 +581,9 @@ fn nvidia_kernel_cmdline(content: &str) -> Option<String> {
 /// Enables NVIDIA's system-sleep hooks when the installed NVIDIA userspace
 /// package provides them and they are not already enabled. This does not start
 /// the hooks during an ordinary install or refresh.
-fn enable_nvidia_sleep_services(sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
+fn enable_nvidia_sleep_services(
+    sys: &(impl SystemProbe + UserCommands),
+) -> Result<(), std::io::Error> {
     const UNIT_DIRECTORY: &str = "/usr/lib/systemd/system";
     const UNITS: &[&str] = &[
         "nvidia-suspend.service",

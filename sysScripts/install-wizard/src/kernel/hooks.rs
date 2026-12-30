@@ -1,5 +1,5 @@
 //! Retire only unmodified Genoa hooks when both packaged hooks are available.
-use crate::{helpers::regular_file_matches, traits::CmdExecutor};
+use crate::{helpers::regular_file_matches, traits::*};
 use std::io::Result;
 use std::path::Path;
 
@@ -9,17 +9,17 @@ const LOCAL_POST: &str = "/etc/initcpio/post/sbctl";
 const PACMAN: &str = "/usr/share/libalpm/hooks/zz-sbctl.hook";
 const LOCAL_PACMAN: &str = "/etc/pacman.d/hooks/zz-sbctl.hook";
 
-fn override_exists(sys: &impl CmdExecutor, path: &Path) -> bool {
+fn override_exists(sys: &impl SystemProbe, path: &Path) -> bool {
     sys.path_exists(path) || sys.is_symlink(path)
 }
 
-pub(super) fn post_hook_available(sys: &impl CmdExecutor) -> bool {
+pub(super) fn post_hook_available(sys: &impl SystemProbe) -> bool {
     sys.is_regular_file(Path::new(POST)).unwrap_or(false)
         && sys.command_exists(POST)
         && !override_exists(sys, Path::new(LOCAL_POST))
 }
 
-fn pacman_hook_available(sys: &impl CmdExecutor) -> bool {
+fn pacman_hook_available(sys: &(impl SystemProbe + UserCommands)) -> bool {
     if !sys.is_regular_file(Path::new(PACMAN)).unwrap_or(false)
         || override_exists(sys, Path::new(LOCAL_PACMAN))
     {
@@ -67,7 +67,7 @@ Exec = /usr/bin/sbctl sign-all
     ]
 }
 
-pub fn retire_signing_hook(sys: &impl CmdExecutor) -> Result<()> {
+pub fn retire_signing_hook(sys: &(impl SystemProbe + UserCommands + RootFiles)) -> Result<()> {
     let path = Path::new(SBCTL_HOOK_PATH);
     let [legacy, current] = stock_hooks();
     if !regular_file_matches(sys, path, &legacy)? && !regular_file_matches(sys, path, &current)? {

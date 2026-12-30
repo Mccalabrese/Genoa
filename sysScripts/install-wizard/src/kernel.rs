@@ -13,7 +13,7 @@ mod secure_boot;
 
 use std::path::{Path, PathBuf};
 
-use crate::traits::CmdExecutor;
+use crate::traits::*;
 use crate::update::install_pacman_packages;
 
 const POLICY_PATH: &str = "/etc/genoa/kernel-policy";
@@ -61,7 +61,7 @@ pub fn prompt_for_kernel_flavor() -> KernelFlavor {
     }
 }
 
-pub fn read_kernel_flavor(sys: &impl CmdExecutor) -> Option<KernelFlavor> {
+pub fn read_kernel_flavor(sys: &impl SystemProbe) -> Option<KernelFlavor> {
     match sys.read_file_to_string(Path::new(POLICY_PATH)).ok()?.trim() {
         "lts" => Some(KernelFlavor::Lts),
         "mainline" => Some(KernelFlavor::Mainline),
@@ -70,7 +70,7 @@ pub fn read_kernel_flavor(sys: &impl CmdExecutor) -> Option<KernelFlavor> {
 }
 
 pub fn persist_kernel_flavor(
-    sys: &impl CmdExecutor,
+    sys: &impl RootFiles,
     flavor: KernelFlavor,
 ) -> Result<(), std::io::Error> {
     sys.create_root_dir_all(Path::new("/etc/genoa"))?;
@@ -114,7 +114,9 @@ pub struct LtsUki {
 }
 
 /// Configure the LTS preset only on a managed systemd-boot installation.
-pub fn prepare_lts_uki(sys: &impl CmdExecutor) -> Result<Option<LtsUki>, std::io::Error> {
+pub fn prepare_lts_uki(
+    sys: &(impl SystemProbe + UserCommands + PackageManager + RootFiles + BootManager),
+) -> Result<Option<LtsUki>, std::io::Error> {
     if !inputs::manages_boot(sys) {
         eprintln!(
             "   ⚠️  Skipping automatic LTS setup. Manage your kernel and boot images manually."
@@ -178,7 +180,10 @@ pub fn prepare_lts_uki(sys: &impl CmdExecutor) -> Result<Option<LtsUki>, std::io
 }
 
 /// Builds, signs when necessary, validates, and then selects the LTS UKI.
-pub fn finalize_lts_uki(sys: &impl CmdExecutor, uki: &LtsUki) -> Result<(), std::io::Error> {
+pub fn finalize_lts_uki(
+    sys: &(impl SystemProbe + UserCommands + BootManager),
+    uki: &LtsUki,
+) -> Result<(), std::io::Error> {
     println!("   🏗️  Building the LTS Unified Kernel Image...");
     rebuild(sys, Rebuild::Lts(uki))?;
 
@@ -241,15 +246,22 @@ impl From<RebuildError> for std::io::Error {
 
 /// Check before writing driver settings. Rebuild checks again in case a
 /// preset changes while the installer is waiting for authentication.
-pub fn check_rebuild_destinations(sys: &impl CmdExecutor) -> std::io::Result<()> {
+pub fn check_rebuild_destinations(
+    sys: &(impl SystemProbe + UserCommands + BootManager),
+) -> std::io::Result<()> {
     secure_boot::targets(sys, &Rebuild::All).map(|_| ())
 }
 
-pub fn rebuild_all(sys: &impl CmdExecutor) -> Result<(), RebuildError> {
+pub fn rebuild_all(
+    sys: &(impl SystemProbe + UserCommands + BootManager),
+) -> Result<(), RebuildError> {
     rebuild(sys, Rebuild::All)
 }
 
-fn rebuild(sys: &impl CmdExecutor, scope: Rebuild<'_>) -> Result<(), RebuildError> {
+fn rebuild(
+    sys: &(impl SystemProbe + UserCommands + BootManager),
+    scope: Rebuild<'_>,
+) -> Result<(), RebuildError> {
     if !inputs::manages_boot(sys) {
         return Err(RebuildError::preflight(std::io::Error::other(
             "Cannot confirm systemd-boot and mkinitcpio. Rebuild boot images manually.",

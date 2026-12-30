@@ -1,4 +1,4 @@
-use crate::traits::{CmdExecutor, root_mode, root_path};
+use crate::traits::*;
 use rustix::fs::{Mode, OFlags, open};
 use std::env::var;
 use std::fs::{
@@ -17,42 +17,9 @@ mod root;
 
 pub struct LiveEnv;
 
-impl CmdExecutor for LiveEnv {
-    fn run_cmd(&self, cmd: &str, args: &[&str]) -> Result<(), Error> {
-        command::run(&mut command::build(cmd, args)?)
-    }
-    fn command_output(&self, cmd: &str, args: &[&str]) -> std::io::Result<String> {
-        command::output(&mut command::build(cmd, args)?)
-    }
-    fn bootctl_probe(&self, option: &str) -> std::io::Result<Option<String>> {
-        let output = command::elevated("bootctl")
-            .arg(option)
-            .env("LC_ALL", "C")
-            .output()?;
-        bootctl_result(option, output.status.code(), &output.stdout, &output.stderr)
-    }
-    fn run_cmd_ignore_err(&self, cmd: &str, args: &[&str]) -> std::io::Result<()> {
-        let _ = command::build(cmd, args)?.status();
-        Ok(())
-    }
-    fn run_cmd_silently_ignore_err(&self, cmd: &str, args: &[&str]) -> std::io::Result<()> {
-        let _ = command::build(cmd, args)?
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        Ok(())
-    }
-    fn run_cmd_in_dir(&self, dir: &Path, cmd: &str, args: &[&str]) -> std::io::Result<()> {
-        command::run(command::build(cmd, args)?.current_dir(dir))
-    }
+impl SystemProbe for LiveEnv {
     fn command_exists(&self, cmd: &str) -> bool {
         command::executable(cmd).is_some_and(|path| is_executable(&path))
-    }
-    fn is_package_installed(&self, package: &str) -> std::io::Result<bool> {
-        command::pacman("-Q", package)
-    }
-    fn dependency_satisfied(&self, dependency: &str) -> std::io::Result<bool> {
-        command::pacman("-T", dependency)
     }
     fn read_file_to_string(&self, path: &Path) -> Result<String, Error> {
         read_to_string(path)
@@ -93,6 +60,33 @@ impl CmdExecutor for LiveEnv {
             )),
         }
     }
+    fn list_dir_file_names(&self, path: &Path) -> Result<Vec<String>, Error> {
+        let mut names = Vec::new();
+        for entry in read_dir(path)? {
+            let entry = entry?;
+            names.push(entry.file_name().into_string().map_err(|_| {
+                Error::new(
+                    ErrorKind::InvalidData,
+                    format!("Invalid UTF-8 entry in {}", path.display()),
+                )
+            })?);
+        }
+        names.sort();
+        Ok(names)
+    }
+    fn is_symlink(&self, path: &Path) -> bool {
+        path.is_symlink()
+    }
+    fn is_regular_file(&self, path: &Path) -> std::io::Result<bool> {
+        match symlink_metadata(path) {
+            Ok(metadata) => Ok(metadata.is_file()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl UserConfig for LiveEnv {
     fn write_string_to_file(&self, path: &str, content: &str) -> Result<(), std::io::Error> {
         let dest = Path::new(path);
         // Preserve user-managed symlink and hard-link semantics. A replacement
@@ -190,6 +184,41 @@ impl CmdExecutor for LiveEnv {
     ) -> Result<(), std::io::Error> {
         std::fs::rename(from, to)
     }
+}
+
+impl UserCommands for LiveEnv {
+    fn run_cmd(&self, cmd: &str, args: &[&str]) -> Result<(), Error> {
+        command::run(&mut command::build(cmd, args)?)
+    }
+    fn command_output(&self, cmd: &str, args: &[&str]) -> std::io::Result<String> {
+        command::output(&mut command::build(cmd, args)?)
+    }
+    fn run_cmd_ignore_err(&self, cmd: &str, args: &[&str]) -> std::io::Result<()> {
+        let _ = command::build(cmd, args)?.status();
+        Ok(())
+    }
+    fn run_cmd_silently_ignore_err(&self, cmd: &str, args: &[&str]) -> std::io::Result<()> {
+        let _ = command::build(cmd, args)?
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        Ok(())
+    }
+    fn run_cmd_in_dir(&self, dir: &Path, cmd: &str, args: &[&str]) -> std::io::Result<()> {
+        command::run(command::build(cmd, args)?.current_dir(dir))
+    }
+}
+
+impl PackageManager for LiveEnv {
+    fn is_package_installed(&self, package: &str) -> std::io::Result<bool> {
+        command::pacman("-Q", package)
+    }
+    fn dependency_satisfied(&self, dependency: &str) -> std::io::Result<bool> {
+        command::pacman("-T", dependency)
+    }
+}
+
+impl RootFiles for LiveEnv {
     fn install_string_to_root_file(
         &self,
         dest: &Path,
@@ -228,30 +257,6 @@ impl CmdExecutor for LiveEnv {
             ],
         )
     }
-    fn list_dir_file_names(&self, path: &Path) -> Result<Vec<String>, Error> {
-        let mut names = Vec::new();
-        for entry in read_dir(path)? {
-            let entry = entry?;
-            names.push(entry.file_name().into_string().map_err(|_| {
-                Error::new(
-                    ErrorKind::InvalidData,
-                    format!("Invalid UTF-8 entry in {}", path.display()),
-                )
-            })?);
-        }
-        names.sort();
-        Ok(names)
-    }
-    fn is_symlink(&self, path: &Path) -> bool {
-        path.is_symlink()
-    }
-    fn is_regular_file(&self, path: &Path) -> std::io::Result<bool> {
-        match symlink_metadata(path) {
-            Ok(metadata) => Ok(metadata.is_file()),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e),
-        }
-    }
     fn remove_root_regular_file(&self, path: &Path) -> Result<bool, Error> {
         let name = root_path(path)?;
         if regular_destination(path)?.is_none() {
@@ -270,6 +275,22 @@ impl CmdExecutor for LiveEnv {
             ],
         )?;
         Ok(true)
+    }
+}
+
+impl SystemServices for LiveEnv {
+    fn reboot(&self) -> std::io::Result<()> {
+        self.run_cmd("sudo", &["reboot"])
+    }
+}
+
+impl BootManager for LiveEnv {
+    fn bootctl_probe(&self, option: &str) -> std::io::Result<Option<String>> {
+        let output = command::elevated("bootctl")
+            .arg(option)
+            .env("LC_ALL", "C")
+            .output()?;
+        bootctl_result(option, output.status.code(), &output.stdout, &output.stderr)
     }
 }
 

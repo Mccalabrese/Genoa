@@ -1,7 +1,7 @@
 mod migration;
 mod quiet;
-use crate::CmdExecutor;
 use crate::kernel::inputs::CMDLINE as KERNEL_CMDLINE_PATH;
+use crate::traits::*;
 use crate::update::install_pacman_packages;
 use colored::Colorize;
 use quiet::add_quiet_boot_parameters;
@@ -102,7 +102,10 @@ struct LegacyLuksRoot<'a> {
 /// bluetooth, enabling Pacman cache cleanup, and
 /// configuring logind. This function is idempotent and can be safely run multiple times
 /// without causing issues.
-pub fn configure_system(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::io::Error> {
+pub fn configure_system(
+    sys: &(impl SystemProbe + UserConfig + UserCommands + RootFiles),
+    home: &Path,
+) -> Result<(), std::io::Error> {
     sys.run_cmd("sudo", &["systemctl", "enable", "bluetooth.service"])?;
     // Prevent Pacman from eating the entire hard drive over time
     println!("   🧹 Enabling automated Pacman cache cleanup...");
@@ -128,7 +131,9 @@ pub fn configure_system(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::
 /// Enables local printing, DNS-SD discovery, and mDNS hostname resolution. This is deliberately
 /// separate from the fresh-install-only system setup so updates and config-refresh runs repair
 /// these services too.
-pub fn configure_printing_services(sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
+pub fn configure_printing_services(
+    sys: &(impl SystemProbe + UserCommands + PackageManager + RootFiles),
+) -> Result<(), std::io::Error> {
     println!("   🖨️  Enabling printing and network printer discovery...");
     install_pacman_packages(sys, &["nss-mdns"])?;
 
@@ -148,7 +153,9 @@ pub fn configure_printing_services(sys: &impl CmdExecutor) -> Result<(), std::io
 }
 
 /// Add optional flags only to a confirmed mkinitcpio UKI source.
-pub fn configure_quiet_boot(sys: &impl CmdExecutor) -> std::io::Result<()> {
+pub fn configure_quiet_boot(
+    sys: &(impl SystemProbe + UserCommands + RootFiles + BootManager),
+) -> std::io::Result<()> {
     let images = crate::kernel::inputs::uki_default_images(sys)?;
     if images.is_empty() {
         eprintln!("   ⚠️  Cannot confirm the UKI command line source. Leaving quiet boot alone.");
@@ -186,7 +193,7 @@ pub fn configure_quiet_boot(sys: &impl CmdExecutor) -> std::io::Result<()> {
     quiet::record_build(sys, expected)
 }
 
-fn running_uki_missing_quiet(sys: &impl CmdExecutor, images: &[String]) -> bool {
+fn running_uki_missing_quiet(sys: &(impl SystemProbe + UserCommands), images: &[String]) -> bool {
     sys.read_file_to_string(Path::new("/proc/cmdline"))
         .is_ok_and(|content| !crate::kernel_cmdline::live_has_quiet(&content))
         && crate::kernel::inputs::booted_from_uki(sys, images)
@@ -243,7 +250,7 @@ fn enable_mdns_hostname_resolution(content: &str) -> Option<String> {
 
 /// Only the standalone final line is a known Archinstall artifact. A valid
 /// assignment can end in the same two characters.
-fn sanitize_mkinitcpio(sys: &impl CmdExecutor) -> std::io::Result<()> {
+fn sanitize_mkinitcpio(sys: &(impl SystemProbe + UserCommands + RootFiles)) -> std::io::Result<()> {
     let path = Path::new(MKINITCPIO_CONFIG_PATH);
     if !crate::kernel::inputs::manages_boot(sys) || !sys.is_regular_file(path)? {
         return Ok(());
@@ -272,7 +279,7 @@ fn sanitize_mkinitcpio(sys: &impl CmdExecutor) -> std::io::Result<()> {
 /// other than the known stock layout is left untouched and requires an explicit
 /// acknowledgement before the installer continues.
 pub fn migrate_mkinitcpio_to_systemd_initramfs(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserCommands + RootFiles + BootManager),
 ) -> Result<(), std::io::Error> {
     let pending = migration::pending(sys)?;
     if !crate::kernel::inputs::manages_boot(sys) {
@@ -320,7 +327,7 @@ pub fn migrate_mkinitcpio_to_systemd_initramfs(
 /// A drop-in or a preset-level custom ALL_config can make a successful build
 /// use different hooks than the file this migration would edit.
 pub(crate) fn mkinitcpio_uses_unambiguous_main_config(
-    sys: &impl CmdExecutor,
+    sys: &impl SystemProbe,
 ) -> Result<bool, std::io::Error> {
     let drop_in_directory = Path::new(MKINITCPIO_DROP_IN_DIRECTORY);
     if sys.is_symlink(drop_in_directory)
@@ -447,7 +454,7 @@ fn inspect_systemd_hook_migration(contents: &str) -> SystemdHookMigration {
 /// Keyfiles, LVM, extra initramfs volumes, and other arrangements deliberately
 /// remain manual because their safe conversion needs more context.
 fn standard_luks_command_line_migration(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserCommands + BootManager),
 ) -> Result<Option<LuksCommandLineMigration>, std::io::Error> {
     let command_line_path = Path::new(KERNEL_CMDLINE_PATH);
     if !sys.is_regular_file(command_line_path)? {
@@ -457,7 +464,7 @@ fn standard_luks_command_line_migration(
 }
 
 fn plan_luks_migration(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserCommands + BootManager),
     original: String,
 ) -> std::io::Result<Option<LuksCommandLineMigration>> {
     let initramfs = Path::new("/etc/crypttab.initramfs");
@@ -518,7 +525,9 @@ fn same_kernel_arguments(current: &[crate::kernel_cmdline::Argument<'_>], update
             .all(|(a, b)| a.key == b.key && a.value == b.value)
 }
 
-fn has_active_crypttab_entries(sys: &impl CmdExecutor) -> Result<bool, std::io::Error> {
+fn has_active_crypttab_entries(
+    sys: &(impl SystemProbe + UserCommands),
+) -> Result<bool, std::io::Error> {
     let crypttab_path = Path::new(CRYPTTAB_PATH);
     if !sys.is_regular_file(crypttab_path)? {
         return Ok(sys.is_symlink(crypttab_path) || sys.path_exists(crypttab_path));
@@ -623,7 +632,9 @@ fn is_canonical_uuid(value: &str) -> bool {
 ///
 /// This is intentionally callable outside fresh-install setup so existing systems receive
 /// configuration repairs during both ordinary updates and config refreshes.
-pub fn configure_dns(sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
+pub fn configure_dns(
+    sys: &(impl SystemProbe + UserCommands + PackageManager + RootFiles),
+) -> Result<(), std::io::Error> {
     // --- DNS Crypt Proxy CONFIGURATION ---
     println!("   🔧 Configuring dnscrypt-proxy (DNS Proxy)...");
 
@@ -694,7 +705,10 @@ fn update_dnscrypt_config(content: &str) -> Result<String, std::io::Error> {
 
 ///Configures the user's shell to Zsh and sets up Tmux Plugin Manager for enhanced terminal
 ///experience.
-fn configure_shell(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::io::Error> {
+fn configure_shell(
+    sys: &(impl SystemProbe + UserCommands),
+    home: &Path,
+) -> Result<(), std::io::Error> {
     println!("    🔧 Setting Shell to Zsh...");
     let user = sys
         .get_env_var("USER")
@@ -722,7 +736,7 @@ fn configure_shell(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::io::E
 
 ///Configures systemd-logind to ensure that user processes are killed on logout, preventing
 ///lingering sessions and resource leaks.
-fn configure_logind(sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
+fn configure_logind(sys: &(impl SystemProbe + RootFiles)) -> Result<(), std::io::Error> {
     println!("    🔧 Configuring Logind...");
     let logind_conf = Path::new("/etc/systemd/logind.conf");
     let content = match sys.read_file_to_string(logind_conf) {
@@ -765,7 +779,10 @@ fn configure_logind(sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
 /// First, we check if TLP is currently a depreciated symlink on the users system. If so, we delete the symlink.
 /// Next, on all computers we copy tlp.conf from ~/genoa/tlp.conf to /etc/tlp.conf and start/restart the tlp service.
 /// This is needed to enable battery optimizations on laptops.
-pub fn configure_tlp(sys: &impl CmdExecutor, repo_root: &Path) -> Result<(), std::io::Error> {
+pub fn configure_tlp(
+    sys: &(impl SystemProbe + UserCommands + RootFiles),
+    repo_root: &Path,
+) -> Result<(), std::io::Error> {
     println!("    🔧 Configuring TLP (Power Management)...");
     let tlp_conf_src = repo_root.join("tlp.conf");
     let tlp_conf_dest = Path::new("/etc/tlp.conf");
@@ -792,7 +809,7 @@ pub fn configure_tlp(sys: &impl CmdExecutor, repo_root: &Path) -> Result<(), std
 /// session if NVIDIA is detected). This way we don't mess with the system files directly and can
 /// maintain order and custom display names without risking package manager conflicts.
 pub fn enforce_session_order(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserCommands + RootFiles),
     is_nvidia: bool,
     repo_root: &Path,
 ) -> Result<(), std::io::Error> {
@@ -875,7 +892,9 @@ pub fn enforce_session_order(
 }
 
 /// Configures Greetd with a custom tuigreet session and disables other DMs.
-fn configure_greetd(sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
+fn configure_greetd(
+    sys: &(impl SystemProbe + UserCommands + RootFiles),
+) -> Result<(), std::io::Error> {
     println!("    🔧 Configuring Greetd...");
     let greetd_path = Path::new("/etc/greetd/config.toml");
     let greetd_config = r#"

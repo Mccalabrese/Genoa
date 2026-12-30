@@ -1,4 +1,4 @@
-use crate::traits::CmdExecutor;
+use crate::traits::*;
 use colored::*;
 use genoa_package_manager::{LEGACY_NVIDIA_AUR_PACKAGES, ensure_pinned_yay, install_aur_packages};
 use std::path::Path;
@@ -19,7 +19,7 @@ const PIPEWIRE_JACK_PACKAGE: &str = "pipewire-jack";
 /// Filtering installed targets prevents pacman from emitting one warning per
 /// already-current package during ordinary refreshes.
 pub fn install_pacman_packages(
-    sys: &impl CmdExecutor,
+    sys: &(impl UserCommands + PackageManager),
     packages: &[&str],
 ) -> Result<(), std::io::Error> {
     let mut missing_packages = Vec::new();
@@ -62,7 +62,7 @@ pub fn install_pacman_packages(
 /// deliberately restricted to this one fixed package transition; the regular
 /// package batch never accepts arbitrary conflict removals.
 fn transition_jack2_to_pipewire_if_needed(
-    sys: &impl CmdExecutor,
+    sys: &(impl UserCommands + PackageManager),
     missing_packages: &mut Vec<&str>,
 ) -> Result<(), std::io::Error> {
     if !missing_packages.contains(&PIPEWIRE_JACK_PACKAGE)
@@ -98,7 +98,7 @@ fn transition_jack2_to_pipewire_if_needed(
 /// The package is kept outside the repository because it is a locally built, WIP
 /// dependency rather than a package currently available in the configured repos.
 pub fn install_clepsydre_package(
-    sys: &impl CmdExecutor,
+    sys: &(impl UserConfig + UserCommands + PackageManager),
     home: &Path,
 ) -> Result<(), std::io::Error> {
     let required_package = format!("{CLEPSYDRE_PACKAGE_ID}>={CLEPSYDRE_PACKAGE_VERSION}");
@@ -177,7 +177,9 @@ pub fn install_legacy_nvidia_aur_packages() -> Result<(), std::io::Error> {
 
 /// Gleans pacman.conf to remove unwanted sessions and prevent future installs.
 /// Gnome installs a lot of sessions we don't need, this keeps the list clean.
-pub fn optimize_pacman_config(sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
+pub fn optimize_pacman_config(
+    sys: &(impl SystemProbe + UserCommands + RootFiles),
+) -> Result<(), std::io::Error> {
     println!("   🔧 Optimizing pacman.conf & Cleaning Sessions...");
 
     let sessions_to_remove = vec![
@@ -201,7 +203,7 @@ pub fn optimize_pacman_config(sys: &impl CmdExecutor) -> Result<(), std::io::Err
 }
 
 /// Reads /etc/pacman.conf and extracts any packages listed in IgnorePkg.
-pub fn get_ignored_packages(sys: &impl CmdExecutor) -> Vec<String> {
+pub fn get_ignored_packages(sys: &impl SystemProbe) -> Vec<String> {
     let content = match sys.read_file_to_string(Path::new("/etc/pacman.conf")) {
         Ok(content) => content,
         Err(_) => return Vec::new(),

@@ -5,7 +5,7 @@ use super::{
     MKINITCPIO_CONFIG_PATH, MKINITCPIO_MIGRATION_BACKUP_PATH, SystemdHookMigration,
     inspect_systemd_hook_migration, plan_luks_migration,
 };
-use crate::{CmdExecutor, kernel};
+use crate::{kernel, traits::*};
 use std::io::{Error, ErrorKind, Result};
 use std::path::Path;
 
@@ -18,7 +18,7 @@ pub(super) fn manual_recovery() -> Error {
     ))
 }
 
-pub(super) fn pending(sys: &impl CmdExecutor) -> Result<bool> {
+pub(super) fn pending(sys: &impl SystemProbe) -> Result<bool> {
     let path = Path::new(PENDING);
     if sys.is_regular_file(path)? {
         return match sys.read_small_file(path, VERSION.len()) {
@@ -33,7 +33,7 @@ pub(super) fn pending(sys: &impl CmdExecutor) -> Result<bool> {
     Ok(false)
 }
 
-fn backup(sys: &impl CmdExecutor, path: &'static str) -> Result<String> {
+fn backup(sys: &(impl SystemProbe + UserCommands), path: &'static str) -> Result<String> {
     if !sys.is_regular_file(Path::new(path))? {
         return Err(manual_recovery());
     }
@@ -45,7 +45,9 @@ fn backup(sys: &impl CmdExecutor, path: &'static str) -> Result<String> {
     }
 }
 
-pub(super) fn resume(sys: &impl CmdExecutor) -> Result<()> {
+pub(super) fn resume(
+    sys: &(impl SystemProbe + UserCommands + RootFiles + BootManager),
+) -> Result<()> {
     let old = backup(sys, MKINITCPIO_MIGRATION_BACKUP_PATH)?;
     let SystemdHookMigration::Upgrade {
         config,
@@ -61,7 +63,7 @@ pub(super) fn resume(sys: &impl CmdExecutor) -> Result<()> {
 }
 
 fn check_source(
-    sys: &impl CmdExecutor,
+    sys: &impl SystemProbe,
     path: &str,
     expected: &str,
     alternate: Option<&str>,
@@ -79,7 +81,7 @@ fn check_source(
     )))
 }
 
-fn save_backup(sys: &impl CmdExecutor, path: &str, contents: &str) -> Result<()> {
+fn save_backup(sys: &(impl SystemProbe + RootFiles), path: &str, contents: &str) -> Result<()> {
     let path = Path::new(path);
     if sys.is_symlink(path) || (sys.path_exists(path) && !sys.is_regular_file(path)?) {
         return Err(Error::other(format!(
@@ -92,7 +94,7 @@ fn save_backup(sys: &impl CmdExecutor, path: &str, contents: &str) -> Result<()>
 }
 
 pub(super) fn apply(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserCommands + RootFiles + BootManager),
     old: &str,
     new: &str,
     luks: Option<&LuksCommandLineMigration>,
@@ -170,7 +172,7 @@ pub(super) fn apply(
 }
 
 fn recover_hook_migration(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserCommands + RootFiles + BootManager),
     old: &str,
     new: &str,
     luks: Option<&LuksCommandLineMigration>,
@@ -221,7 +223,11 @@ fn recover_hook_migration(
 
 // A successful build does not tell us whether the inputs changed while
 // mkinitcpio was running. Keep the backups and marker for manual recovery.
-fn finish_luks_migration(sys: &impl CmdExecutor, hooks: &str, cmdline: &str) -> Result<()> {
+fn finish_luks_migration(
+    sys: &(impl SystemProbe + RootFiles),
+    hooks: &str,
+    cmdline: &str,
+) -> Result<()> {
     check_source(sys, MKINITCPIO_CONFIG_PATH, hooks, None)?;
     check_source(sys, KERNEL_CMDLINE_PATH, cmdline, None)?;
     if !pending(sys)? || !sys.remove_root_regular_file(Path::new(PENDING))? {

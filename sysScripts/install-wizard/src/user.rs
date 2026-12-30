@@ -1,5 +1,5 @@
 use crate::helpers::{create_symlink, expected_binary_names};
-use crate::traits::CmdExecutor;
+use crate::traits::*;
 use colored::*;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -208,7 +208,7 @@ pub fn remove_retired_tool_sources(repo_root: &Path) -> Result<(), std::io::Erro
 /// which tells the caller to preserve the old package rather than leave the
 /// user with no working locker.
 pub fn migrate_gtklock_lock_commands(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserConfig),
     home: &Path,
 ) -> Result<bool, std::io::Error> {
     let mut safe_to_retire = true;
@@ -245,7 +245,7 @@ pub fn migrate_gtklock_lock_commands(
 /// Moves Genoa's known direct swayidle startup commands to the managed user
 /// services without changing unrelated user idle configuration.
 pub fn migrate_idle_service_commands(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserConfig),
     home: &Path,
 ) -> Result<(), std::io::Error> {
     for (relative_path, replacements) in IDLE_SERVICE_CONFIG_MIGRATIONS {
@@ -277,14 +277,17 @@ pub fn migrate_idle_service_commands(
 /// untouched: adding a second copy of a session command is worse than asking
 /// the owner to adopt the managed boundary deliberately.
 pub fn migrate_managed_compositor_config(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserConfig),
     home: &Path,
 ) -> Result<(), std::io::Error> {
     migrate_niri_managed_config(sys, home)?;
     migrate_sway_managed_config(sys, home)
 }
 
-fn migrate_niri_managed_config(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::io::Error> {
+fn migrate_niri_managed_config(
+    sys: &(impl SystemProbe + UserConfig),
+    home: &Path,
+) -> Result<(), std::io::Error> {
     let path = home.join(NIRI_CONFIG_PATH);
     if !sys.path_exists(&path) {
         return Ok(());
@@ -314,7 +317,10 @@ fn migrate_niri_managed_config(sys: &impl CmdExecutor, home: &Path) -> Result<()
     write_config_if_changed(sys, &path, &updated, "Niri")
 }
 
-fn migrate_sway_managed_config(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::io::Error> {
+fn migrate_sway_managed_config(
+    sys: &(impl SystemProbe + UserConfig),
+    home: &Path,
+) -> Result<(), std::io::Error> {
     let startup_path = home.join(SWAY_STARTUP_PATH);
     let keybinds_path = home.join(SWAY_KEYBINDS_PATH);
     let config_path = home.join(SWAY_CONFIG_PATH);
@@ -408,7 +414,7 @@ fn append_managed_include(contents: &mut String, include: &str, comment: &str) {
 }
 
 fn write_config_if_changed(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserConfig),
     path: &Path,
     contents: &str,
     label: &str,
@@ -468,7 +474,7 @@ fn normalize_sway_socket_environment_line(line: &str) -> String {
 /// already present in current Niri configs; this migration repairs older Niri
 /// files and brings Sway to feature parity.
 pub fn migrate_location_service_startup(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserConfig),
     home: &Path,
 ) -> Result<(), std::io::Error> {
     for (relative_path, datetime_startup, agent_startup) in LOCATION_STARTUP_MIGRATIONS {
@@ -535,7 +541,7 @@ fn has_active_command(contents: &str, command: &str) -> bool {
 /// Deletes only the retired gtklock configuration directory, after the caller
 /// has installed Genoa Lock and removed every active gtklock launch path.
 pub fn remove_retired_gtklock_config(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserConfig),
     home: &Path,
 ) -> Result<(), std::io::Error> {
     let config_dir = home.join(".config/gtklock");
@@ -552,7 +558,10 @@ fn has_active_gtklock_reference(contents: &str) -> bool {
     })
 }
 
-pub fn setup_librewolf(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::io::Error> {
+pub fn setup_librewolf(
+    sys: &(impl UserConfig + UserCommands),
+    home: &Path,
+) -> Result<(), std::io::Error> {
     println!("   🐺 Configuring LibreWolf for Human Beings...");
 
     let wolf_dir = home.join(".librewolf");
@@ -595,7 +604,7 @@ pub fn setup_librewolf(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::i
 }
 
 /// Sets GNOME Papers as the default PDF viewer for a fresh Genoa installation.
-pub fn setup_papers(sys: &impl CmdExecutor) {
+pub fn setup_papers(sys: &impl UserCommands) {
     println!("   📄 Setting GNOME Papers as the default PDF viewer...");
     for mime in ["application/pdf", "application/x-pdf"] {
         let _ = sys.run_cmd_ignore_err("xdg-mime", &["default", "org.gnome.Papers.desktop", mime]);
@@ -603,7 +612,7 @@ pub fn setup_papers(sys: &impl CmdExecutor) {
 }
 ///I templated my waybar configs to allow gitignore of my personalization.
 ///This unpacks them if they don't already exist.
-pub fn setup_waybar_configs(sys: &impl CmdExecutor, home: &Path) {
+pub fn setup_waybar_configs(sys: &(impl SystemProbe + UserConfig), home: &Path) {
     let waybar_dir = home.join(".config/waybar");
     let configs = vec!["swayConfig.jsonc", "niriConfig.jsonc"];
 
@@ -632,7 +641,7 @@ pub fn setup_waybar_configs(sys: &impl CmdExecutor, home: &Path) {
 }
 /// Generates the local `config.toml` and configures location services.
 pub fn setup_secrets_and_geoclue(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserConfig + UserCommands + RootFiles),
     home: &Path,
 ) -> Result<(), std::io::Error> {
     let config_dir = home.join(".config/rust-dotfiles");
@@ -690,7 +699,10 @@ pub fn setup_secrets_and_geoclue(
 
 /// Sets Genoa's automatic-timezone default once, then records the migration
 /// privately so later user choices are never overwritten by an update.
-fn configure_automatic_timezone(sys: &impl CmdExecutor, config_dir: &Path) {
+fn configure_automatic_timezone(
+    sys: &(impl SystemProbe + UserConfig + UserCommands),
+    config_dir: &Path,
+) {
     let marker = config_dir.join(AUTOMATIC_TIMEZONE_MIGRATION_MARKER);
     if sys.path_exists(&marker) {
         return;
@@ -736,7 +748,7 @@ fn configure_automatic_timezone(sys: &impl CmdExecutor, config_dir: &Path) {
 /// Removes the retired Finnhub key from the app-local watchlist while retaining
 /// the user's stocks, then repairs private file permissions when needed.
 fn migrate_local_finance_config(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserConfig),
     config_path: &Path,
 ) -> Result<(), std::io::Error> {
     if !sys.path_exists(config_path) {
@@ -801,7 +813,9 @@ fn migrate_config_document(doc: &mut toml_edit::DocumentMut) -> bool {
     modified
 }
 
-fn configure_geoclue_for_beacondb(sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
+fn configure_geoclue_for_beacondb(
+    sys: &(impl SystemProbe + RootFiles),
+) -> Result<(), std::io::Error> {
     println!("   🌍 Configuring Geoclue for BeaconDB...");
 
     let gc_path = Path::new(GEOCLUE_CONF_PATH);
@@ -976,7 +990,7 @@ fn upsert_enable_true(
 /// Builds custom Rust apps using native caching.
 /// If source files haven't changed, this takes milliseconds.
 pub fn build_custom_apps(
-    sys: &impl CmdExecutor,
+    sys: &impl UserCommands,
     home: &Path,
     repo_root: &Path,
 ) -> Result<(), std::io::Error> {
@@ -1079,7 +1093,7 @@ pub fn build_custom_apps(
 
 ///Walks through dotfiles in repo and symlinks them to home directory.
 pub fn link_dotfiles_and_copy_resources(
-    sys: &impl CmdExecutor,
+    sys: &(impl UserConfig + UserCommands),
     home: &Path,
     repo_root: &Path,
 ) -> Result<(), std::io::Error> {
@@ -1141,7 +1155,7 @@ pub fn link_dotfiles_and_copy_resources(
 ///
 /// Users are free to keep their own modules and commands. These replacements
 /// are deliberately limited to the exact legacy command values Genoa shipped.
-pub fn patch_waybar_known_genoa_commands(sys: &impl CmdExecutor, home: &Path) {
+pub fn patch_waybar_known_genoa_commands(sys: &(impl SystemProbe + UserConfig), home: &Path) {
     let modules_path = home.join(".config/waybar/ModulesCustom");
     let Ok(content) = sys.read_file_to_string(&modules_path) else {
         return;
@@ -1259,7 +1273,7 @@ fn update_sidebar_toggle_path(content: &str) -> Option<String> {
 
 /// Runs post-install hooks to set up themes and plugins.
 /// This ensures the user doesn't see "broken" visuals on first launch.
-pub fn finalize_setup(sys: &impl CmdExecutor, home: &Path) {
+pub fn finalize_setup(sys: &impl UserCommands, home: &Path) {
     println!(
         "\n{}",
         "✨ Finalizing Setup (Themes & Plugins)...".blue().bold()
@@ -1302,7 +1316,7 @@ pub fn finalize_setup(sys: &impl CmdExecutor, home: &Path) {
 
 /// Installs the Rust tooling and Tree-sitter parsers required by this Neovim configuration.
 /// Lazy.nvim is synchronized first so the `:TSInstall` command is available in headless Neovim.
-fn configure_neovim_health(sys: &impl CmdExecutor) {
+fn configure_neovim_health(sys: &impl UserCommands) {
     println!("   🦀 Installing Rust analyzer and Clippy...");
     if sys
         .run_cmd("rustup", &["component", "add", "rust-analyzer", "clippy"])

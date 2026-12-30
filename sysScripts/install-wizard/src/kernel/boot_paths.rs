@@ -1,13 +1,13 @@
 //! Only trust UKIs directly under EFI/Linux on a bootctl-discovered partition.
 //! The ESP can be root-only, and may be distinct from the XBOOTLDR partition.
-use crate::traits::CmdExecutor;
+use crate::traits::*;
 use std::io::{Error, Result};
 
-pub(super) fn preferred(sys: &impl CmdExecutor) -> Result<Option<String>> {
+pub(super) fn preferred(sys: &impl BootManager) -> Result<Option<String>> {
     discover(sys, "--print-boot-path")
 }
 
-fn discover(sys: &impl CmdExecutor, option: &str) -> Result<Option<String>> {
+fn discover(sys: &impl BootManager, option: &str) -> Result<Option<String>> {
     let Some(output) = sys.bootctl_probe(option)? else {
         return Ok(None);
     };
@@ -19,7 +19,7 @@ fn discover(sys: &impl CmdExecutor, option: &str) -> Result<Option<String>> {
     Ok(Some(root.to_owned()))
 }
 
-pub(super) fn roots(sys: &impl CmdExecutor) -> Result<Vec<String>> {
+pub(super) fn roots(sys: &(impl SystemProbe + BootManager)) -> Result<Vec<String>> {
     if !sys.command_exists("bootctl") {
         return Err(Error::other("UKI discovery requires /usr/bin/bootctl."));
     }
@@ -58,7 +58,7 @@ pub(super) fn validate_uki(path: &str, roots: &[String]) -> Result<()> {
 
 // Resolve as root to catch symlinked ancestors even on a private ESP.
 // Only initial LTS setup may need to create the EFI/Linux directory.
-pub(super) fn check_directory(sys: &impl CmdExecutor, dir: &str, may_create: bool) -> Result<()> {
+pub(super) fn check_directory(sys: &impl UserCommands, dir: &str, may_create: bool) -> Result<()> {
     let mode = if may_create { "-m" } else { "-e" };
     let canonical = sys.command_output("sudo", &["realpath", mode, "--", dir])?;
     if canonical.trim_end_matches('\n') != dir {

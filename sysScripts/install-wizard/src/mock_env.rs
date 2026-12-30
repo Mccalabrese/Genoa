@@ -1,4 +1,4 @@
-use crate::traits::{CmdExecutor, root_mode, root_path};
+use crate::traits::*;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::{Error, ErrorKind};
@@ -139,100 +139,9 @@ impl MockEnv {
     }
 }
 
-impl CmdExecutor for MockEnv {
-    fn run_cmd(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error> {
-        crate::live_env::command::build(cmd, args)?;
-        let command = (
-            cmd.to_string(),
-            args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-        );
-        self.cmd_log.borrow_mut().push(command.clone());
-        if self.failing_commands.borrow().contains(&command) {
-            return Err(std::io::Error::other(format!(
-                "Mocked command failed: {cmd} {args:?}"
-            )));
-        }
-        if cmd == "sudo"
-            && let ["rm", "-f", path] = args
-        {
-            self.symlink_paths.borrow_mut().remove(*path);
-            self.mock_files.borrow_mut().remove(*path);
-        }
-        if cmd == "sudo"
-            && args == ["mkinitcpio", "-P"]
-            && let Some((path, text)) = self.edit_during_rebuild.take()
-        {
-            self.mock_files.borrow_mut().insert(path, text);
-        }
-        Ok(())
-    }
-    fn command_output(&self, cmd: &str, args: &[&str]) -> Result<String, std::io::Error> {
-        crate::live_env::command::build(cmd, args)?;
-        let key = (
-            cmd.to_string(),
-            args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>(),
-        );
-        if self.failing_commands.borrow().contains(&key) {
-            return Err(std::io::ErrorKind::PermissionDenied.into());
-        }
-        self.command_outputs
-            .borrow()
-            .get(&key)
-            .cloned()
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("No mocked output for {cmd} {args:?}"),
-                )
-            })
-    }
-    fn bootctl_probe(&self, option: &str) -> std::io::Result<Option<String>> {
-        let key = ("sudo".into(), vec!["bootctl".into(), option.into()]);
-        if self.failing_commands.borrow().contains(&key) {
-            return Err(std::io::ErrorKind::PermissionDenied.into());
-        }
-        if let Some(output) = self.command_outputs.borrow().get(&key) {
-            Ok(Some(output.clone()))
-        } else if self.absent_bootctl.borrow().contains(option) {
-            Ok(None)
-        } else {
-            Err(Error::new(
-                ErrorKind::NotFound,
-                format!("Unconfigured bootctl probe {option}"),
-            ))
-        }
-    }
-    fn run_cmd_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error> {
-        crate::live_env::command::build(cmd, args)?;
-        self.cmd_log.borrow_mut().push((
-            cmd.to_string(),
-            args.iter().map(|s| s.to_string()).collect(),
-        ));
-        Ok(())
-    }
-    fn run_cmd_silently_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error> {
-        crate::live_env::command::build(cmd, args)?;
-        self.cmd_log.borrow_mut().push((
-            cmd.to_string(),
-            args.iter().map(|s| s.to_string()).collect(),
-        ));
-        Ok(())
-    }
-    fn run_cmd_in_dir(&self, dir: &Path, cmd: &str, args: &[&str]) -> std::io::Result<()> {
-        self.working_dirs.borrow_mut().push(dir.to_owned());
-        if !self.directory_present(dir)? {
-            return Err(ErrorKind::NotFound.into());
-        }
-        self.run_cmd(cmd, args)
-    }
+impl SystemProbe for MockEnv {
     fn command_exists(&self, cmd: &str) -> bool {
         self.available_commands.contains(cmd)
-    }
-    fn is_package_installed(&self, package: &str) -> std::io::Result<bool> {
-        self.package_probe("-Q", package)
-    }
-    fn dependency_satisfied(&self, dependency: &str) -> std::io::Result<bool> {
-        self.package_probe("-T", dependency)
     }
     fn read_file_to_string(&self, path: &std::path::Path) -> Result<String, std::io::Error> {
         String::from_utf8(self.read_file_bytes(path)?)
@@ -306,6 +215,73 @@ impl CmdExecutor for MockEnv {
             Ok(false)
         }
     }
+    fn list_dir_file_names(&self, path: &std::path::Path) -> Result<Vec<String>, std::io::Error> {
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| std::io::Error::other("Invalid directory path"))?;
+        let prefix = format!("{}/", path_str.trim_end_matches('/'));
+        if self.unreadable_files.contains(path_str) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        if !self.directory_present(path)? {
+            return Err(ErrorKind::NotFound.into());
+        }
+        let files = self.mock_files.borrow();
+        let mut names = Vec::new();
+
+        for key in files
+            .keys()
+            .chain(self.binary_files.borrow().keys())
+            .chain(self.mock_dirs.borrow().iter())
+            .chain(self.symlink_paths.borrow().keys())
+        {
+            if let Some(remainder) = key.strip_prefix(&prefix)
+                && let Some(name) = remainder.split('/').next()
+                && !name.is_empty()
+            {
+                names.push(name.to_string());
+            }
+        }
+
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
+    fn is_symlink(&self, path: &std::path::Path) -> bool {
+        path.to_str()
+            .map(|p| self.symlink_paths.borrow().contains_key(p))
+            .unwrap_or(false)
+    }
+    fn is_regular_file(&self, path: &std::path::Path) -> std::io::Result<bool> {
+        Ok(!self.is_symlink(path)
+            && path.to_str().is_some_and(|p| {
+                self.mock_files.borrow().contains_key(p)
+                    || self.binary_files.borrow().contains_key(p)
+            }))
+    }
+}
+
+impl UserConfig for MockEnv {
+    fn write_string_to_file(&self, path: &str, content: &str) -> Result<(), std::io::Error> {
+        self.binary_files.borrow_mut().remove(path);
+        self.mock_files
+            .borrow_mut()
+            .insert(path.to_string(), content.to_string());
+        Ok(())
+    }
+    fn write_private_string_to_file(
+        &self,
+        path: &std::path::Path,
+        content: &str,
+    ) -> Result<(), std::io::Error> {
+        let path = path
+            .to_str()
+            .ok_or_else(|| std::io::Error::other("Invalid private file path"))?;
+        self.write_string_to_file(path, content)?;
+        self.modes.borrow_mut().insert(path.into(), 0o600);
+        self.owners.borrow_mut().insert(path.into(), (1000, 1000));
+        Ok(())
+    }
     fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
         for dir in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
             if self.is_regular_file(dir)? || self.is_symlink(dir) {
@@ -363,26 +339,6 @@ impl CmdExecutor for MockEnv {
             .borrow()
             .get(name)
             .is_some_and(|mode| mode & 0o077 != 0))
-    }
-    fn write_string_to_file(&self, path: &str, content: &str) -> Result<(), std::io::Error> {
-        self.binary_files.borrow_mut().remove(path);
-        self.mock_files
-            .borrow_mut()
-            .insert(path.to_string(), content.to_string());
-        Ok(())
-    }
-    fn write_private_string_to_file(
-        &self,
-        path: &std::path::Path,
-        content: &str,
-    ) -> Result<(), std::io::Error> {
-        let path = path
-            .to_str()
-            .ok_or_else(|| std::io::Error::other("Invalid private file path"))?;
-        self.write_string_to_file(path, content)?;
-        self.modes.borrow_mut().insert(path.into(), 0o600);
-        self.owners.borrow_mut().insert(path.into(), (1000, 1000));
-        Ok(())
     }
     fn remove_dir_all(&self, path: &Path) -> std::io::Result<()> {
         if self.is_symlink(path) {
@@ -443,6 +399,90 @@ impl CmdExecutor for MockEnv {
             .collect();
         Ok(())
     }
+}
+
+impl UserCommands for MockEnv {
+    fn run_cmd(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error> {
+        crate::live_env::command::build(cmd, args)?;
+        let command = (
+            cmd.to_string(),
+            args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        );
+        self.cmd_log.borrow_mut().push(command.clone());
+        if self.failing_commands.borrow().contains(&command) {
+            return Err(std::io::Error::other(format!(
+                "Mocked command failed: {cmd} {args:?}"
+            )));
+        }
+        if cmd == "sudo"
+            && let ["rm", "-f", path] = args
+        {
+            self.symlink_paths.borrow_mut().remove(*path);
+            self.mock_files.borrow_mut().remove(*path);
+        }
+        if cmd == "sudo"
+            && args == ["mkinitcpio", "-P"]
+            && let Some((path, text)) = self.edit_during_rebuild.take()
+        {
+            self.mock_files.borrow_mut().insert(path, text);
+        }
+        Ok(())
+    }
+    fn command_output(&self, cmd: &str, args: &[&str]) -> Result<String, std::io::Error> {
+        crate::live_env::command::build(cmd, args)?;
+        let key = (
+            cmd.to_string(),
+            args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>(),
+        );
+        if self.failing_commands.borrow().contains(&key) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        self.command_outputs
+            .borrow()
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("No mocked output for {cmd} {args:?}"),
+                )
+            })
+    }
+    fn run_cmd_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error> {
+        crate::live_env::command::build(cmd, args)?;
+        self.cmd_log.borrow_mut().push((
+            cmd.to_string(),
+            args.iter().map(|s| s.to_string()).collect(),
+        ));
+        Ok(())
+    }
+    fn run_cmd_silently_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error> {
+        crate::live_env::command::build(cmd, args)?;
+        self.cmd_log.borrow_mut().push((
+            cmd.to_string(),
+            args.iter().map(|s| s.to_string()).collect(),
+        ));
+        Ok(())
+    }
+    fn run_cmd_in_dir(&self, dir: &Path, cmd: &str, args: &[&str]) -> std::io::Result<()> {
+        self.working_dirs.borrow_mut().push(dir.to_owned());
+        if !self.directory_present(dir)? {
+            return Err(ErrorKind::NotFound.into());
+        }
+        self.run_cmd(cmd, args)
+    }
+}
+
+impl PackageManager for MockEnv {
+    fn is_package_installed(&self, package: &str) -> std::io::Result<bool> {
+        self.package_probe("-Q", package)
+    }
+    fn dependency_satisfied(&self, dependency: &str) -> std::io::Result<bool> {
+        self.package_probe("-T", dependency)
+    }
+}
+
+impl RootFiles for MockEnv {
     fn install_string_to_root_file(
         &self,
         dest_path: &std::path::Path,
@@ -557,50 +597,6 @@ impl CmdExecutor for MockEnv {
         }
         Ok(())
     }
-    fn list_dir_file_names(&self, path: &std::path::Path) -> Result<Vec<String>, std::io::Error> {
-        let path_str = path
-            .to_str()
-            .ok_or_else(|| std::io::Error::other("Invalid directory path"))?;
-        let prefix = format!("{}/", path_str.trim_end_matches('/'));
-        if self.unreadable_files.contains(path_str) {
-            return Err(std::io::ErrorKind::PermissionDenied.into());
-        }
-        if !self.directory_present(path)? {
-            return Err(ErrorKind::NotFound.into());
-        }
-        let files = self.mock_files.borrow();
-        let mut names = Vec::new();
-
-        for key in files
-            .keys()
-            .chain(self.binary_files.borrow().keys())
-            .chain(self.mock_dirs.borrow().iter())
-            .chain(self.symlink_paths.borrow().keys())
-        {
-            if let Some(remainder) = key.strip_prefix(&prefix)
-                && let Some(name) = remainder.split('/').next()
-                && !name.is_empty()
-            {
-                names.push(name.to_string());
-            }
-        }
-
-        names.sort();
-        names.dedup();
-        Ok(names)
-    }
-    fn is_symlink(&self, path: &std::path::Path) -> bool {
-        path.to_str()
-            .map(|p| self.symlink_paths.borrow().contains_key(p))
-            .unwrap_or(false)
-    }
-    fn is_regular_file(&self, path: &std::path::Path) -> std::io::Result<bool> {
-        Ok(!self.is_symlink(path)
-            && path.to_str().is_some_and(|p| {
-                self.mock_files.borrow().contains_key(p)
-                    || self.binary_files.borrow().contains_key(p)
-            }))
-    }
     fn remove_root_regular_file(&self, path: &std::path::Path) -> std::io::Result<bool> {
         let path_str = root_path(path)?;
         if self.is_symlink(path) || self.path_is_dir(path) {
@@ -618,6 +614,31 @@ impl CmdExecutor for MockEnv {
         self.modes.borrow_mut().remove(path_str);
         self.owners.borrow_mut().remove(path_str);
         Ok(true)
+    }
+}
+
+impl SystemServices for MockEnv {
+    fn reboot(&self) -> std::io::Result<()> {
+        self.run_cmd("sudo", &["reboot"])
+    }
+}
+
+impl BootManager for MockEnv {
+    fn bootctl_probe(&self, option: &str) -> std::io::Result<Option<String>> {
+        let key = ("sudo".into(), vec!["bootctl".into(), option.into()]);
+        if self.failing_commands.borrow().contains(&key) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        if let Some(output) = self.command_outputs.borrow().get(&key) {
+            Ok(Some(output.clone()))
+        } else if self.absent_bootctl.borrow().contains(option) {
+            Ok(None)
+        } else {
+            Err(Error::new(
+                ErrorKind::NotFound,
+                format!("Unconfigured bootctl probe {option}"),
+            ))
+        }
     }
 }
 
