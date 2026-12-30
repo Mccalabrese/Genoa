@@ -175,7 +175,10 @@ impl Root {
                         )
                         .map_err(Error::from)?,
                     );
-                    if root_protocol::same_bytes(bytes.as_slice(), file)? {
+                    check_snapshot(Some(m), Some(&file.metadata()?))?;
+                    if root_protocol::same_bytes(bytes.as_slice(), &file)? {
+                        check_snapshot(Some(m), Some(&file.metadata()?))?;
+                        check_snapshot(Some(m), inspect(&dir, name, req.action)?.as_ref())?;
                         return Ok(false);
                     }
                 }
@@ -221,10 +224,7 @@ impl Root {
                 return Err(Error::other("Incomplete root stage"));
             }
             let current = inspect(dir, name, Action::Publish(mode))?;
-            let identity = |m: &Metadata| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec());
-            if current.as_ref().map(identity) != old.map(identity) {
-                return Err(Error::other("Root destination changed during publication"));
-            }
+            check_snapshot(old, current.as_ref())?;
             if old.is_some() {
                 fs::renameat(dir, stage.as_str(), dir, name)?;
             } else {
@@ -241,6 +241,28 @@ impl Root {
         }
         result
     }
+}
+
+fn check_snapshot(expected: Option<&Metadata>, current: Option<&Metadata>) -> Result<()> {
+    let identity = |m: &Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.mode(),
+            m.nlink(),
+            m.uid(),
+            m.gid(),
+            m.len(),
+            m.ctime(),
+            m.ctime_nsec(),
+            m.mtime(),
+            m.mtime_nsec(),
+        )
+    };
+    if expected.map(identity) != current.map(identity) {
+        return Err(Error::other("Destination changed during publication"));
+    }
+    Ok(())
 }
 
 fn inspect(dir: &File, name: &OsStr, action: Action) -> Result<Option<Metadata>> {

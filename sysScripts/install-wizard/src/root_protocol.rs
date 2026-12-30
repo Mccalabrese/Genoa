@@ -149,14 +149,27 @@ impl<'a> Request<'a> {
 
 /// Compare streams without buffering a second executable in memory.
 pub fn same_bytes(mut expected: impl Read, mut actual: impl Read) -> Result<bool> {
+    fn read(reader: &mut impl Read, buf: &mut [u8]) -> Result<usize> {
+        loop {
+            match reader.read(buf) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
+    }
     let mut a = [0; 16384];
     let mut b = [0; 16384];
     loop {
-        let n = expected.read(&mut a)?;
+        let n = read(&mut expected, &mut a)?;
         if n == 0 {
-            return Ok(actual.read(&mut b[..1])? == 0);
+            return Ok(read(&mut actual, &mut b[..1])? == 0);
         }
-        actual.read_exact(&mut b[..n])?;
+        if let Err(e) = actual.read_exact(&mut b[..n]) {
+            if e.kind() == ErrorKind::UnexpectedEof {
+                return Ok(false);
+            }
+            return Err(e);
+        }
         if a[..n] != b[..n] {
             return Ok(false);
         }
@@ -269,5 +282,31 @@ mod tests {
                 Err(Failure::Unconfirmed(_))
             ));
         }
+    }
+
+    #[test]
+    fn comparison_handles_short_reads_eof_and_interruptions_symmetrically() {
+        struct Choppy<'a>(&'a [u8], bool);
+        impl Read for Choppy<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                self.1 = !self.1;
+                if self.1 {
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                self.0.read(&mut buf[..1])
+            }
+        }
+        for (a, b, equal) in [
+            ("abc", "ab", false),
+            ("ab", "abc", false),
+            ("abc", "abc", true),
+            ("", "", true),
+        ] {
+            assert_eq!(
+                same_bytes(Choppy(a.as_bytes(), false), Choppy(b.as_bytes(), false)).unwrap(),
+                equal
+            );
+        }
+        assert!(!same_bytes("abc".as_bytes(), "ab".as_bytes()).unwrap());
     }
 }

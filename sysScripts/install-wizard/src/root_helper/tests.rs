@@ -197,3 +197,28 @@ fn publish_rejects_links_directories_and_special_files_and_repairs_mode() {
     assert_eq!(fs::metadata(file).unwrap().mode() & 0o7777, 0o644);
     assert!(!run().unwrap());
 }
+
+#[test]
+fn unchanged_bytes_cannot_hide_a_replaced_inode() {
+    struct Swap<'a>(&'a Path, &'a [u8]);
+    impl Read for Swap<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            if !self.1.is_empty() {
+                let replacement = self.0.with_extension("new");
+                fs::copy(self.0, &replacement)?;
+                fs::rename(replacement, self.0)?;
+            }
+            self.1.read(buf)
+        }
+    }
+    let (tmp, root) = fixture();
+    let req = Request::new(Action::Publish(0o644), Path::new("/etc/tlp.conf"), 3).unwrap();
+    fs::create_dir(tmp.path().join("etc")).unwrap();
+    let file = tmp.path().join("etc/tlp.conf");
+    root.execute(&req, &b"old"[..], File::sync_all).unwrap();
+    assert!(matches!(
+        root.execute(&req, Swap(&file, b"old"), File::sync_all),
+        Err(Failure::Rejected(_))
+    ));
+    assert_eq!(fs::read(file).unwrap(), b"old");
+}
