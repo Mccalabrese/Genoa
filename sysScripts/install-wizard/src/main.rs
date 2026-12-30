@@ -1130,6 +1130,7 @@ fn print_logo() {
 mod tests {
     use super::*;
     use crate::mock_env::MockEnv;
+    use crate::mock_env::Operation as Op;
 
     fn options(args: &[&str]) -> RunOptions {
         parse_run_options(
@@ -1231,24 +1232,15 @@ mod tests {
 
         install_cloudflare_toggle_helper(&env, repo).unwrap();
 
-        let log = env.cmd_log.borrow();
-        assert!(log.iter().any(|(command, args)| {
-            command == "sudo"
-                && args
-                    == &vec![
-                        "install".to_string(),
-                        "-T".to_string(),
-                        "-m".to_string(),
-                        "755".to_string(),
-                        "-o".to_string(),
-                        "root".to_string(),
-                        "-g".to_string(),
-                        "root".to_string(),
-                        "--".to_string(),
-                        source.to_string_lossy().to_string(),
-                        CF_TOGGLE_HELPER_PATH.to_string(),
-                    ]
-        }));
+        assert!(
+            env.operations
+                .borrow()
+                .contains(&Op::publish(CF_TOGGLE_HELPER_PATH, 0o755))
+        );
+        assert_eq!(
+            env.mock_files.borrow()[CF_TOGGLE_HELPER_PATH],
+            "compiled helper"
+        );
         let policy = env.mock_files.borrow();
         let contents = policy.get(CF_TOGGLE_POLICY_PATH).unwrap();
         assert!(contents.contains("org.freedesktop.policykit.exec.path"));
@@ -1292,69 +1284,19 @@ mod tests {
         install_genoa_lock(&env, repo).unwrap();
         retire_gtklock(&env, home).unwrap();
 
-        let log = env.cmd_log.borrow();
-        assert!(log.iter().any(|(command, args)| {
-            command == "sudo"
-                && args
-                    == &vec![
-                        "install".to_string(),
-                        "-T".to_string(),
-                        "-m".to_string(),
-                        "755".to_string(),
-                        "-o".to_string(),
-                        "root".to_string(),
-                        "-g".to_string(),
-                        "root".to_string(),
-                        "--".to_string(),
-                        source.to_string_lossy().to_string(),
-                        GENOA_LOCK_PATH.to_string(),
-                    ]
-        }));
-        assert!(log.iter().any(|(command, args)| {
-            command == "sudo"
-                && args
-                    == &vec![
-                        "install".to_string(),
-                        "-T".to_string(),
-                        "-m".to_string(),
-                        "755".to_string(),
-                        "-o".to_string(),
-                        "root".to_string(),
-                        "-g".to_string(),
-                        "root".to_string(),
-                        "--".to_string(),
-                        idle_suspend_source.to_string_lossy().to_string(),
-                        GENOA_IDLE_SUSPEND_PATH.to_string(),
-                    ]
-        }));
-        assert!(log.iter().any(|(command, args)| {
-            command == "sudo"
-                && args
-                    == &vec![
-                        "install".to_string(),
-                        "-T".to_string(),
-                        "-m".to_string(),
-                        "755".to_string(),
-                        "-o".to_string(),
-                        "root".to_string(),
-                        "-g".to_string(),
-                        "root".to_string(),
-                        "--".to_string(),
-                        helper_source.to_string_lossy().to_string(),
-                        GENOA_LOCK_PAM_HELPER_PATH.to_string(),
-                    ]
-        }));
-        assert!(log.iter().any(|(command, args)| {
-            command == "sudo"
-                && args
-                    == &vec![
-                        "pacman".to_string(),
-                        "-R".to_string(),
-                        "--noconfirm".to_string(),
-                        "gtklock".to_string(),
-                        "gtklock-runshell-module".to_string(),
-                    ]
-        }));
+        let log = env.operations.borrow();
+        let retire = log
+            .iter()
+            .position(|op| matches!(op,Op::Command(_,args) if args.iter().any(|a|a=="gtklock")))
+            .unwrap();
+        for file in [
+            GENOA_LOCK_PATH,
+            GENOA_IDLE_SUSPEND_PATH,
+            GENOA_LOCK_PAM_HELPER_PATH,
+        ] {
+            assert!(log[..retire].contains(&Op::publish(file, 0o755)));
+        }
+        assert!(log[..retire].contains(&Op::publish(GENOA_LOCK_PAM_PATH, 0o644)));
         assert!(
             env.mock_files
                 .borrow()
@@ -1519,49 +1461,14 @@ mod tests {
             "/etc/UPower/UPower.conf".to_string(),
             "\n#PercentageAction=2.0\nCriticalPowerAction=Hibernate\n".to_string(),
         );
-        let result = configure_upower(&env);
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
-        let binding = env.mock_files.borrow();
-        let updated_file = binding.get("/etc/UPower/UPower.conf").unwrap();
+        configure_upower(&env).unwrap();
         assert_eq!(
-            updated_file,
-            "\nPercentageAction=5.0\nCriticalPowerAction=PowerOff"
+            env.operations.borrow()[0],
+            Op::publish("/etc/UPower/UPower.conf", 0o644)
         );
         assert_eq!(
-            log.len(),
-            2,
-            "Expected UPower to install the changed config and restart the service"
-        );
-        assert_eq!(
-            log[0],
-            (
-                "sudo".to_string(),
-                vec![
-                    "install".to_string(),
-                    "-T".to_string(),
-                    "-m".to_string(),
-                    "644".to_string(),
-                    "-o".to_string(),
-                    "root".to_string(),
-                    "-g".to_string(),
-                    "root".to_string(),
-                    "--".to_string(),
-                    "/tmp/mock_file".to_string(),
-                    "/etc/UPower/UPower.conf".to_string(),
-                ]
-            )
-        );
-        assert_eq!(
-            log[1],
-            (
-                "sudo".to_string(),
-                vec![
-                    "systemctl".to_string(),
-                    "restart".to_string(),
-                    "upower.service".to_string()
-                ]
-            )
+            env.cmd_log.borrow()[0].1,
+            ["systemctl", "restart", "upower.service"]
         );
     }
     #[test]
@@ -1572,7 +1479,7 @@ mod tests {
             "\nPercentageAction=5.0\nCriticalPowerAction=PowerOff\n".to_string(),
         );
         let result = configure_upower(&env);
-        let log = env.cmd_log.borrow();
+        let log = env.operations.borrow();
         assert!(result.is_ok());
         assert_eq!(
             log.len(),

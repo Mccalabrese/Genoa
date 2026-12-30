@@ -29,9 +29,33 @@ fn move_entries<T>(entries: &mut HashMap<String, T>, from: &Path, to: &Path) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Operation {
+    PublishRootFile {
+        destination: std::path::PathBuf,
+        mode: u32,
+    },
+    CreateRootDirectory(std::path::PathBuf),
+    RemoveRootFile(std::path::PathBuf),
+    RemoveRootSymlink(std::path::PathBuf),
+    RebuildAll,
+    Command(String, Vec<String>),
+}
+
+impl Operation {
+    pub fn publish(dest: impl Into<std::path::PathBuf>, mode: u32) -> Self {
+        Self::PublishRootFile {
+            destination: dest.into(),
+            mode,
+        }
+    }
+}
+
 #[allow(dead_code)]
 #[derive(Default)]
 pub struct MockEnv {
+    pub operations: RefCell<Vec<Operation>>,
+    failures: RefCell<HashSet<Operation>>,
     pub binary_files: RefCell<HashMap<String, Vec<u8>>>,
     pub modes: RefCell<HashMap<String, u32>>,
     pub owners: RefCell<HashMap<String, (u32, u32)>>,
@@ -51,6 +75,18 @@ pub struct MockEnv {
 }
 
 impl MockEnv {
+    pub fn fail_next(&self, op: Operation) {
+        self.failures.borrow_mut().insert(op);
+    }
+    fn record(&self, op: Operation) -> std::io::Result<()> {
+        let fail = self.failures.borrow_mut().remove(&op);
+        self.operations.borrow_mut().push(op);
+        if fail {
+            return Err(Error::other("Injected operation failure"));
+        }
+        Ok(())
+    }
+
     fn package_probe(&self, option: &str, target: &str) -> std::io::Result<bool> {
         let key = (
             "pacman".into(),
@@ -408,6 +444,13 @@ impl UserCommands for MockEnv {
             cmd.to_string(),
             args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
         );
+        self.record(match (cmd, args) {
+            ("sudo", ["mkinitcpio", "-P"]) => Operation::RebuildAll,
+            ("sudo", ["rm", "-f", "/etc/tlp.conf"]) => {
+                Operation::RemoveRootSymlink("/etc/tlp.conf".into())
+            }
+            _ => Operation::Command(command.0.clone(), command.1.clone()),
+        })?;
         self.cmd_log.borrow_mut().push(command.clone());
         if self.failing_commands.borrow().contains(&command) {
             return Err(std::io::Error::other(format!(
@@ -449,19 +492,11 @@ impl UserCommands for MockEnv {
             })
     }
     fn run_cmd_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error> {
-        crate::live_env::command::build(cmd, args)?;
-        self.cmd_log.borrow_mut().push((
-            cmd.to_string(),
-            args.iter().map(|s| s.to_string()).collect(),
-        ));
+        let _ = self.run_cmd(cmd, args);
         Ok(())
     }
     fn run_cmd_silently_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error> {
-        crate::live_env::command::build(cmd, args)?;
-        self.cmd_log.borrow_mut().push((
-            cmd.to_string(),
-            args.iter().map(|s| s.to_string()).collect(),
-        ));
+        let _ = self.run_cmd(cmd, args);
         Ok(())
     }
     fn run_cmd_in_dir(&self, dir: &Path, cmd: &str, args: &[&str]) -> std::io::Result<()> {
@@ -505,22 +540,7 @@ impl RootFiles for MockEnv {
         {
             return Ok(false);
         }
-        self.run_cmd(
-            "sudo",
-            &[
-                "install",
-                "-T",
-                "-m",
-                mode,
-                "-o",
-                "root",
-                "-g",
-                "root",
-                "--",
-                "/tmp/mock_file",
-                path_str,
-            ],
-        )?;
+        self.record(Operation::publish(dest_path, bits))?;
         self.write_string_to_file(path_str, content)?;
         self.owners.borrow_mut().insert(path_str.into(), (0, 0));
         self.modes.borrow_mut().insert(path_str.into(), bits);
@@ -541,22 +561,7 @@ impl RootFiles for MockEnv {
         if self.is_symlink(dest_path) || self.path_is_dir(dest_path) {
             return Err(ErrorKind::InvalidInput.into());
         }
-        self.run_cmd(
-            "sudo",
-            &[
-                "install",
-                "-T",
-                "-m",
-                mode,
-                "-o",
-                "root",
-                "-g",
-                "root",
-                "--",
-                key(source_path)?,
-                dest,
-            ],
-        )?;
+        self.record(Operation::publish(dest_path, bits))?;
         self.owners.borrow_mut().insert(dest.into(), (0, 0));
         self.modes.borrow_mut().insert(dest.into(), bits);
         match String::from_utf8(bytes) {
@@ -571,21 +576,7 @@ impl RootFiles for MockEnv {
         Ok(())
     }
     fn create_root_dir_all(&self, path: &Path) -> std::io::Result<()> {
-        self.run_cmd(
-            "sudo",
-            &[
-                "install",
-                "-d",
-                "-m",
-                "755",
-                "-o",
-                "root",
-                "-g",
-                "root",
-                "--",
-                root_path(path)?,
-            ],
-        )?;
+        self.record(Operation::CreateRootDirectory(root_path(path)?.into()))?;
         let changed: Vec<_> = path
             .ancestors()
             .filter(|dir| *dir == path || !self.path_exists(dir))
@@ -608,7 +599,7 @@ impl RootFiles for MockEnv {
         if !self.is_regular_file(path)? {
             return Ok(false);
         }
-        self.run_cmd("sudo", &["rm", "--", path_str])?;
+        self.record(Operation::RemoveRootFile(path.into()))?;
         self.mock_files.borrow_mut().remove(path_str);
         self.binary_files.borrow_mut().remove(path_str);
         self.modes.borrow_mut().remove(path_str);
@@ -662,7 +653,7 @@ mod tests {
             let error = env.remove_root_regular_file(Path::new(path)).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         }
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
 
         let file = Path::new("/file");
         assert!(env.remove_root_regular_file(file).unwrap());
@@ -671,7 +662,7 @@ mod tests {
             .remove_root_regular_file(Path::new("/link"))
             .unwrap_err();
         assert_eq!(dangling.kind(), std::io::ErrorKind::InvalidInput);
-        assert_eq!(env.cmd_log.borrow().len(), 1);
+        assert_eq!(env.operations.borrow().len(), 1);
     }
     #[test]
     fn rename_moves_files_and_directory_contents_without_double_borrowing() {

@@ -119,7 +119,7 @@ mod tests {
             retire_signing_hook(&env).unwrap();
             retire_signing_hook(&env).unwrap();
             assert!(!env.path_exists(Path::new(SBCTL_HOOK_PATH)));
-            assert_eq!(env.cmd_log.borrow().len(), 1);
+            assert_eq!(env.operations.borrow().len(), 1);
         }
     }
 
@@ -132,7 +132,7 @@ mod tests {
             std::io::ErrorKind::PermissionDenied
         );
         assert!(env.path_exists(Path::new(SBCTL_HOOK_PATH)));
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
@@ -148,17 +148,17 @@ mod tests {
                 .borrow_mut()
                 .insert(path.into(), "/dev/null".into());
             retire_signing_hook(&env).unwrap();
-            assert!(env.cmd_log.borrow().is_empty());
+            assert!(env.operations.borrow().is_empty());
         }
         for path in [POST, PACMAN] {
             let env = fixture();
             env.mock_files.borrow_mut().remove(path);
             retire_signing_hook(&env).unwrap();
-            assert!(env.cmd_log.borrow().is_empty());
+            assert!(env.operations.borrow().is_empty());
         }
         let mut env = fixture();
         env.available_commands.clear();
         retire_signing_hook(&env).unwrap();
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 }

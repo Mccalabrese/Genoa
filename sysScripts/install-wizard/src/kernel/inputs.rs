@@ -309,7 +309,7 @@ mod tests {
             assert!(!manages_boot(&env), "{name:?}");
             assert!(crate::kernel::prepare_lts_uki(&env).unwrap().is_none());
         }
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
@@ -344,7 +344,7 @@ mod tests {
             assert!(!manages_boot(&env));
             assert!(crate::kernel::prepare_lts_uki(&env).unwrap().is_none());
             assert!(crate::kernel::rebuild_all(&env).is_err());
-            assert!(env.cmd_log.borrow().is_empty());
+            assert!(env.operations.borrow().is_empty());
             env.failing_commands.borrow_mut().clear();
         }
     }
@@ -374,7 +374,7 @@ mod tests {
             crate::session::configure_quiet_boot(&env).unwrap();
             assert!(crate::kernel::rebuild_all(&env).is_err(), "{output}");
             assert_eq!(env.mock_files.borrow()[CMDLINE], "rw\n");
-            assert!(env.cmd_log.borrow().is_empty(), "{output}");
+            assert!(env.operations.borrow().is_empty(), "{output}");
         }
     }
 
@@ -531,7 +531,7 @@ mod tests {
             assert!(!uses_mkinitcpio(&env));
             assert!(crate::kernel::prepare_lts_uki(&env).unwrap().is_none());
             assert!(crate::kernel::rebuild_all(&env).is_err());
-            assert!(env.cmd_log.borrow().is_empty());
+            assert!(env.operations.borrow().is_empty());
         }
         let env = MockEnv::with_uki();
         env.symlink_paths.borrow_mut().insert(

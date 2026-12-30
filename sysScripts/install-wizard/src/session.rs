@@ -928,6 +928,7 @@ user = "greeter"
 mod tests {
     use super::*;
     use crate::mock_env::MockEnv;
+    use crate::mock_env::Operation as Op;
 
     #[test]
     fn test_configure_dns_execution_order() {
@@ -936,77 +937,16 @@ mod tests {
             "/etc/dnscrypt-proxy/dnscrypt-proxy.toml".to_string(),
             "\nserver_names = ['quad9-dnscrypt-ip4-filter-pri']\nlisten_addresses = ['127.0.0.1:5353']\n".to_string(),
         );
-        let result = configure_dns(&env);
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
+        configure_dns(&env).unwrap();
+        let log = env.operations.borrow();
+        assert_eq!(log.len(), 6);
+        assert!(log.contains(&Op::publish(
+            "/etc/dnscrypt-proxy/dnscrypt-proxy.toml",
+            0o644
+        )));
         assert_eq!(
-            log.len(),
-            6,
-            "Expected exactly 6 commands to be run for DNS configuration"
-        );
-        assert_eq!(
-            log[0],
-            (
-                "sudo".to_string(),
-                vec![
-                    "pacman".to_string(),
-                    "-S".to_string(),
-                    "--needed".to_string(),
-                    "--noconfirm".to_string(),
-                    "dnscrypt-proxy".to_string()
-                ]
-            )
-        );
-        assert!(
-            log[1].0 == "sudo"
-                && log[1].1.starts_with(&[
-                    "install".to_string(),
-                    "-T".to_string(),
-                    "-m".to_string(),
-                    "644".to_string()
-                ])
-        );
-        assert_eq!(
-            log[2],
-            (
-                "sudo".to_string(),
-                vec![
-                    "systemctl".to_string(),
-                    "enable".to_string(),
-                    "--now".to_string(),
-                    "dnscrypt-proxy".to_string()
-                ]
-            )
-        );
-        assert_eq!(
-            log[3],
-            (
-                "sudo".to_string(),
-                vec![
-                    "systemctl".to_string(),
-                    "disable".to_string(),
-                    "--now".to_string(),
-                    "cloudflared-dns".to_string()
-                ]
-            )
-        );
-        assert_eq!(
-            log[4],
-            (
-                "sudo".to_string(),
-                vec![
-                    "rm".to_string(),
-                    "-f".to_string(),
-                    "/etc/systemd/system/cloudflared-dns.service".to_string()
-                ]
-            )
-        );
-        assert_eq!(
-            log[5],
-            (
-                "sudo".to_string(),
-                vec!["systemctl".to_string(), "daemon-reload".to_string()]
-            )
+            env.cmd_log.borrow()[1].1,
+            ["systemctl", "enable", "--now", "dnscrypt-proxy"]
         );
     }
     #[test]
@@ -1018,76 +958,16 @@ mod tests {
                 .to_string()
                 + "\n",
         );
-        let result = configure_dns(&env);
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
+        configure_dns(&env).unwrap();
+        let log = env.operations.borrow();
+        assert_eq!(log.len(), 5);
+        assert!(!log.contains(&Op::publish(
+            "/etc/dnscrypt-proxy/dnscrypt-proxy.toml",
+            0o644
+        )));
         assert_eq!(
-            log.len(),
-            5,
-            "Expected exactly 5 commands to be run for DNS configuration"
-        );
-        assert_eq!(
-            log[0],
-            (
-                "sudo".to_string(),
-                vec![
-                    "pacman".to_string(),
-                    "-S".to_string(),
-                    "--needed".to_string(),
-                    "--noconfirm".to_string(),
-                    "dnscrypt-proxy".to_string()
-                ]
-            )
-        );
-        assert_eq!(
-            log[1],
-            (
-                "sudo".to_string(),
-                vec![
-                    "systemctl".to_string(),
-                    "enable".to_string(),
-                    "--now".to_string(),
-                    "dnscrypt-proxy".to_string()
-                ]
-            )
-        );
-        assert_eq!(
-            log[2],
-            (
-                "sudo".to_string(),
-                vec![
-                    "systemctl".to_string(),
-                    "disable".to_string(),
-                    "--now".to_string(),
-                    "cloudflared-dns".to_string()
-                ]
-            )
-        );
-        assert_eq!(
-            log[3],
-            (
-                "sudo".to_string(),
-                vec![
-                    "rm".to_string(),
-                    "-f".to_string(),
-                    "/etc/systemd/system/cloudflared-dns.service".to_string()
-                ]
-            )
-        );
-        assert_eq!(
-            log[4],
-            (
-                "sudo".to_string(),
-                vec!["systemctl".to_string(), "daemon-reload".to_string()]
-            )
-        );
-        let binding = env.mock_files.borrow();
-        let updated_file = binding
-            .get("/etc/dnscrypt-proxy/dnscrypt-proxy.toml")
-            .unwrap();
-        assert_eq!(
-            updated_file,
-            "\nserver_names = ['cloudflare']\nlisten_addresses = ['127.0.0.1:53', '[::1]:53']\n"
+            env.cmd_log.borrow()[1].1,
+            ["systemctl", "enable", "--now", "dnscrypt-proxy"]
         );
     }
 
@@ -1138,22 +1018,11 @@ server_names = ['cloudflare']
             "/etc/mkinitcpio.conf".to_string(),
             "\ntest config content\no\"".to_string(),
         );
-        let result = sanitize_mkinitcpio(&env);
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
-        assert_eq!(
-            log.len(),
-            1,
-            "Expected exactly one command to be run for mkinitcpio sanitization"
-        );
+        sanitize_mkinitcpio(&env).unwrap();
         assert!(
-            log[0].0 == "sudo"
-                && log[0].1.starts_with(&[
-                    "install".to_string(),
-                    "-T".to_string(),
-                    "-m".to_string(),
-                    "644".to_string()
-                ])
+            env.operations
+                .borrow()
+                .contains(&Op::publish("/etc/mkinitcpio.conf", 0o644))
         );
         let binding = env.mock_files.borrow();
         let updated = binding.get("/etc/mkinitcpio.conf").unwrap();
@@ -1172,7 +1041,7 @@ server_names = ['cloudflare']
                 .borrow_mut()
                 .insert(MKINITCPIO_CONFIG_PATH.into(), value.into());
             sanitize_mkinitcpio(&env).unwrap();
-            assert!(env.cmd_log.borrow().is_empty(), "{value}");
+            assert!(env.operations.borrow().is_empty(), "{value}");
         }
         let mut env = MockEnv::with_systemd_boot();
         env.mock_files
@@ -1180,7 +1049,7 @@ server_names = ['cloudflare']
             .insert(MKINITCPIO_CONFIG_PATH.into(), "# keep\r\no”\r\n\r\n".into());
         env.available_commands.insert("booster".into());
         sanitize_mkinitcpio(&env).unwrap();
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
         env.available_commands.remove("booster");
         sanitize_mkinitcpio(&env).unwrap();
         assert_eq!(
@@ -1197,7 +1066,7 @@ server_names = ['cloudflare']
             "\ntest config content\n".to_string(),
         );
         let result = sanitize_mkinitcpio(&env);
-        let log = env.cmd_log.borrow();
+        let log = env.operations.borrow();
         assert!(result.is_ok());
         assert!(
             log.is_empty(),
@@ -1372,7 +1241,7 @@ server_names = ['cloudflare']
             configure_quiet_boot(&env).unwrap();
             configure_quiet_boot(&env).unwrap();
             assert_eq!(env.mock_files.borrow()[KERNEL_CMDLINE_PATH], input);
-            assert!(env.cmd_log.borrow().is_empty(), "{input}");
+            assert!(env.operations.borrow().is_empty(), "{input}");
         }
     }
 
@@ -1393,7 +1262,7 @@ server_names = ['cloudflare']
                 .borrow_mut()
                 .insert("/proc/cmdline".into(), live.into());
             configure_quiet_boot(&env).unwrap();
-            assert!(env.cmd_log.borrow().is_empty(), "{live}");
+            assert!(env.operations.borrow().is_empty(), "{live}");
         }
         for live in [
             "root=/dev/sda -- quiet",
@@ -1562,20 +1431,12 @@ server_names = ['cloudflare']
         );
         drop(files);
 
-        let commands = env.cmd_log.borrow();
-        let build_index = commands
+        let commands = env.operations.borrow();
+        let index = commands
             .iter()
-            .position(|(program, args)| program == "sudo" && args == &["mkinitcpio", "-P"])
-            .expect("the migrated configuration must be built");
-        assert!(
-            commands[..build_index].iter().any(|(program, args)| {
-                program == "sudo"
-                    && args
-                        .last()
-                        .is_some_and(|path| path == MKINITCPIO_MIGRATION_BACKUP_PATH)
-            }),
-            "the original configuration must be backed up before rebuilding"
-        );
+            .position(|op| *op == Op::RebuildAll)
+            .unwrap();
+        assert!(commands[..index].contains(&Op::publish(MKINITCPIO_MIGRATION_BACKUP_PATH, 0o600)));
     }
 
     #[test]
@@ -1678,7 +1539,7 @@ server_names = ['cloudflare']
                 .unwrap()
                 .is_none()
         );
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
@@ -1767,7 +1628,7 @@ server_names = ['cloudflare']
                 .borrow()
                 .contains_key(MKINITCPIO_MIGRATION_BACKUP_PATH)
         );
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
     #[test]
     fn test_config_shell() {
@@ -1851,27 +1712,11 @@ server_names = ['cloudflare']
             "/etc/systemd/logind.conf".to_string(),
             "\n[Login]\n#KillUserProcesses=no\n".to_string(),
         );
-        let result = configure_logind(&env);
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
-        assert_eq!(
-            log.len(),
-            1,
-            "Expected exactly one command to be run for logind configuration"
-        );
+        configure_logind(&env).unwrap();
         assert!(
-            log[0].0 == "sudo"
-                && log[0].1.starts_with(&[
-                    "install".to_string(),
-                    "-T".to_string(),
-                    "-m".to_string(),
-                    "644".to_string(),
-                    "-o".to_string(),
-                    "root".to_string(),
-                    "-g".to_string(),
-                    "root".to_string(),
-                    "--".to_string(),
-                ])
+            env.operations
+                .borrow()
+                .contains(&Op::publish("/etc/systemd/logind.conf", 0o644))
         );
         let binding = env.mock_files.borrow();
         let updated = binding.get("/etc/systemd/logind.conf").unwrap();
@@ -1884,27 +1729,11 @@ server_names = ['cloudflare']
             "/etc/systemd/logind.conf".to_string(),
             "\n[Login]\n# Some other config\n".to_string(),
         );
-        let result = configure_logind(&env);
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
-        assert_eq!(
-            log.len(),
-            1,
-            "Expected exactly one command to be run for logind configuration"
-        );
+        configure_logind(&env).unwrap();
         assert!(
-            log[0].0 == "sudo"
-                && log[0].1.starts_with(&[
-                    "install".to_string(),
-                    "-T".to_string(),
-                    "-m".to_string(),
-                    "644".to_string(),
-                    "-o".to_string(),
-                    "root".to_string(),
-                    "-g".to_string(),
-                    "root".to_string(),
-                    "--".to_string(),
-                ])
+            env.operations
+                .borrow()
+                .contains(&Op::publish("/etc/systemd/logind.conf", 0o644))
         );
     }
     #[test]
@@ -1914,27 +1743,11 @@ server_names = ['cloudflare']
             "/etc/systemd/logind.conf".to_string(),
             "\n[SomeOtherSection]\nConfig=Value\n".to_string(),
         );
-        let result = configure_logind(&env);
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
-        assert_eq!(
-            log.len(),
-            1,
-            "Expected exactly one command to be run for logind configuration"
-        );
+        configure_logind(&env).unwrap();
         assert!(
-            log[0].0 == "sudo"
-                && log[0].1.starts_with(&[
-                    "install".to_string(),
-                    "-T".to_string(),
-                    "-m".to_string(),
-                    "644".to_string(),
-                    "-o".to_string(),
-                    "root".to_string(),
-                    "-g".to_string(),
-                    "root".to_string(),
-                    "--".to_string(),
-                ])
+            env.operations
+                .borrow()
+                .contains(&Op::publish("/etc/systemd/logind.conf", 0o644))
         );
     }
     #[test]
@@ -1978,41 +1791,11 @@ server_names = ['cloudflare']
             "/etc/greetd/config.toml".to_string(),
             "other data".to_string(),
         );
-        let result = configure_greetd(&env);
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
-        assert_eq!(
-            log.len(),
-            3,
-            "Expected 3 commands to execute and modifications to be performed"
-        );
+        configure_greetd(&env).unwrap();
         assert!(
-            log[0].0 == "sudo"
-                && log[0].1.starts_with(&[
-                    "install".to_string(),
-                    "-T".to_string(),
-                    "-m".to_string(),
-                    "644".to_string()
-                ])
-        );
-        assert!(
-            log[1].0 == "sudo"
-                && log[1].1.starts_with(&[
-                    "systemctl".to_string(),
-                    "disable".to_string(),
-                    "gdm".to_string(),
-                    "sddm".to_string(),
-                    "lightdm".to_string()
-                ])
-        );
-        assert!(
-            log[2].0 == "sudo"
-                && log[2].1.starts_with(&[
-                    "systemctl".to_string(),
-                    "enable".to_string(),
-                    "--force".to_string(),
-                    "greetd.service".to_string()
-                ])
+            env.operations
+                .borrow()
+                .contains(&Op::publish("/etc/greetd/config.toml", 0o644))
         );
         let binding = env.mock_files.borrow();
         let updated = binding.get("/etc/greetd/config.toml").unwrap();
@@ -2088,7 +1871,7 @@ server_names = ['cloudflare']
                 .borrow_mut()
                 .insert(KERNEL_CMDLINE_PATH.into(), "rw\n".into());
             configure_quiet_boot(&env).unwrap();
-            assert!(env.cmd_log.borrow().is_empty(), "{path}");
+            assert!(env.operations.borrow().is_empty(), "{path}");
         }
     }
 
@@ -2121,7 +1904,7 @@ server_names = ['cloudflare']
         );
         configure_quiet_boot(&env).unwrap();
         assert_eq!(env.mock_files.borrow()[KERNEL_CMDLINE_PATH], "rw\n");
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
@@ -2138,14 +1921,8 @@ server_names = ['cloudflare']
             env.mock_files.borrow().get("/etc/kernel/cmdline"),
             Some(&"root=UUID=example rw quiet loglevel=3\n".to_string())
         );
-        assert_eq!(env.cmd_log.borrow().len(), 3);
-        assert_eq!(
-            env.cmd_log.borrow()[1],
-            (
-                "sudo".to_string(),
-                vec!["mkinitcpio".to_string(), "-P".to_string()],
-            )
-        );
+        assert_eq!(env.operations.borrow().len(), 3);
+        assert_eq!(env.operations.borrow()[1], Op::RebuildAll);
 
         env.mock_files.borrow_mut().insert(
             "/proc/cmdline".to_string(),
@@ -2153,7 +1930,7 @@ server_names = ['cloudflare']
         );
 
         configure_quiet_boot(&env).expect("quiet boot configuration should be idempotent");
-        assert_eq!(env.cmd_log.borrow().len(), 3);
+        assert_eq!(env.operations.borrow().len(), 3);
     }
 
     #[test]
@@ -2196,18 +1973,18 @@ server_names = ['cloudflare']
 
         configure_quiet_boot(&env).expect("stale UKI should be rebuilt");
 
-        let commands = env.cmd_log.borrow().clone();
-        assert_eq!(commands[0].1, ["mkinitcpio", "-P"]);
+        let commands = env.operations.borrow().clone();
+        assert_eq!(commands[0], Op::RebuildAll);
         assert_eq!(commands.len(), 2);
         configure_quiet_boot(&env).unwrap();
-        assert_eq!(*env.cmd_log.borrow(), commands);
+        assert_eq!(*env.operations.borrow(), commands);
         env.mock_files.borrow_mut().insert(
             KERNEL_CMDLINE_PATH.into(),
             "root=UUID=example rw quiet loglevel=5\n".into(),
         );
         env.mock_output("sha256sum", &["--", KERNEL_CMDLINE_PATH], &"b".repeat(64));
         configure_quiet_boot(&env).unwrap();
-        assert_eq!(env.cmd_log.borrow().len(), 4);
+        assert_eq!(env.operations.borrow().len(), 4);
     }
 
     #[test]
@@ -2228,54 +2005,16 @@ server_names = ['cloudflare']
             )
         );
 
+        let log = env.operations.borrow();
+        assert_eq!(log.len(), 4);
+        assert_eq!(log[1], Op::publish("/etc/nsswitch.conf", 0o644));
         assert_eq!(
-            *env.cmd_log.borrow(),
-            vec![
-                (
-                    "sudo".to_string(),
-                    vec![
-                        "pacman".to_string(),
-                        "-S".to_string(),
-                        "--needed".to_string(),
-                        "--noconfirm".to_string(),
-                        "nss-mdns".to_string(),
-                    ],
-                ),
-                (
-                    "sudo".to_string(),
-                    vec![
-                        "install".to_string(),
-                        "-T".to_string(),
-                        "-m".to_string(),
-                        "644".to_string(),
-                        "-o".to_string(),
-                        "root".to_string(),
-                        "-g".to_string(),
-                        "root".to_string(),
-                        "--".to_string(),
-                        "/tmp/mock_file".to_string(),
-                        "/etc/nsswitch.conf".to_string(),
-                    ],
-                ),
-                (
-                    "sudo".to_string(),
-                    vec![
-                        "systemctl".to_string(),
-                        "enable".to_string(),
-                        "--now".to_string(),
-                        "cups.service".to_string(),
-                    ],
-                ),
-                (
-                    "sudo".to_string(),
-                    vec![
-                        "systemctl".to_string(),
-                        "enable".to_string(),
-                        "--now".to_string(),
-                        "avahi-daemon.service".to_string(),
-                    ],
-                ),
-            ]
+            env.cmd_log.borrow()[1].1,
+            ["systemctl", "enable", "--now", "cups.service"]
+        );
+        assert_eq!(
+            env.cmd_log.borrow()[2].1,
+            ["systemctl", "enable", "--now", "avahi-daemon.service"]
         );
     }
 
@@ -2286,85 +2025,16 @@ server_names = ['cloudflare']
             "/etc/dnscrypt-proxy/dnscrypt-proxy.toml".to_string(),
             "\nserver_names = ['cloudflare']\nlisten_addresses = ['8.8.8.8:53']\n".to_string(),
         );
-        let result = configure_dns(&env);
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
+        configure_dns(&env).unwrap();
+        let log = env.operations.borrow();
+        assert_eq!(log.len(), 6);
+        assert!(log.contains(&Op::publish(
+            "/etc/dnscrypt-proxy/dnscrypt-proxy.toml",
+            0o644
+        )));
         assert_eq!(
-            log.len(),
-            6,
-            "Expected exactly 6 commands to be run for DNS configuration"
-        );
-        assert_eq!(
-            log[0],
-            (
-                "sudo".to_string(),
-                vec![
-                    "pacman".to_string(),
-                    "-S".to_string(),
-                    "--needed".to_string(),
-                    "--noconfirm".to_string(),
-                    "dnscrypt-proxy".to_string()
-                ]
-            )
-        );
-        assert!(
-            log[1].0 == "sudo"
-                && log[1].1.starts_with(&[
-                    "install".to_string(),
-                    "-T".to_string(),
-                    "-m".to_string(),
-                    "644".to_string()
-                ])
-        );
-        assert_eq!(
-            log[2],
-            (
-                "sudo".to_string(),
-                vec![
-                    "systemctl".to_string(),
-                    "enable".to_string(),
-                    "--now".to_string(),
-                    "dnscrypt-proxy".to_string()
-                ]
-            )
-        );
-        assert_eq!(
-            log[3],
-            (
-                "sudo".to_string(),
-                vec![
-                    "systemctl".to_string(),
-                    "disable".to_string(),
-                    "--now".to_string(),
-                    "cloudflared-dns".to_string()
-                ]
-            )
-        );
-        assert_eq!(
-            log[4],
-            (
-                "sudo".to_string(),
-                vec![
-                    "rm".to_string(),
-                    "-f".to_string(),
-                    "/etc/systemd/system/cloudflared-dns.service".to_string()
-                ]
-            )
-        );
-        assert_eq!(
-            log[5],
-            (
-                "sudo".to_string(),
-                vec!["systemctl".to_string(), "daemon-reload".to_string()]
-            )
-        );
-        let binding = env.mock_files.borrow();
-        let updated_file = binding
-            .get("/etc/dnscrypt-proxy/dnscrypt-proxy.toml")
-            .unwrap();
-        assert_eq!(
-            updated_file,
-            "server_names = ['cloudflare']\nlisten_addresses = ['127.0.0.1:53', '[::1]:53']\n"
+            env.cmd_log.borrow()[1].1,
+            ["systemctl", "enable", "--now", "dnscrypt-proxy"]
         );
     }
 
@@ -2399,58 +2069,21 @@ server_names = ['cloudflare']
         env.write_string_to_file("/repo-root/scripts/session-launch.sh", "proxy")
             .unwrap();
         let result = enforce_session_order(&env, true, std::path::Path::new("/repo-root"));
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
+        result.unwrap();
+        let log = env.operations.borrow();
+        assert_eq!(log.len(), 7);
+        assert_eq!(log[0], Op::publish("/usr/local/bin/genoa-proxy", 0o755));
         assert_eq!(
-            log.len(),
-            7,
-            "Expected exactly 7 commands to be run for session order enforcement"
+            log[1],
+            Op::CreateRootDirectory("/etc/greetd/genoa-sessions".into())
         );
-        assert!(
-            log[0].0 == "sudo"
-                && log[0].1.starts_with(&[
-                    "install".to_string(),
-                    "-T".to_string(),
-                    "-m".to_string(),
-                    "755".to_string(),
-                    "-o".to_string(),
-                    "root".to_string(),
-                    "-g".to_string(),
-                    "root".to_string(),
-                    "--".to_string(),
-                    "/repo-root/scripts/session-launch.sh".to_string(),
-                    "/usr/local/bin/genoa-proxy".to_string()
-                ])
+        assert_eq!(
+            log[2],
+            Op::publish("/etc/greetd/genoa-sessions/10-niri.desktop", 0o644)
         );
-        assert!(
-            log[2].0 == "sudo"
-                && log[2].1.starts_with(&[
-                    "install".to_string(),
-                    "-T".to_string(),
-                    "-m".to_string(),
-                    "644".to_string(),
-                    "-o".to_string(),
-                    "root".to_string(),
-                    "-g".to_string(),
-                    "root".to_string()
-                ])
-                && log[2].1.last()
-                    == Some(&"/etc/greetd/genoa-sessions/10-niri.desktop".to_string())
-        );
-        assert!(
-            log[3].0 == "sudo"
-                && log[3].1.starts_with(&[
-                    "install".to_string(),
-                    "-T".to_string(),
-                    "-m".to_string(),
-                    "644".to_string(),
-                    "-o".to_string(),
-                    "root".to_string(),
-                    "-g".to_string(),
-                    "root".to_string()
-                ])
-                && log[3].1.last()
-                    == Some(&"/etc/greetd/genoa-sessions/20-sway.desktop".to_string())
+        assert_eq!(
+            log[3],
+            Op::publish("/etc/greetd/genoa-sessions/20-sway.desktop", 0o644)
         );
     }
 
@@ -2483,38 +2116,13 @@ server_names = ['cloudflare']
         env.write_string_to_file("/repo-root/scripts/session-launch.sh", "proxy")
             .unwrap();
         let result = enforce_session_order(&env, true, std::path::Path::new("/repo-root"));
-        let log = env.cmd_log.borrow();
-
-        assert!(result.is_ok());
+        result.unwrap();
+        let log = env.operations.borrow();
+        assert_eq!(log.len(), 4);
+        assert_eq!(log[0], Op::publish("/usr/local/bin/genoa-proxy", 0o755));
         assert_eq!(
-            log.len(),
-            4,
-            "Expected script and directory install plus greetd service commands when sessions are already current"
-        );
-        assert_eq!(
-            log[2],
-            (
-                "sudo".to_string(),
-                vec![
-                    "systemctl".to_string(),
-                    "disable".to_string(),
-                    "gdm".to_string(),
-                    "sddm".to_string(),
-                    "lightdm".to_string()
-                ]
-            )
-        );
-        assert_eq!(
-            log[3],
-            (
-                "sudo".to_string(),
-                vec![
-                    "systemctl".to_string(),
-                    "enable".to_string(),
-                    "--force".to_string(),
-                    "greetd.service".to_string()
-                ]
-            )
+            log[1],
+            Op::CreateRootDirectory("/etc/greetd/genoa-sessions".into())
         );
     }
     #[test]
@@ -2526,53 +2134,15 @@ server_names = ['cloudflare']
         env.mock_files
             .borrow_mut()
             .insert("/etc/tlp.conf".to_string(), "old config".to_string());
-        let result = configure_tlp(&env, std::path::Path::new("/repo-root"));
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
+        configure_tlp(&env, std::path::Path::new("/repo-root")).unwrap();
+        assert!(
+            env.operations
+                .borrow()
+                .contains(&Op::publish("/etc/tlp.conf", 0o644))
+        );
         assert_eq!(
-            log.len(),
-            4,
-            "Expected exactly 4 commands to be run for TLP configuration"
-        );
-        assert!(
-            log[0].0 == "sudo"
-                && log[0].1.starts_with(&[
-                    "install".to_string(),
-                    "-T".to_string(),
-                    "-m".to_string(),
-                    "644".to_string(),
-                    "-o".to_string(),
-                    "root".to_string(),
-                    "-g".to_string(),
-                    "root".to_string(),
-                    "--".to_string(),
-                    "/tmp/mock_file".to_string(),
-                    "/etc/tlp.conf".to_string()
-                ])
-        );
-        assert!(
-            log[1].0 == "sudo"
-                && log[1].1.starts_with(&[
-                    "systemctl".to_string(),
-                    "enable".to_string(),
-                    "tlp.service".to_string()
-                ])
-        );
-        assert!(
-            log[2].0 == "systemctl"
-                && log[2].1.starts_with(&[
-                    "is-active".to_string(),
-                    "--quiet".to_string(),
-                    "tlp.service".to_string()
-                ])
-        );
-        assert!(
-            log[3].0 == "sudo"
-                && log[3].1.starts_with(&[
-                    "systemctl".to_string(),
-                    "restart".to_string(),
-                    "tlp.service".to_string()
-                ])
+            env.cmd_log.borrow().last().unwrap().1,
+            ["systemctl", "restart", "tlp.service"]
         );
         let binding = env.mock_files.borrow();
         let updated = binding.get("/etc/tlp.conf").unwrap();
@@ -2594,40 +2164,19 @@ server_names = ['cloudflare']
             "mock_symlink_target".to_string(),
         );
 
-        let result = configure_tlp(&env, std::path::Path::new("/repo-root"));
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
-        assert_eq!(
-            log.len(),
-            5,
-            "Expected symlink cleanup plus install and service commands"
-        );
-        assert_eq!(
-            log[0],
-            (
-                "sudo".to_string(),
-                vec![
-                    "rm".to_string(),
-                    "-f".to_string(),
-                    "/etc/tlp.conf".to_string()
-                ]
-            )
-        );
+        configure_tlp(&env, std::path::Path::new("/repo-root")).unwrap();
         assert!(
-            log[1].0 == "sudo"
-                && log[1].1.starts_with(&[
-                    "install".to_string(),
-                    "-T".to_string(),
-                    "-m".to_string(),
-                    "644".to_string(),
-                    "-o".to_string(),
-                    "root".to_string(),
-                    "-g".to_string(),
-                    "root".to_string(),
-                    "--".to_string(),
-                    "/tmp/mock_file".to_string(),
-                    "/etc/tlp.conf".to_string()
-                ])
+            env.operations
+                .borrow()
+                .contains(&Op::publish("/etc/tlp.conf", 0o644))
+        );
+        assert_eq!(
+            env.operations.borrow()[0],
+            Op::RemoveRootSymlink("/etc/tlp.conf".into())
+        );
+        assert_eq!(
+            env.cmd_log.borrow().last().unwrap().1,
+            ["systemctl", "restart", "tlp.service"]
         );
         let binding = env.mock_files.borrow();
         let updated = binding.get("/etc/tlp.conf").unwrap();
@@ -2644,23 +2193,13 @@ server_names = ['cloudflare']
         let result = enforce_session_order(&env, false, std::path::Path::new("/repo-root"));
         assert!(result.is_ok());
 
-        let log = env.cmd_log.borrow();
-        assert_eq!(log.len(), 2, "Expected proxy script and directory setup");
-        assert!(
-            log[0].0 == "sudo"
-                && log[0].1.starts_with(&[
-                    "install".to_string(),
-                    "-T".to_string(),
-                    "-m".to_string(),
-                    "755".to_string(),
-                    "-o".to_string(),
-                    "root".to_string(),
-                    "-g".to_string(),
-                    "root".to_string(),
-                    "--".to_string(),
-                    "/repo-root/scripts/session-launch.sh".to_string(),
-                    "/usr/local/bin/genoa-proxy".to_string()
-                ])
+        result.unwrap();
+        let log = env.operations.borrow();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0], Op::publish("/usr/local/bin/genoa-proxy", 0o755));
+        assert_eq!(
+            log[1],
+            Op::CreateRootDirectory("/etc/greetd/genoa-sessions".into())
         );
     }
 

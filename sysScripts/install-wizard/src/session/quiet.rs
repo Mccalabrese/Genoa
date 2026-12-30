@@ -106,6 +106,7 @@ pub(super) fn restore_input(
 mod tests {
     use super::*;
     use crate::mock_env::MockEnv;
+    use crate::mock_env::Operation as Op;
     use crate::session::configure_quiet_boot;
 
     #[test]
@@ -129,7 +130,7 @@ mod tests {
                 let error = configure_quiet_boot(&env).unwrap_err();
                 assert!(error.to_string().contains("Unexpected quiet boot receipt"));
                 assert_eq!(env.mock_files.borrow()[inputs::CMDLINE], input);
-                assert!(env.cmd_log.borrow().is_empty());
+                assert!(env.operations.borrow().is_empty());
             }
         }
     }
@@ -158,7 +159,7 @@ mod tests {
                 assert!(error.to_string().contains("Unexpected quiet boot receipt"));
                 assert_eq!(env.mock_files.borrow()[inputs::CMDLINE], input);
                 assert_eq!(env.mock_files.borrow()[RECEIPT], text);
-                assert!(env.cmd_log.borrow().is_empty());
+                assert!(env.operations.borrow().is_empty());
             }
         }
     }
@@ -171,7 +172,7 @@ mod tests {
             .insert(inputs::CMDLINE.into(), "rw quiet loglevel=5".into());
         assert!(record_build(&env, "rw quiet loglevel=3").is_err());
         assert!(!env.mock_files.borrow().contains_key(RECEIPT));
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
@@ -186,7 +187,7 @@ mod tests {
             .insert(RECEIPT.into(), "unrelated".into());
         assert!(record_build(&env, "rw").is_err());
         assert_eq!(env.mock_files.borrow()[RECEIPT], "unrelated");
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
@@ -217,7 +218,7 @@ mod tests {
             .borrow_mut()
             .insert(inputs::CMDLINE.into(), "edited".into());
         assert!(restore().unwrap_err().to_string().contains("build failed"));
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
@@ -233,7 +234,7 @@ mod tests {
         for path in ["", "/boot/EFI/Linux/other.efi"] {
             env.mock_output("sudo", stub, path);
             configure_quiet_boot(&env).unwrap();
-            assert!(env.cmd_log.borrow().is_empty());
+            assert!(env.operations.borrow().is_empty());
         }
         env.mock_output("sudo", stub, "/boot/EFI/Linux/arch-linux.efi");
         configure_quiet_boot(&env).unwrap();
@@ -241,14 +242,15 @@ mod tests {
             env.mock_files.borrow()[RECEIPT],
             format!("{}\n", "a".repeat(64))
         );
+        env.operations.borrow_mut().clear();
         env.cmd_log.borrow_mut().clear();
         configure_quiet_boot(&env).unwrap();
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
 
         // Simulate a new boot where the managed image still lacks quiet.
         env.mock_files.borrow_mut().remove(RECEIPT);
         configure_quiet_boot(&env).unwrap();
-        assert_eq!(env.cmd_log.borrow()[0].1, ["mkinitcpio", "-P"]);
+        assert_eq!(env.operations.borrow()[0], Op::RebuildAll);
     }
 
     #[test]

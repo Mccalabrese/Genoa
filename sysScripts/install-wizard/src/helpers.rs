@@ -686,6 +686,6 @@ mod tests {
         let dir = Path::new("/etc/modprobe.d/dir.conf");
         env.mock_dirs.borrow_mut().insert(dir.display().to_string());
         assert!(!regular_file_matches(&env, dir, "blacklist nvidia_uvm\n").unwrap());
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 }

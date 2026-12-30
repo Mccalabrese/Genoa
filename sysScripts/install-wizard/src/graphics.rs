@@ -652,6 +652,7 @@ fn nvidia_initcpio_config(content: &str) -> ModuleUpdate {
 mod tests {
     use super::*;
     use crate::mock_env::MockEnv;
+    use crate::mock_env::Operation as Op;
 
     fn seed_pci_device(
         env: &MockEnv,
@@ -924,6 +925,7 @@ mod tests {
     fn unsupported_modules_alone_do_not_trigger_writes_or_rebuilds() {
         let env = legacy_nvidia_env();
         apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
+        env.operations.borrow_mut().clear();
         env.cmd_log.borrow_mut().clear();
         let custom = "MODULES=(\n  amdgpu\n)\n";
         env.mock_files
@@ -931,7 +933,7 @@ mod tests {
             .insert("/etc/mkinitcpio.conf".into(), custom.into());
         apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
         assert_eq!(env.mock_files.borrow()["/etc/mkinitcpio.conf"], custom);
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     fn legacy_nvidia_env() -> MockEnv {
@@ -964,7 +966,7 @@ mod tests {
             let error = apply_nvidia_configs(&arch, &env).unwrap_err();
             assert!(error.to_string().contains("Multiple presets"));
             assert_eq!(*env.mock_files.borrow(), original);
-            assert!(env.cmd_log.borrow().is_empty());
+            assert!(env.operations.borrow().is_empty());
         }
     }
 
@@ -984,34 +986,21 @@ mod tests {
             );
 
             env.failing_commands.borrow_mut().clear();
+            env.operations.borrow_mut().clear();
             env.cmd_log.borrow_mut().clear();
             apply_nvidia_configs(&arch, &env).unwrap();
             assert_eq!(env.cmd_log.borrow().first(), Some(&rebuild));
             assert!(!env.path_exists(Path::new(NVIDIA_REBUILD_PENDING)));
 
+            env.operations.borrow_mut().clear();
             env.cmd_log.borrow_mut().clear();
             apply_nvidia_configs(&arch, &env).unwrap();
-            assert!(env.cmd_log.borrow().is_empty());
+            assert!(env.operations.borrow().is_empty());
         }
     }
 
     fn fail_install(env: &MockEnv, path: &str) {
-        let args = [
-            "install",
-            "-T",
-            "-m",
-            "644",
-            "-o",
-            "root",
-            "-g",
-            "root",
-            "--",
-            "/tmp/mock_file",
-            path,
-        ];
-        env.failing_commands
-            .borrow_mut()
-            .insert(("sudo".into(), args.into_iter().map(String::from).collect()));
+        env.fail_next(Op::publish(path, 0o644));
     }
 
     #[test]
@@ -1037,13 +1026,9 @@ mod tests {
         assert!(nvidia_rebuild_pending(&env).unwrap());
         assert!(env.path_exists(Path::new("/etc/modprobe.d/nvidia.conf")));
         assert!(!env.path_exists(Path::new(udev)));
-        let commands = env.cmd_log.borrow();
-        assert_eq!(commands[1].1.last().unwrap(), NVIDIA_REBUILD_PENDING);
-        assert!(
-            !commands
-                .iter()
-                .any(|(_, args)| args == &["mkinitcpio", "-P"])
-        );
+        let commands = env.operations.borrow();
+        assert_eq!(commands[1], Op::publish(NVIDIA_REBUILD_PENDING, 0o644));
+        assert!(!commands.contains(&Op::RebuildAll));
         drop(commands);
 
         env.failing_commands.borrow_mut().clear();
@@ -1059,6 +1044,7 @@ mod tests {
         env.mock_files
             .borrow_mut()
             .insert("/etc/kernel/cmdline".into(), "quiet\n".into());
+        env.operations.borrow_mut().clear();
         env.cmd_log.borrow_mut().clear();
         let rebuild = ("sudo".into(), vec!["mkinitcpio".into(), "-P".into()]);
         env.failing_commands.borrow_mut().insert(rebuild.clone());
@@ -1066,12 +1052,12 @@ mod tests {
         assert!(apply_nvidia_configs(&NvidiaArch::Modern, &env).is_err());
         assert!(nvidia_rebuild_pending(&env).unwrap());
         assert_eq!(
-            env.cmd_log.borrow()[1].1.last().unwrap(),
-            NVIDIA_REBUILD_PENDING
+            env.operations.borrow()[1],
+            Op::publish(NVIDIA_REBUILD_PENDING, 0o644)
         );
         assert_eq!(
-            env.cmd_log.borrow()[2].1.last().unwrap(),
-            "/etc/kernel/cmdline"
+            env.operations.borrow()[2],
+            Op::publish("/etc/kernel/cmdline", 0o644)
         );
         assert!(
             plan_nvidia_boot(&NvidiaArch::Modern, &env)
@@ -1081,23 +1067,22 @@ mod tests {
         );
 
         env.failing_commands.borrow_mut().clear();
+        env.operations.borrow_mut().clear();
         env.cmd_log.borrow_mut().clear();
         apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
         assert_eq!(
-            env.cmd_log.borrow().as_slice(),
-            &[
-                rebuild,
-                (
-                    "sudo".into(),
-                    vec!["rm".into(), "--".into(), NVIDIA_REBUILD_PENDING.into()]
-                ),
+            *env.operations.borrow(),
+            [
+                Op::RebuildAll,
+                Op::RemoveRootFile(NVIDIA_REBUILD_PENDING.into())
             ]
         );
         assert!(!nvidia_rebuild_pending(&env).unwrap());
 
+        env.operations.borrow_mut().clear();
         env.cmd_log.borrow_mut().clear();
         apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
@@ -1133,10 +1118,7 @@ mod tests {
             LEGACY_UVM_BLACKLIST_PATH.into(),
             LEGACY_UVM_BLACKLIST_CONTENT.into(),
         );
-        env.failing_commands.borrow_mut().insert((
-            "sudo".into(),
-            vec!["rm".into(), "--".into(), LEGACY_UVM_BLACKLIST_PATH.into()],
-        ));
+        env.fail_next(Op::RemoveRootFile(LEGACY_UVM_BLACKLIST_PATH.into()));
         assert!(apply_nvidia_configs(&NvidiaArch::Modern, &env).is_err());
         assert!(env.path_exists(Path::new(LEGACY_UVM_BLACKLIST_PATH)));
         assert!(env.path_exists(Path::new(NVIDIA_REBUILD_PENDING)));
@@ -1154,13 +1136,14 @@ mod tests {
         let original = env.mock_files.borrow().clone();
         assert!(apply_nvidia_configs(&NvidiaArch::Modern, &env).is_err());
         assert_eq!(*env.mock_files.borrow(), original);
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
     fn customized_blacklist_does_not_trigger_a_rebuild() {
         let env = MockEnv::with_conventional_image();
         apply_nvidia_configs(&NvidiaArch::Turing, &env).unwrap();
+        env.operations.borrow_mut().clear();
         env.cmd_log.borrow_mut().clear();
         let custom = "blacklist nvidia_uvm\n# local policy\n";
         env.mock_files
@@ -1168,7 +1151,7 @@ mod tests {
             .insert(LEGACY_UVM_BLACKLIST_PATH.into(), custom.into());
         apply_nvidia_configs(&NvidiaArch::Turing, &env).unwrap();
         assert_eq!(env.mock_files.borrow()[LEGACY_UVM_BLACKLIST_PATH], custom);
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
@@ -1178,21 +1161,19 @@ mod tests {
             .borrow_mut()
             .insert(NVIDIA_REBUILD_PENDING.into(), "/missing/target".into());
         assert!(apply_nvidia_configs(&NvidiaArch::Modern, &env).is_err());
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
         assert!(env.is_symlink(Path::new(NVIDIA_REBUILD_PENDING)));
     }
 
     #[test]
     fn failed_marker_cleanup_leaves_a_retry_for_the_next_pass() {
         let env = MockEnv::with_conventional_image();
-        env.failing_commands.borrow_mut().insert((
-            "sudo".into(),
-            vec!["rm".into(), "--".into(), NVIDIA_REBUILD_PENDING.into()],
-        ));
+        env.fail_next(Op::RemoveRootFile(NVIDIA_REBUILD_PENDING.into()));
         assert!(apply_nvidia_configs(&NvidiaArch::Turing, &env).is_err());
         assert!(nvidia_rebuild_pending(&env).unwrap());
 
         env.failing_commands.borrow_mut().clear();
+        env.operations.borrow_mut().clear();
         env.cmd_log.borrow_mut().clear();
         apply_nvidia_configs(&NvidiaArch::Turing, &env).unwrap();
         assert_eq!(env.cmd_log.borrow()[0].1, ["mkinitcpio", "-P"]);
@@ -1226,7 +1207,7 @@ mod tests {
         assert!(apply_nvidia_configs(&NvidiaArch::Modern, &env).is_err());
         assert!(env.path_exists(Path::new(LEGACY_UVM_BLACKLIST_PATH)));
         assert_eq!(env.mock_files.borrow()[NVIDIA_REBUILD_PENDING], "custom");
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
@@ -1314,6 +1295,7 @@ mod tests {
     fn nvidia_preserves_custom_files_and_changes_only_the_stock_gsp_policy() {
         let env = MockEnv::with_conventional_image();
         create_sway_hybrid_script(&env).unwrap();
+        env.operations.borrow_mut().clear();
         env.cmd_log.borrow_mut().clear();
         let options = "/etc/modprobe.d/nvidia.conf";
         let rules = "/etc/udev/rules.d/90-nvidia-pm.rules";
@@ -1323,13 +1305,14 @@ mod tests {
                 .insert(path.into(), "# local policy".into());
         }
         apply_nvidia_configs(&NvidiaArch::Turing, &env).unwrap();
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
         env.mock_files
             .borrow_mut()
             .insert(options.into(), nvidia_modprobe(false));
         apply_nvidia_configs(&NvidiaArch::Turing, &env).unwrap();
         assert_eq!(env.mock_files.borrow()[options], nvidia_modprobe(true));
         assert_eq!(env.mock_files.borrow()[rules], "# local policy");
+        env.operations.borrow_mut().clear();
         env.cmd_log.borrow_mut().clear();
         env.symlink_paths
             .borrow_mut()
@@ -1338,13 +1321,14 @@ mod tests {
             .borrow_mut()
             .insert(options.into(), nvidia_modprobe(false));
         apply_nvidia_configs(&NvidiaArch::Turing, &env).unwrap();
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
     fn nvidia_skips_ambiguous_cmdline_and_alternative_generators() {
         let mut env = legacy_nvidia_env();
         create_sway_hybrid_script(&env).unwrap();
+        env.operations.borrow_mut().clear();
         env.cmd_log.borrow_mut().clear();
         env.mock_dirs.borrow_mut().insert("/etc/cmdline.d".into());
         env.mock_files.borrow_mut().insert(
@@ -1366,7 +1350,7 @@ mod tests {
         apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
         setup_turing_gpu(KernelFlavor::Mainline, &env).unwrap();
         assert_eq!(*env.mock_files.borrow(), original);
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
@@ -1376,6 +1360,7 @@ mod tests {
             .borrow_mut()
             .remove(crate::kernel::inputs::LOADER_INFO);
         create_sway_hybrid_script(&env).unwrap();
+        env.operations.borrow_mut().clear();
         env.cmd_log.borrow_mut().clear();
         let original = env.mock_files.borrow().clone();
 
@@ -1384,7 +1369,7 @@ mod tests {
         apply_nvidia_configs(&NvidiaArch::Modern, &env).unwrap();
 
         assert_eq!(*env.mock_files.borrow(), original);
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]

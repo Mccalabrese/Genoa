@@ -239,6 +239,7 @@ fn finish_luks_migration(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mock_env::Operation as Op;
     use crate::{mock_env::MockEnv, session::migrate_mkinitcpio_to_systemd_initramfs as migrate};
 
     const OLD: &str = "HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block encrypt filesystems fsck)\n";
@@ -288,7 +289,7 @@ mod tests {
             let before = env.mock_files.borrow().clone();
             assert!(migrate(env).unwrap_err().to_string().contains(PENDING));
             assert_eq!(*env.mock_files.borrow(), before);
-            assert!(env.cmd_log.borrow().is_empty());
+            assert!(env.operations.borrow().is_empty());
         };
 
         let env = interrupted(NEW, CMD);
@@ -337,7 +338,7 @@ mod tests {
         );
         assert!(migrate(&env).is_err());
         assert!(pending(&env).unwrap());
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
@@ -354,7 +355,7 @@ mod tests {
                 .insert(path.into(), "/other".into());
             assert!(migrate(&env).is_err());
             assert!(pending(&env).unwrap());
-            assert!(env.cmd_log.borrow().is_empty());
+            assert!(env.operations.borrow().is_empty());
             env.symlink_paths.borrow_mut().clear();
         }
         migrate(&env).unwrap();
@@ -388,7 +389,7 @@ mod tests {
             if !complete {
                 assert_eq!(files[MKINITCPIO_CONFIG_PATH], NEW);
                 assert_eq!(files[KERNEL_CMDLINE_PATH], UPDATED);
-                assert!(env.cmd_log.borrow().is_empty());
+                assert!(env.operations.borrow().is_empty());
             } else {
                 assert_eq!(files[MKINITCPIO_CONFIG_PATH], OLD);
                 assert_eq!(files[KERNEL_CMDLINE_PATH], CMD);
@@ -410,7 +411,7 @@ mod tests {
         assert_eq!(env.mock_files.borrow()[MKINITCPIO_CONFIG_PATH], NEW);
         assert_eq!(env.mock_files.borrow()[KERNEL_CMDLINE_PATH], UPDATED);
         assert!(pending(&env).unwrap());
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
 
         kernel::mock_firmware(&env, 0);
         migrate(&env).unwrap();
@@ -480,7 +481,7 @@ mod tests {
             .is_err()
         );
         assert!(pending(&env).unwrap());
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
@@ -522,7 +523,7 @@ mod tests {
         );
         assert!(migrate(&env).is_err());
         assert!(pending(&env).unwrap());
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
         env.mock_files.borrow_mut().insert(
             "/proc/cmdline".into(),
             UPDATED.replace("root=/dev/mapper/vault", r#"root="/dev/mapper/vault""#),
@@ -574,15 +575,13 @@ mod tests {
     #[test]
     fn failed_command_line_write_on_retry_leaves_the_new_hooks_alone() {
         let env = interrupted(NEW, CMD);
-        env.failing_commands
-            .borrow_mut()
-            .insert(install(KERNEL_CMDLINE_PATH));
+        env.fail_next(install(KERNEL_CMDLINE_PATH));
         let error = migrate(&env).unwrap_err().to_string();
         assert!(error.contains("LUKS command line write failed"));
         assert!(error.contains("Do not reboot"));
         assert_eq!(env.mock_files.borrow()[MKINITCPIO_CONFIG_PATH], NEW);
         assert_eq!(env.mock_files.borrow()[KERNEL_CMDLINE_PATH], CMD);
-        assert_eq!(*env.cmd_log.borrow(), [install(KERNEL_CMDLINE_PATH)]);
+        assert_eq!(*env.operations.borrow(), [install(KERNEL_CMDLINE_PATH)]);
         assert!(pending(&env).unwrap());
     }
 
@@ -598,42 +597,23 @@ mod tests {
                 .borrow_mut()
                 .insert(path.into(), value.into());
             assert!(migrate(&env).is_err());
-            assert!(env.cmd_log.borrow().is_empty());
+            assert!(env.operations.borrow().is_empty());
             assert_eq!(env.mock_files.borrow()[path], value);
         }
     }
 
-    fn install(path: &str) -> (String, Vec<String>) {
-        (
-            "sudo".to_owned(),
-            [
-                "install",
-                "-T",
-                "-m",
-                "644",
-                "-o",
-                "root",
-                "-g",
-                "root",
-                "--",
-                "/tmp/mock_file",
-                path,
-            ]
-            .map(str::to_owned)
-            .to_vec(),
-        )
+    fn install(path: &str) -> Op {
+        Op::publish(path, 0o644)
     }
 
     #[test]
     fn failed_second_write_restores_hooks_and_retains_the_retry() {
         let env = fixture();
-        env.failing_commands
-            .borrow_mut()
-            .insert(install(KERNEL_CMDLINE_PATH));
+        env.fail_next(install(KERNEL_CMDLINE_PATH));
         assert!(migrate(&env).is_err());
         assert_eq!(env.mock_files.borrow()[MKINITCPIO_CONFIG_PATH], OLD);
         assert!(pending(&env).unwrap());
-        let log = env.cmd_log.borrow();
+        let log = env.operations.borrow();
         let position = |path| log.iter().position(|cmd| *cmd == install(path)).unwrap();
         assert!(position(PENDING) < position(MKINITCPIO_CONFIG_PATH));
         drop(log);
@@ -658,7 +638,7 @@ mod tests {
                 plan_luks_migration(&env, CMD.into()).unwrap().is_none(),
                 "{file}"
             );
-            assert!(env.cmd_log.borrow().is_empty());
+            assert!(env.operations.borrow().is_empty());
         }
         let env = fixture();
         env.mock_output(
