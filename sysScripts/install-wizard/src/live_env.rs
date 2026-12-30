@@ -17,15 +17,6 @@ mod root;
 
 pub struct LiveEnv;
 
-unsafe extern "C" {
-    fn geteuid() -> u32;
-}
-
-fn effective_uid() -> u32 {
-    // SAFETY: POSIX geteuid takes no arguments and has no preconditions.
-    unsafe { geteuid() }
-}
-
 impl CmdExecutor for LiveEnv {
     fn run_cmd(&self, cmd: &str, args: &[&str]) -> Result<(), Error> {
         command::run(&mut command::build(cmd, args)?)
@@ -110,7 +101,7 @@ impl CmdExecutor for LiveEnv {
             Ok(m)
                 if m.is_file()
                     && m.nlink() == 1
-                    && m.uid() == effective_uid()
+                    && m.uid() == rustix::process::geteuid().as_raw()
                     && m.mode() & 0o7000 == 0 =>
             {
                 let dir = dest
@@ -141,7 +132,7 @@ impl CmdExecutor for LiveEnv {
         let anchored = std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
         let dest = anchored.join(path.file_name().ok_or(ErrorKind::InvalidInput)?);
         match symlink_metadata(&dest) {
-            Ok(m) if !m.is_file() || m.uid() != effective_uid() => {
+            Ok(m) if !m.is_file() || m.uid() != rustix::process::geteuid().as_raw() => {
                 return Err(ErrorKind::PermissionDenied.into());
             }
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
@@ -181,7 +172,7 @@ impl CmdExecutor for LiveEnv {
                 path.display()
             )));
         }
-        if metadata.uid() != effective_uid() {
+        if metadata.uid() != rustix::process::geteuid().as_raw() {
             return Err(Error::other(format!(
                 "{} is not owned by the active user",
                 path.display()
@@ -289,7 +280,7 @@ fn private_dir(path: &Path) -> std::io::Result<File> {
         Mode::empty(),
     )?);
     let meta = dir.metadata()?;
-    if meta.uid() != effective_uid() {
+    if meta.uid() != rustix::process::geteuid().as_raw() {
         return Err(Error::new(
             ErrorKind::PermissionDenied,
             format!("{} is not owned by the active user", path.display()),

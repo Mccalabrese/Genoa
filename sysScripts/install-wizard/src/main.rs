@@ -426,19 +426,9 @@ fn parse_run_options(args: &[String]) -> RunOptions {
 // ---------- Main Execution ------_-------
 
 fn main() {
-    let home = dirs::home_dir()
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| {
-            eprintln!(
-                "{}",
-                "❌ Critical Error: Could not determine home directory.".red()
-            );
-            std::process::exit(1);
-        });
-    let live_sys = LiveEnv;
-    // 🚨 PREVENT FATAL ROOT EXECUTION 🚨
-    // If run with sudo, home_dir() points to /root, which breaks dotfiles and cargo paths.
-    if std::env::var("USER").unwrap_or_default() == "root" || std::env::var("SUDO_USER").is_ok() {
+    // Check process credentials before resolving per-user paths. Keep the
+    // sudo-session guard even when sudo selected a non-root account.
+    if rustix::process::geteuid().is_root() || std::env::var_os("SUDO_USER").is_some() {
         eprintln!(
             "{}",
             "❌ CRITICAL ERROR: Do not run this script as root or with sudo!"
@@ -449,6 +439,17 @@ fn main() {
         eprintln!("The script is designed to safely elevate privileges internally when needed.");
         std::process::exit(1);
     }
+
+    let home = dirs::home_dir()
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| {
+            eprintln!(
+                "{}",
+                "❌ Critical Error: Could not determine home directory.".red()
+            );
+            std::process::exit(1);
+        });
+    let live_sys = LiveEnv;
     // 0. Parse Arguments
     let args: Vec<String> = std::env::args().collect();
     if let Some(exit_code) = run_with_suspend_protection(&home, &args) {
