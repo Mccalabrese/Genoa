@@ -227,10 +227,7 @@ pub fn migrate_gtklock_lock_commands(
             updated = updated.replace(from, to);
         }
         if updated != original {
-            let path = path
-                .to_str()
-                .ok_or_else(|| std::io::Error::other("Gtklock config path is not valid UTF-8"))?;
-            sys.write_string_to_file(path, &updated)?;
+            sys.edit_user_file_in_place(&path, &updated)?;
         }
         if has_active_gtklock_reference(&updated) {
             eprintln!(
@@ -265,10 +262,7 @@ pub fn migrate_idle_service_commands(
             updated = normalize_sway_socket_environment(&updated);
         }
         if updated != original {
-            let path = path.to_str().ok_or_else(|| {
-                std::io::Error::other("idle service config path is not valid UTF-8")
-            })?;
-            sys.write_string_to_file(path, &updated)?;
+            sys.edit_user_file_in_place(&path, &updated)?;
         }
     }
     Ok(())
@@ -316,7 +310,7 @@ fn migrate_niri_managed_config(
         updated = updated.replace(block, "");
     }
     append_managed_include(&mut updated, NIRI_MANAGED_INCLUDE, "//");
-    write_config_if_changed(sys, &path, &updated, "Niri")
+    write_config_if_changed(sys, &path, &updated)
 }
 
 fn migrate_sway_managed_config(
@@ -353,12 +347,12 @@ fn migrate_sway_managed_config(
     // fails, duplicate commands are safer than a session with no locker.
     let mut updated_config = config;
     append_managed_include(&mut updated_config, SWAY_MANAGED_INCLUDE, "#");
-    write_config_if_changed(sys, &config_path, &updated_config, "Sway")?;
+    write_config_if_changed(sys, &config_path, &updated_config)?;
 
     let updated_startup = remove_known_sway_lines(&startup, SWAY_MANAGED_STARTUP_PREFIXES);
-    write_config_if_changed(sys, &startup_path, &updated_startup, "Sway startup")?;
+    write_config_if_changed(sys, &startup_path, &updated_startup)?;
     let updated_keybinds = remove_known_sway_lines(&keybinds, SWAY_MANAGED_LOCK_PREFIXES);
-    write_config_if_changed(sys, &keybinds_path, &updated_keybinds, "Sway keybind")
+    write_config_if_changed(sys, &keybinds_path, &updated_keybinds)
 }
 
 fn has_active_config_line(contents: &str, expected: &str) -> bool {
@@ -419,16 +413,12 @@ fn write_config_if_changed(
     sys: &(impl SystemProbe + UserConfig),
     path: &Path,
     contents: &str,
-    label: &str,
 ) -> Result<(), std::io::Error> {
     let original = sys.read_file_to_string(path)?;
     if original == contents {
         return Ok(());
     }
-    let path = path
-        .to_str()
-        .ok_or_else(|| std::io::Error::other(format!("{label} config path is not valid UTF-8")))?;
-    sys.write_string_to_file(path, contents)
+    sys.edit_user_file_in_place(path, contents)
 }
 
 /// Ensures Genoa's two Sway activation commands carry exactly one `SWAYSOCK`.
@@ -492,10 +482,7 @@ pub fn migrate_location_service_startup(
             continue;
         };
 
-        let path_string = path
-            .to_str()
-            .ok_or_else(|| std::io::Error::other("Location config path is not valid UTF-8"))?;
-        sys.write_string_to_file(path_string, &updated)?;
+        sys.edit_user_file_in_place(&path, &updated)?;
     }
 
     Ok(())
@@ -630,7 +617,7 @@ pub fn setup_waybar_configs(sys: &(impl SystemProbe + UserConfig), home: &Path) 
                         continue;
                     }
                     Ok(()) => println!("   ✅ Created {} from template", config),
-                    Err(e) => println!("   ⚠️  Failed to create {}: {}", config, e),
+                    Err(e) => eprintln!("   ⚠️  {}: {}", target.display(), e),
                 },
                 Err(e) => println!("   ⚠️  Failed to read {}: {}", config, e),
             }

@@ -115,13 +115,9 @@ pub fn configure_system(
     println!("    🔧 Configuring Session Environment (PATH)...");
     let env_dir = home.join(".config/environment.d");
     let env_name = env_dir.join("99-cargo-path.conf");
-    let env_file = env_name
-        .to_str()
-        .ok_or_else(|| std::io::Error::other("Invalid environment file path"))?;
-
     sys.create_dir_all(&env_dir)?;
     let content = "PATH=$HOME/.cargo/bin:$PATH\n";
-    sys.write_string_to_file(env_file, content)?;
+    sys.publish_user_file(&env_name, content)?;
 
     configure_logind(sys)?;
     configure_shell(sys, home)?;

@@ -123,8 +123,8 @@ pub fn install_clepsydre_package(
         ],
     )?;
 
-    sys.write_string_to_file(
-        checksum_path_str,
+    sys.publish_user_file(
+        &checksum_path,
         &format!("{}  {}\n", CLEPSYDRE_PACKAGE_SHA256, package_path_str),
     )?;
     sys.run_cmd("sha256sum", &["--check", checksum_path_str])?;
@@ -286,8 +286,8 @@ mod tests {
         assert_eq!(log[1].0, "sha256sum");
         assert_eq!(log[1].1[0], "--check");
         assert_eq!(
-            env.operations.borrow()[2],
-            Op::LocalPackage(home.join(".cache/genoa").join(CLEPSYDRE_PACKAGE_NAME))
+            env.operations.borrow().last(),
+            Some(&Op::LocalPackage(archive))
         );
         assert!(!env.path_exists(
             &home.join(".cache/genoa/clepsydre-git-r.head-2-x86_64.pkg.tar.zst.sha256")

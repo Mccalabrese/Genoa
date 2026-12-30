@@ -433,12 +433,13 @@ mod tests {
     #[test]
     fn rename_moves_files_and_directory_contents_without_double_borrowing() {
         let env = MockEnv::default();
-        env.write_string_to_file("/a", "text").unwrap();
+        env.fs.borrow_mut().insert("/a".into(), "text".into());
         env.rename_path(Path::new("/a"), Path::new("/b")).unwrap();
         assert_eq!(env.read_file_to_string(Path::new("/b")).unwrap(), "text");
         assert!(env.rename_path(Path::new("/a"), Path::new("/c")).is_err());
         env.create_dir_all(Path::new("/tree/sub")).unwrap();
-        env.write_string_to_file("/tree/sub/a", "text").unwrap();
+        env.publish_user_file(Path::new("/tree/sub/a"), "text")
+            .unwrap();
         env.fs.borrow_mut().link("/tree/link".into(), "/b".into());
         env.rename_path(Path::new("/tree"), Path::new("/new"))
             .unwrap();

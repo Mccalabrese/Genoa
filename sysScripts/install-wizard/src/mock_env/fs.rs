@@ -446,24 +446,6 @@ impl UserConfig for MockEnv {
         }
         Ok(node.mode & 0o077 != 0)
     }
-    fn write_string_to_file(&self, path: &str, contents: &str) -> Result<()> {
-        let mut fs = self.fs.borrow_mut();
-        let path = fs.resolve_link(Path::new(path))?;
-        let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
-        if fs.lookup(parent)?.kind != Kind::Directory {
-            return Err(ErrorKind::NotADirectory.into());
-        }
-        let node = fs
-            .nodes
-            .entry(path)
-            .or_insert_with(|| Node::new(Kind::Text(String::new()), USER, 0o644));
-        if !node.file() || node.uid != USER {
-            return Err(ErrorKind::PermissionDenied.into());
-        }
-        node.kind = Kind::Text(contents.into());
-        node.modified = std::time::SystemTime::now();
-        Ok(())
-    }
     fn publish_user_file(&self, path: &Path, content: &str) -> PublishResult {
         self.publish_user(path, content, Publication::Managed)
     }

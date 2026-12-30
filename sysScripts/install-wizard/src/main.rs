@@ -252,50 +252,52 @@ fn setup_idle_services(
     let systemd_user_dir = home.join(".config/systemd/user");
     sys.create_dir_all(&systemd_user_dir)?;
 
-    let mut changed = false;
-    for (name, contents) in IDLE_SERVICE_UNITS {
+    let mut updates = Vec::new();
+    for &(name, contents) in IDLE_SERVICE_UNITS {
         let destination = systemd_user_dir.join(name);
         match sys.read_file_to_string(&destination) {
-            Ok(existing) if existing == *contents => {}
+            Ok(existing) if existing == contents => continue,
             Ok(existing) if is_recognized_legacy_idle_service(name, &existing) => {
                 println!(
                     "   🔄 Adopting Genoa's previous {} service definition.",
                     name
                 );
-                let destination = destination
-                    .to_str()
-                    .ok_or_else(|| std::io::Error::other("idle service path is not valid UTF-8"))?;
-                sys.write_string_to_file(destination, contents)?;
-                changed = true;
             }
             Ok(existing) if !existing.contains(MANAGED_IDLE_SERVICE_MARKER) => {
                 eprintln!(
                     "   ⚠️  {} was changed outside Genoa; leaving it untouched.",
                     destination.display()
                 );
+                continue;
             }
-            Ok(_) => {
-                let destination = destination
-                    .to_str()
-                    .ok_or_else(|| std::io::Error::other("idle service path is not valid UTF-8"))?;
-                sys.write_string_to_file(destination, contents)?;
-                changed = true;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let destination = destination
-                    .to_str()
-                    .ok_or_else(|| std::io::Error::other("idle service path is not valid UTF-8"))?;
-                sys.write_string_to_file(destination, contents)?;
-                changed = true;
-            }
-            Err(error) => return Err(error),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
+        updates.push((destination, contents));
     }
+    publish_user_units(sys, updates)
+}
 
-    if changed {
-        sys.run_cmd("systemctl", &["--user", "daemon-reload"])?;
+// A committed unit needs a reload even if its directory sync or a later
+// publication fails. A retry may see identical contents and skip the write.
+fn publish_user_units<'a>(
+    sys: &(impl UserConfig + UserCommands),
+    updates: impl IntoIterator<Item = (std::path::PathBuf, &'a str)>,
+) -> std::io::Result<()> {
+    let mut changed = false;
+    let result = updates.into_iter().try_for_each(|(path, contents)| {
+        let result = sys.publish_user_file(&path, contents);
+        changed |= !matches!(result, Err(PublishError::BeforeCommit(_)));
+        result
+    });
+    if changed && let Err(error) = sys.run_cmd("systemctl", &["--user", "daemon-reload"]) {
+        if result.is_ok() {
+            return Err(error);
+        }
+        eprintln!("Could not reload updated user services: {error}");
     }
-    Ok(())
+    result.map_err(Into::into)
 }
 
 fn is_recognized_legacy_idle_service(name: &str, contents: &str) -> bool {
@@ -595,10 +597,9 @@ fn main() {
                 if let Err(error) = live_sys
                     .create_dir_all(&home.join(".cache"))
                     .and_then(|()| {
-                        let path = state_file
-                            .to_str()
-                            .ok_or(std::io::ErrorKind::InvalidInput)?;
-                        live_sys.write_string_to_file(path, "Drivers installed successfully.\n")
+                        live_sys
+                            .create_user_file(&state_file, "Drivers installed successfully.\n")
+                            .map_err(Into::into)
                     })
                 {
                     eprintln!("Could not save the graphics checkpoint: {error}");
@@ -978,36 +979,27 @@ fn configure_detected_nvidia(
     Ok(true)
 }
 
-// Installs the battery life warning and exectes systemctl poweroff to protect battery
-/// Installs the battery life warning and exectes systemctl poweroff to protect battery
+/// Install the user battery warning service and configure UPower shutdown.
 fn setup_battery_daemon(
     home: &Path,
     sys: &(impl SystemProbe + UserConfig + UserCommands + RootFiles + SystemServices),
 ) -> Result<(), std::io::Error> {
-    println!("   🔋 Configuring Battery Safety Daemon...");
-
     configure_upower(sys)?;
 
     let systemd_user_dir = home.join(".config/systemd/user");
     let service_dest = systemd_user_dir.join("battery-daemon.service");
-    let service_path = Path::new(&service_dest);
-
     println!("   🔋 Setting up Battery Safety Daemon...");
 
     // Make sure the ~/.config/systemd/user/ folder actually exists
     sys.create_dir_all(&systemd_user_dir)?;
     let service_content = include_str!("../../battery-daemon/battery-daemon.service");
-    let existing_content = sys.read_file_to_string(service_path).unwrap_or_default();
-
-    if existing_content != service_content {
-        println!("   📝 Updating battery daemon configuration.");
-        sys.write_string_to_file(
-            service_dest
-                .to_str()
-                .ok_or_else(|| std::io::Error::other("invalid"))?,
-            service_content,
-        )?;
-        sys.run_cmd("systemctl", &["--user", "daemon-reload"])?;
+    match sys.read_file_to_string(&service_dest) {
+        Ok(existing) if existing == service_content => {}
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {
+            println!("   📝 Updating battery daemon configuration.");
+            publish_user_units(sys, [(service_dest, service_content)])?;
+        }
     }
 
     sys.run_cmd(
@@ -1020,7 +1012,7 @@ fn setup_battery_daemon(
 }
 
 fn configure_upower(
-    sys: &(impl SystemProbe + UserConfig + RootFiles + SystemServices),
+    sys: &(impl SystemProbe + RootFiles + SystemServices),
 ) -> Result<(), std::io::Error> {
     println!("🔋 Enforcing UPower Critical Shutdown at 5%...");
 
@@ -1058,8 +1050,6 @@ fn configure_upower(
     if !needs_update {
         return Ok(());
     }
-
-    // sys.write_string_to_file(upower_conf.to_str().unwrap(), &lines.join("\n"))?;
 
     sys.install_string_to_root_file(upower_conf, &lines.join("\n"), "644")?;
 

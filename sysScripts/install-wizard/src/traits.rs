@@ -103,7 +103,6 @@ pub trait UserConfig {
     fn create_user_link(&self, target: &Path, dest: &Path) -> IoResult<()>;
     /// Move an existing entry, including a dangling link, to a private sibling backup.
     fn backup_if_present(&self, dest: &Path) -> IoResult<Option<PathBuf>>;
-    fn write_string_to_file(&self, path: &str, content: &str) -> IoResult<()>;
     /// Atomically create or replace a writable, owned, single-link regular file.
     /// Never follow final links or fall back to truncation.
     fn publish_user_file(&self, path: &Path, content: &str) -> PublishResult;

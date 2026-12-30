@@ -4,7 +4,7 @@ use std::env::var;
 use std::fs;
 use std::fs::{
     DirBuilder, File, Permissions, create_dir_all, metadata, read, read_dir, read_to_string,
-    symlink_metadata, write,
+    symlink_metadata,
 };
 use std::io::{Error, ErrorKind, Write};
 use std::io::{Read, Seek};
@@ -186,36 +186,6 @@ impl UserConfig for LiveEnv {
         Ok(true)
     }
 
-    fn write_string_to_file(&self, path: &str, content: &str) -> Result<(), std::io::Error> {
-        let dest = Path::new(path);
-        // Preserve user-managed symlink and hard-link semantics. A replacement
-        // would break their link to the dotfiles checkout.
-        match symlink_metadata(dest) {
-            Ok(m)
-                if m.is_file()
-                    && m.nlink() == 1
-                    && m.uid() == rustix::process::geteuid().as_raw()
-                    && m.mode() & 0o7000 == 0 =>
-            {
-                let dir = dest
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or(Path::new("."));
-                let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-                if temp.as_file().metadata()?.gid() != m.gid() {
-                    return write(path, content);
-                }
-                temp.write_all(content.as_bytes())?;
-                temp.as_file().set_permissions(m.permissions())?;
-                temp.as_file().sync_all()?;
-                temp.persist(dest).map_err(|e| e.error)?;
-                File::open(dir)?.sync_all()
-            }
-            Ok(_) => write(path, content),
-            Err(e) if e.kind() == ErrorKind::NotFound => write(path, content),
-            Err(e) => Err(e),
-        }
-    }
     fn publish_user_file(&self, path: &Path, content: &str) -> PublishResult {
         user_files::publish(path, content, Publication::Managed)
     }
@@ -633,6 +603,7 @@ mod tests {
 #[cfg(test)]
 mod root_tests {
     use super::*;
+    use std::fs::write;
     #[test]
     fn linked_user_configs_keep_their_link_and_regular_writes_keep_their_mode() {
         let tmp = tempfile::tempdir().unwrap();
@@ -640,14 +611,10 @@ mod root_tests {
         let link = tmp.path().join("link");
         write(&file, "first").unwrap();
         std::fs::set_permissions(&file, Permissions::from_mode(0o640)).unwrap();
-        LiveEnv
-            .write_string_to_file(file.to_str().unwrap(), "second")
-            .unwrap();
+        LiveEnv.publish_user_file(&file, "second").unwrap();
         assert_eq!(metadata(&file).unwrap().mode() & 0o777, 0o640);
         std::os::unix::fs::symlink(&file, &link).unwrap();
-        LiveEnv
-            .write_string_to_file(link.to_str().unwrap(), "third")
-            .unwrap();
+        LiveEnv.edit_user_file_in_place(&link, "third").unwrap();
         assert!(link.is_symlink());
         assert_eq!(read_to_string(&file).unwrap(), "third");
     }

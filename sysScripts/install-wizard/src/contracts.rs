@@ -61,15 +61,12 @@ fn managed_links(sys: &(impl UserConfig + SystemProbe), base: &Path) {
     sys.create_dir_all(base).unwrap();
     let src = base.join("source");
     let dest = base.join("link");
-    sys.write_string_to_file(src.to_str().unwrap(), "original")
-        .unwrap();
-    sys.write_string_to_file(dest.to_str().unwrap(), "custom")
-        .unwrap();
+    sys.publish_user_file(&src, "original").unwrap();
+    sys.publish_user_file(&dest, "custom").unwrap();
     helpers::create_symlink(sys, &src, &dest).unwrap();
     helpers::create_symlink(sys, &src, &dest).unwrap();
     assert_eq!(sys.read_link(&dest).unwrap(), src);
-    sys.write_string_to_file(dest.to_str().unwrap(), "edited")
-        .unwrap();
+    sys.edit_user_file_in_place(&dest, "edited").unwrap();
     assert_eq!(sys.read_file_to_string(&src).unwrap(), "edited");
     assert!(sys.is_symlink(&dest));
     let backups: Vec<_> = sys
