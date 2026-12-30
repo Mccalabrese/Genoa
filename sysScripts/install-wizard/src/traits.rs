@@ -40,7 +40,7 @@ pub trait SystemProbe {
     fn is_regular_file(&self, path: &Path) -> IoResult<bool>;
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyPolicy {
     MissingOnly,
     NewerExecutable,
@@ -95,6 +95,29 @@ pub enum Publication {
     Managed,
     CreateOnly,
     Private,
+    Copy {
+        policy: CopyPolicy,
+        mode: u32,
+        modified: std::time::SystemTime,
+    },
+}
+
+impl Publication {
+    pub fn missing_only(self) -> bool {
+        matches!(
+            self,
+            Self::Copy {
+                policy: CopyPolicy::MissingOnly,
+                ..
+            }
+        )
+    }
+    pub fn copy_mode(self) -> Option<u32> {
+        match self {
+            Self::Copy { mode, .. } => Some(mode & 0o777),
+            _ => None,
+        }
+    }
 }
 
 // Path::file_name normalizes trailing slashes and "/.". Do not silently turn

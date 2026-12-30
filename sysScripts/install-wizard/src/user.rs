@@ -1078,16 +1078,21 @@ pub fn link_dotfiles_and_copy_resources(
     if sys.path_exists(&wallpaper_src) {
         if let Ok(entries) = sys.list_paths(&wallpaper_src) {
             sys.create_dir_all(&wallpaper_dest)?;
+            let mut copied = 0;
             for entry in entries {
                 if let Some(name) = entry.file_name() {
-                    let _ = sys.copy_user_file(
+                    match sys.copy_user_file(
                         &entry,
                         &wallpaper_dest.join(name),
                         CopyPolicy::MissingOnly,
-                    );
+                    ) {
+                        Ok(true) => copied += 1,
+                        Ok(false) => {}
+                        Err(error) => eprintln!("   ⚠️  Wallpaper {}: {error}", entry.display()),
+                    }
                 }
             }
-            println!("   ✅ Copied wallpapers to ~/Pictures/Wallpapers");
+            println!("   Copied {copied} new wallpapers to ~/Pictures/Wallpapers");
         }
     } else {
         println!("   ⚠️  'wallpapers' directory not found in repo root.");

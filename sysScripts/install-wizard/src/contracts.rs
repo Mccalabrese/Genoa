@@ -619,3 +619,31 @@ fn every_boot_path_operand_is_checked_before_execution() {
     invalid(&MockEnv::default());
     invalid(&LiveEnv);
 }
+
+#[test]
+fn mock_copy_preserves_binary_data_and_reports_post_commit_failure() {
+    use crate::mock_env::Operation;
+    let env = MockEnv::default();
+    let src = Path::new("/home/user/app");
+    let dir = Path::new("/home/user/bin");
+    let dest = dir.join("app");
+    env.fs
+        .borrow_mut()
+        .binary(src.to_str().unwrap().into(), vec![0, 255, 1]);
+    env.fs.borrow_mut().nodes.get_mut(src).unwrap().mode = 0o7755;
+    env.create_dir_all(dir).unwrap();
+    env.fail_next(Operation::SyncUserDirectory(dir.into()));
+    let error = env
+        .copy_user_file(src, &dest, CopyPolicy::NewerExecutable)
+        .unwrap_err();
+    assert!(matches!(
+        error.get_ref().unwrap().downcast_ref::<PublishError>(),
+        Some(PublishError::CommittedButNotDurable(_))
+    ));
+    assert_eq!(env.read_file_bytes(&dest).unwrap(), [0, 255, 1]);
+    assert_eq!(env.fs.borrow().nodes[&dest].mode, 0o755);
+    assert!(
+        !env.copy_user_file(src, &dest, CopyPolicy::NewerExecutable)
+            .unwrap()
+    );
+}

@@ -149,43 +149,7 @@ impl UserConfig for LiveEnv {
         }
     }
     fn copy_user_file(&self, src: &Path, dest: &Path, policy: CopyPolicy) -> std::io::Result<bool> {
-        let meta = metadata(src)?;
-        if !meta.is_file() {
-            return Ok(false);
-        }
-        if policy == CopyPolicy::NewerExecutable {
-            if meta.mode() & 0o111 == 0 {
-                return Ok(false);
-            }
-            match metadata(dest) {
-                Ok(existing) if existing.modified()? >= meta.modified()? => return Ok(false),
-                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-                _ => {}
-            }
-        }
-        // Stage next to the destination. Never truncate a link target or remove
-        // an installed binary until its replacement is complete.
-        let parent = dest.parent().ok_or(ErrorKind::InvalidInput)?;
-        if policy == CopyPolicy::MissingOnly && symlink_metadata(dest).is_ok() {
-            return Ok(false);
-        }
-        let mut stage = tempfile::NamedTempFile::new_in(parent)?;
-        let mut input = File::open(src)?;
-        std::io::copy(&mut input, stage.as_file_mut())?;
-        stage
-            .as_file()
-            .set_permissions(input.metadata()?.permissions())?;
-        stage.as_file().sync_all()?;
-        if policy == CopyPolicy::MissingOnly {
-            match stage.persist_noclobber(dest) {
-                Ok(_) => {}
-                Err(e) if e.error.kind() == ErrorKind::AlreadyExists => return Ok(false),
-                Err(e) => return Err(e.error),
-            }
-        } else {
-            stage.persist(dest).map_err(|e| e.error)?;
-        }
-        Ok(true)
+        user_files::copy(src, dest, policy)
     }
 
     fn publish_user_file(&self, path: &Path, content: &str) -> PublishResult {

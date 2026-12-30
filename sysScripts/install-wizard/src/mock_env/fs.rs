@@ -437,33 +437,28 @@ impl UserConfig for MockEnv {
         Ok(Some(backup))
     }
     fn copy_user_file(&self, src: &Path, dest: &Path, policy: CopyPolicy) -> Result<bool> {
-        let mut fs = self.fs.borrow_mut();
-        let input = fs.lookup(src)?;
-        if !input.file() {
+        let fs = self.fs.borrow();
+        let input = fs
+            .nodes
+            .get(&fs.resolve_entry(src)?)
+            .ok_or(ErrorKind::NotFound)?;
+        if matches!(input.kind, Kind::Symlink(_)) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if !input.file() || (policy == CopyPolicy::NewerExecutable && input.mode & 0o111 == 0) {
             return Ok(false);
         }
-        if !input.readable() {
+        if !input.readable() || self.unreadable_files.contains(super::key(src)?) {
             return Err(ErrorKind::PermissionDenied.into());
         }
-        if fs
-            .lookup(dest.parent().ok_or(ErrorKind::InvalidInput)?)?
-            .kind
-            != Kind::Directory
-        {
-            return Err(ErrorKind::NotADirectory.into());
-        }
-        if policy == CopyPolicy::MissingOnly && fs.nodes.contains_key(dest) {
-            return Ok(false);
-        }
-        if policy == CopyPolicy::NewerExecutable
-            && (input.mode & 0o111 == 0
-                || fs.lookup(dest).is_ok_and(|n| n.modified >= input.modified))
-        {
-            return Ok(false);
-        }
-        let copy = Node::new(input.kind.clone(), USER, input.mode);
-        fs.nodes.insert(dest.into(), copy);
-        Ok(true)
+        let policy = Publication::Copy {
+            policy,
+            mode: input.mode,
+            modified: input.modified,
+        };
+        let kind = input.kind.clone();
+        drop(fs);
+        Ok(self.publish_kind(dest, kind, policy)?)
     }
 
     fn create_dir_all(&self, path: &Path) -> Result<()> {
@@ -558,14 +553,32 @@ impl UserConfig for MockEnv {
 
 impl MockEnv {
     fn publish_user(&self, path: &Path, content: &str, policy: Publication) -> PublishResult {
-        let parent = self
-            .commit_user_file(path, content, policy)
-            .map_err(PublishError::BeforeCommit)?;
+        self.publish_kind(path, Kind::Text(content.into()), policy)
+            .map(drop)
+    }
+    fn publish_kind(
+        &self,
+        path: &Path,
+        kind: Kind,
+        policy: Publication,
+    ) -> std::result::Result<bool, PublishError> {
+        let Some(parent) = self
+            .commit_user_file(path, kind, policy)
+            .map_err(PublishError::BeforeCommit)?
+        else {
+            return Ok(false);
+        };
         self.record(Operation::SyncUserDirectory(parent))
-            .map_err(PublishError::CommittedButNotDurable)
+            .map_err(PublishError::CommittedButNotDurable)?;
+        Ok(true)
     }
 
-    fn commit_user_file(&self, path: &Path, content: &str, policy: Publication) -> Result<PathBuf> {
+    fn commit_user_file(
+        &self,
+        path: &Path,
+        kind: Kind,
+        policy: Publication,
+    ) -> Result<Option<PathBuf>> {
         let mut fs = self.fs.borrow_mut();
         let dest = fs.resolve_entry(path)?;
         let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
@@ -590,6 +603,9 @@ impl MockEnv {
             0o644
         };
         if let Some(old) = fs.nodes.get(&dest) {
+            if policy.missing_only() {
+                return Ok(None);
+            }
             if policy == Publication::CreateOnly {
                 return Err(ErrorKind::AlreadyExists.into());
             }
@@ -599,6 +615,11 @@ impl MockEnv {
             if old.uid != USER || old.permissions() & 2 == 0 {
                 return Err(ErrorKind::PermissionDenied.into());
             }
+            if let Publication::Copy { modified, .. } = policy
+                && old.modified >= modified
+            {
+                return Ok(None);
+            }
             if policy == Publication::Managed {
                 if gid != old.gid {
                     return Err(ErrorKind::PermissionDenied.into());
@@ -607,10 +628,10 @@ impl MockEnv {
             }
         }
         self.record(Operation::PublishUserFile(path.into()))?;
-        let mut node = Node::new(Kind::Text(content.into()), USER, mode);
+        let mut node = Node::new(kind, USER, policy.copy_mode().unwrap_or(mode));
         node.gid = gid;
         fs.nodes.insert(dest, node);
-        Ok(parent.into())
+        Ok(Some(parent.into()))
     }
     fn publish(&self, dest: &Path, kind: Kind, mode: u32) -> Result<bool> {
         let mut fs = self.fs.borrow_mut();
