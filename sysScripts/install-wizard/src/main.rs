@@ -27,9 +27,7 @@ mod kernel_cmdline;
 mod live_env;
 #[cfg(test)]
 mod mock_env;
-#[cfg(test)]
 mod root_helper;
-#[cfg(test)]
 mod root_protocol;
 mod session;
 mod traits;
@@ -418,6 +416,9 @@ fn parse_run_options(args: &[String]) -> RunOptions {
 // ---------- Main Execution ------_-------
 
 fn main() {
+    if let Some(code) = root_helper::dispatch() {
+        std::process::exit(code);
+    }
     // Check process credentials before resolving per-user paths. Keep the
     // sudo-session guard even when sudo selected a non-root account.
     if rustix::process::geteuid().is_root() || std::env::var_os("SUDO_USER").is_some() {
@@ -472,6 +473,10 @@ fn main() {
 
     if let Err(e) = live_sys.authenticate() {
         eprintln!("❌ Sudo required: {e}");
+        std::process::exit(1);
+    }
+    if let Err(e) = live_sys.prepare_root_helper() {
+        eprintln!("❌ Cannot prepare the root file helper: {e}");
         std::process::exit(1);
     }
     if refresh_mode {

@@ -1,3 +1,4 @@
+use crate::root_protocol::Action;
 use crate::traits::*;
 use rustix::fs::{Mode, OFlags, open};
 use std::env::var;
@@ -291,6 +292,12 @@ impl UserCommands for LiveEnv {
 
 mod system;
 
+impl LiveEnv {
+    pub fn prepare_root_helper(&self) -> std::io::Result<()> {
+        root::prepare()
+    }
+}
+
 impl RootFiles for LiveEnv {
     fn install_string_to_root_file(
         &self,
@@ -298,46 +305,26 @@ impl RootFiles for LiveEnv {
         content: &str,
         mode: &str,
     ) -> std::io::Result<bool> {
-        let bits = root_mode(mode)?;
-        root::check_parents(dest, false)?;
-        if root_contents_match(dest, content, bits)? {
-            return Ok(false);
-        }
+        let action = Action::Publish(root_mode(mode)?);
+        action.authorize(dest)?;
         let mut temp = tempfile::tempfile()?;
         temp.write_all(content.as_bytes())?;
         temp.rewind()?;
-        root::publish(temp, dest, mode)?;
-        Ok(true)
+        root::request(action, dest, Some(temp))
     }
     fn install_file_to_root(&self, source: &Path, dest: &Path, mode: &str) -> std::io::Result<()> {
-        root_mode(mode)?;
-        root::check_parents(dest, false)?;
-        regular_destination(dest)?;
-        let input = open_regular(source)?;
-        root::publish(input, dest, mode)
+        let action = Action::Publish(root_mode(mode)?);
+        action.authorize(dest)?;
+        root::request(action, dest, Some(open_regular(source)?)).map(drop)
     }
     fn create_root_dir_all(&self, path: &Path) -> std::io::Result<()> {
-        root::check_parents(path, true)?;
-        let name = root_path(path)?;
-        match symlink_metadata(path) {
-            Ok(meta) if !meta.is_dir() => return Err(ErrorKind::NotADirectory.into()),
-            Ok(meta) if meta.uid() != 0 || meta.mode() & 0o022 != 0 => {
-                return Err(ErrorKind::PermissionDenied.into());
-            }
-            Ok(_) => return Ok(()),
-            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-        command::run(
-            command::elevated("install")
-                .args(["-d", "-m", "755", "-o", "root", "-g", "root", "--", name]),
-        )
+        root::request(Action::Ensure, path, None).map(drop)
     }
     fn remove_root_regular_file(&self, path: &Path) -> std::io::Result<bool> {
-        root::remove(path, false)
+        root::request(Action::Remove, path, None)
     }
     fn remove_root_symlink(&self, path: &Path) -> std::io::Result<bool> {
-        root::remove(path, true)
+        root::request(Action::Unlink, path, None)
     }
 }
 
@@ -373,42 +360,6 @@ fn open_regular(path: &Path) -> std::io::Result<File> {
         ));
     }
     Ok(file)
-}
-
-fn regular_destination(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
-    match symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => Ok(Some(meta)),
-        Ok(_) => Err(Error::new(
-            ErrorKind::InvalidInput,
-            format!("Expected a regular file at {}", path.display()),
-        )),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-fn root_contents_match(path: &Path, content: &str, mode: u32) -> std::io::Result<bool> {
-    let Some(meta) = regular_destination(path)? else {
-        return Ok(false);
-    };
-    if meta.uid() != 0
-        || meta.gid() != 0
-        || meta.mode() & 0o7777 != mode
-        || meta.len() != content.len() as u64
-    {
-        return Ok(false);
-    }
-    match open_regular(path) {
-        Ok(file) => {
-            let mut bytes = Vec::new();
-            file.take(meta.len().saturating_add(1))
-                .read_to_end(&mut bytes)?;
-            Ok(bytes == content.as_bytes())
-        }
-        // The installer runs unprivileged and cannot compare root-only backups.
-        Err(e) if e.kind() == ErrorKind::PermissionDenied && mode == 0o600 => Ok(false),
-        Err(e) => Err(e),
-    }
 }
 
 // sudo and bootctl can both exit 1. Only accept explicit negative replies.
@@ -656,12 +607,12 @@ mod root_tests {
         assert_eq!(metadata(&dir).unwrap().mode() & 0o777, 0o700);
     }
     #[test]
-    fn root_installs_reject_special_entries_and_metadata_drift() {
+    fn root_installs_reject_unlisted_paths_before_elevation() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("wrapper");
         write(&file, "same").unwrap();
         std::fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
-        assert!(!root_contents_match(&file, "same", 0o755).unwrap());
+        assert!(open_regular(&file).is_ok());
         let link = tmp.path().join("link");
         std::os::unix::fs::symlink(&file, &link).unwrap();
         for dest in [
@@ -677,6 +628,10 @@ mod root_tests {
             );
             assert!(LiveEnv.install_file_to_root(&file, dest, "755").is_err());
         }
-        assert!(LiveEnv.install_file_to_root(&link, &file, "755").is_err());
+        assert!(
+            LiveEnv
+                .install_file_to_root(&link, Path::new("/usr/local/bin/genoa-lock"), "755")
+                .is_err()
+        );
     }
 }

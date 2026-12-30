@@ -5,6 +5,7 @@ use crate::traits::{root_mode, root_path};
 use std::io::{Error, ErrorKind, Result};
 use std::path::Path;
 
+pub const HELPER: &str = "/usr/local/bin/genoa-root-files";
 pub const VERSION: &str = "--genoa-root-files-v1";
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 

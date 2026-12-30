@@ -136,7 +136,14 @@ pub(super) fn apply(
         && let Err(error) =
             sys.install_string_to_root_file(Path::new(KERNEL_CMDLINE_PATH), &plan.updated, "644")
     {
-        if retry {
+        // A missing reply or a failed directory sync may leave the new
+        // command line visible. Never undo just the matching hooks then.
+        if retry
+            || error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<crate::root_protocol::Failure>())
+                .is_some_and(|e| !matches!(e, crate::root_protocol::Failure::Rejected(_)))
+        {
             return Err(Error::other(format!(
                 "LUKS command line write failed: {error}. {} Do not reboot until repaired.",
                 manual_recovery()

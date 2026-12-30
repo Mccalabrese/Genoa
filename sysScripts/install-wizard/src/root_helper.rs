@@ -1,7 +1,7 @@
 //! One operation per invocation. The only production starting point is /.
 //! Directory descriptors pin each lookup. Other privileged writers are trusted,
 //! and rechecks catch concurrent changes without serializing administrators.
-use crate::root_protocol::{Action, Failure, Outcome, Request};
+use crate::root_protocol::{self, Action, Failure, HELPER, Outcome, Request, VERSION};
 use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
 use rustix::process::{Gid, Uid};
@@ -10,6 +10,42 @@ use std::fs::{File, Metadata, Permissions};
 use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
+
+// The installed copy has exactly one entry point. Never enter the ordinary
+// installer from it, and never run a worker out of the user's build tree.
+pub fn dispatch() -> Option<i32> {
+    let installed = std::env::current_exe().is_ok_and(|p| p == Path::new(HELPER));
+    if !installed && std::env::args_os().nth(1).as_deref() != Some(OsStr::new(VERSION)) {
+        return None;
+    }
+    let outcome = if installed && rustix::process::geteuid().is_root() {
+        run()
+    } else {
+        Err(Error::from(ErrorKind::PermissionDenied).into())
+    };
+    if let Err(error) = &outcome {
+        eprintln!("genoa-root-files: {error}");
+    }
+    println!("{}", root_protocol::reply(&outcome));
+    Some(i32::from(outcome.is_err()))
+}
+
+fn run() -> Outcome {
+    let args = std::env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| Error::from(ErrorKind::InvalidInput))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let request = Request::parse(&args)?;
+    let root = Root {
+        dir: File::open("/")?,
+        uid: Uid::ROOT,
+        gid: Gid::ROOT,
+    };
+    root.execute(&request, std::io::stdin().lock(), File::sync_all)
+}
 
 struct Root {
     dir: File,

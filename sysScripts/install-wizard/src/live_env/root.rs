@@ -1,182 +1,142 @@
-//! Only operate below root-controlled directories. We assume other root processes
-//! are trusted. These checks do not serialize competing administrators.
-use super::command::{elevated, output as run};
-use super::{regular_destination, root_mode, root_path};
+//! Bootstrap once from the running installer, then use a single authenticated
+//! worker per operation. No sudoers exception: the worker installs executable
+//! code, so authorization to invoke it is equivalent to full root access.
+use super::command;
+use crate::root_protocol::{self, Action, Failure, HELPER, Request};
 use std::fs::{File, symlink_metadata};
-use std::io::{Error, ErrorKind, Result};
+use std::io::{Error, ErrorKind, Read, Result};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::Stdio;
 
-/// Walk from / so that no untrusted component can redirect a later lookup.
-/// Only directory creation is allowed to encounter missing ancestors.
-pub(super) fn check_parents(path: &Path, creating: bool) -> Result<()> {
-    root_path(path)?;
-    let mut parents = path.ancestors().skip(1).collect::<Vec<_>>();
-    while let Some(dir) = parents.pop() {
-        match symlink_metadata(dir) {
-            Ok(m) if m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0 => {}
-            Ok(_) => {
-                return Err(Error::new(
-                    ErrorKind::PermissionDenied,
-                    format!("Untrusted root directory {}", dir.display()),
-                ));
-            }
-            Err(e) if creating && e.kind() == ErrorKind::NotFound => break,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
+pub(super) fn request(action: Action, path: &Path, source: Option<File>) -> Result<bool> {
+    let len = match &source {
+        Some(file) => file.metadata()?.len(),
+        None => 0,
+    };
+    let req = Request::new(action, path, len)?;
+    let child = command::system("sudo")
+        .args(["--", HELPER])
+        .args(req.args())
+        .stdin(source.map_or_else(Stdio::null, Stdio::from))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    let output = child
+        .wait_with_output()
+        .map_err(|e| Error::other(Failure::Unconfirmed(e)))?;
+    let detail = Error::other(format!(
+        "{action:?} at {} ({})",
+        path.display(),
+        output.status
+    ));
+    root_protocol::decode(output.status.success(), &output.stdout, detail).map_err(Error::other)
 }
 
-pub(super) fn publish(source: File, dest: &Path, mode: &str) -> Result<()> {
-    check_parents(dest, false)?;
-    publish_with(source, dest, mode, (0, 0), elevated)
-}
-
-// Pass the open source on stdin. No elevated process resolves a user-owned
-// build path or temporary filename. Use a sibling so rename stays on one mount.
-fn publish_with(
-    source: File,
-    dest: &Path,
-    mode: &str,
-    owner: (u32, u32),
-    command: fn(&str) -> Command,
-) -> Result<()> {
-    let bits = root_mode(mode)?;
-    let len = source.metadata()?.len();
-    let parent = dest.parent().ok_or(ErrorKind::InvalidInput)?;
-    let template = parent.join(".genoa-install.XXXXXXXXXX");
-    let output = run(command("mktemp").arg("--").arg(template))?;
-    let stage = Path::new(output.strip_suffix('\n').ok_or(ErrorKind::InvalidData)?);
-    if stage.parent() != Some(parent)
-        || stage == dest
-        || !stage
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|s| s.strip_prefix(".genoa-install."))
-            .is_some_and(|s| s.len() == 10 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
-    {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "Unexpected staging path",
-        ));
-    }
-    let result = (|| {
-        run(command("install")
-            .args([
-                "-T",
-                "-m",
-                mode,
-                "-o",
-                &owner.0.to_string(),
-                "-g",
-                &owner.1.to_string(),
-                "--",
-                "/dev/stdin",
-            ])
-            .arg(stage)
-            .stdin(source))?;
-        let meta = symlink_metadata(stage)?;
-        if !meta.is_file()
-            || meta.len() != len
-            || meta.mode() & 0o7777 != bits
-            || (meta.uid(), meta.gid()) != owner
-        {
-            return Err(Error::other(format!(
-                "Incomplete installation of {}",
-                dest.display()
-            )));
-        }
-        run(command("sync").arg("--").arg(stage))?;
-        regular_destination(dest)?;
-        run(command("mv").args(["-fT", "--"]).arg(stage).arg(dest))?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = run(command("rm").args(["-f", "--"]).arg(stage));
-    }
-    result?;
-    run(command("sync").arg("--").arg(parent)).map_err(|e| {
-        Error::other(format!(
-            "Installed {} but failed to sync its directory: {e}",
-            dest.display()
-        ))
-    })?;
-    Ok(())
-}
-
-/// Removal never follows the last component. The caller specifies the only
-/// acceptable entry type, keeping link retirement separate from regular files.
-pub(super) fn remove(path: &Path, symlink: bool) -> Result<bool> {
-    match check_parents(path, false) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-        result => result?,
-    }
-    match symlink_metadata(path) {
-        Ok(m) if (symlink && m.is_symlink()) || (!symlink && m.is_file()) => {}
-        Ok(_) => {
+// Only the fixed bootstrap path needs to be searchable by the caller.
+// No unprivileged metadata probes are made on worker request destinations.
+fn check_directory(parent: &Path) -> Result<()> {
+    let mut dirs = parent.ancestors().collect::<Vec<_>>();
+    while let Some(dir) = dirs.pop() {
+        let meta = symlink_metadata(dir)?;
+        if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
             return Err(Error::new(
-                ErrorKind::InvalidInput,
-                format!("Unexpected file type at {}", path.display()),
+                ErrorKind::PermissionDenied,
+                format!("Untrusted helper directory {}", dir.display()),
             ));
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
     }
-    run(elevated("rm").arg("--").arg(path))?;
-    run(elevated("sync")
-        .arg("--")
-        .arg(path.parent().ok_or(ErrorKind::InvalidInput)?))?;
-    Ok(true)
+    Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-    fn local(program: &str) -> Command {
-        super::super::command::system(program)
+fn verified_copy(path: &Path) -> Result<Option<File>> {
+    let m = match symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !m.is_file() || m.nlink() != 1 || m.uid() != 0 || m.gid() != 0 || m.mode() & 0o7777 != 0o755
+    {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            format!("Untrusted helper {}", path.display()),
+        ));
     }
-    fn fail_before_rename(program: &str) -> Command {
-        if program == "mv" {
-            local("false")
-        } else {
-            local(program)
+    let mut running = File::open("/proc/self/exe")?;
+    let mut copy = super::open_regular(path)?;
+    if copy.metadata()?.len() != running.metadata()?.len() {
+        return Ok(None);
+    }
+    let mut a = [0; 16384];
+    let mut b = [0; 16384];
+    loop {
+        let n = running.read(&mut a)?;
+        if n == 0 {
+            return Ok(Some(copy));
+        }
+        copy.read_exact(&mut b[..n])?;
+        if a[..n] != b[..n] {
+            return Ok(None);
         }
     }
-    #[test]
-    fn staged_copy_survives_source_rename_and_preserves_old_file_on_failure() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("source");
-        let dst = tmp.path().join("dest");
-        fs::write(&src, [0, 255, 1]).unwrap();
-        fs::write(&dst, "original").unwrap();
-        let meta = fs::metadata(&dst).unwrap();
-        let owner = (meta.uid(), meta.gid());
-        assert!(
-            publish_with(
-                File::open(&src).unwrap(),
-                &dst,
-                "644",
-                owner,
-                fail_before_rename
-            )
-            .is_err()
-        );
-        assert_eq!(fs::read(&dst).unwrap(), b"original");
-        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
-        let input = File::open(&src).unwrap();
-        fs::remove_file(&src).unwrap();
-        fs::write(&src, "different").unwrap();
-        publish_with(input, &dst, "755", owner, local).unwrap();
-        assert_eq!(fs::read(&dst).unwrap(), [0, 255, 1]);
-        assert_eq!(fs::metadata(&dst).unwrap().mode() & 0o7777, 0o755);
-        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+}
+
+pub(super) fn prepare() -> Result<()> {
+    let dest = Path::new(HELPER);
+    let parent = dest.parent().ok_or(ErrorKind::InvalidInput)?;
+    check_directory(parent)?;
+    if verified_copy(dest)?.is_some() {
+        return Ok(());
     }
-    #[test]
-    fn no_privileged_writes_under_a_user_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(check_parents(&dir.path().join("dest"), false).is_err());
+
+    // Keep the previous worker intact until we have verified and synced its
+    // replacement. No privileged command resolves a Cargo or checkout path.
+    let mut nonce = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+    let stage = parent.join(format!(
+        ".genoa-root-files.{:032x}",
+        u128::from_ne_bytes(nonce)
+    ));
+    if stage.try_exists()? {
+        return Err(ErrorKind::AlreadyExists.into());
     }
+    let result = (|| {
+        command::run(
+            command::elevated("install")
+                .args([
+                    "-T",
+                    "-o",
+                    "root",
+                    "-g",
+                    "root",
+                    "-m",
+                    "755",
+                    "--",
+                    "/dev/stdin",
+                ])
+                .arg(&stage)
+                .stdin(File::open("/proc/self/exe")?),
+        )?;
+        verified_copy(&stage)?
+            .ok_or_else(|| Error::other("Helper differs from running installer"))?
+            .sync_all()?;
+        command::run(
+            command::elevated("mv")
+                .args(["-fT", "--"])
+                .arg(&stage)
+                .arg(dest),
+        )
+    })();
+    if let Err(error) = result {
+        if let Err(cleanup) = command::run(command::elevated("rm").args(["-f", "--"]).arg(&stage)) {
+            return Err(Error::other(format!(
+                "{error}. Cleanup of {} failed: {cleanup}",
+                stage.display()
+            )));
+        }
+        return Err(error);
+    }
+    File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| Error::other(Failure::Committed(e)))
 }
