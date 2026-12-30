@@ -10,23 +10,6 @@ use std::path::{Path, PathBuf};
 const NEW_REPO_DIR: &str = "Genoa";
 const LEGACY_REPO_DIR: &str = "rust-wayland-power";
 
-// Match whole GitHub paths so a fork like Genoa-dev-fork or a mirror stays untouched.
-fn migrated_genoa_origin(origin: &str) -> Option<String> {
-    for prefix in [
-        "https://github.com/",
-        "git@github.com:",
-        "ssh://git@github.com/",
-    ] {
-        if let Some(path) = origin.strip_prefix(prefix) {
-            let repo = path.strip_suffix(".git").unwrap_or(path);
-            if matches!(repo, "Mccalabrese/rust-wayland-power" | "Mccalabrese/Genoa") {
-                return Some(format!("{prefix}genoa-linux/Genoa.git"));
-            }
-        }
-    }
-    None
-}
-
 /// Silently transitions existing users from the legacy hardcoded paths
 /// to the new dynamic, config-driven architecture.
 pub fn migrate_legacy_users(sys: &(impl SystemProbe + UserConfig + UserCommands), home: &Path) {
