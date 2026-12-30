@@ -2,7 +2,7 @@
 //! exact argument bytes, including separators. Never accept path prefixes,
 //! alternate modes, source paths, or command names from the caller.
 use crate::traits::{root_mode, root_path};
-use std::io::{Error, ErrorKind, Result};
+use std::io::{Error, ErrorKind, Read, Result};
 use std::path::Path;
 
 pub const HELPER: &str = "/usr/local/bin/genoa-root-files";
@@ -144,6 +144,22 @@ impl<'a> Request<'a> {
             Path::new(path),
             len.parse().map_err(|_| ErrorKind::InvalidInput)?,
         )
+    }
+}
+
+/// Compare streams without buffering a second executable in memory.
+pub fn same_bytes(mut expected: impl Read, mut actual: impl Read) -> Result<bool> {
+    let mut a = [0; 16384];
+    let mut b = [0; 16384];
+    loop {
+        let n = expected.read(&mut a)?;
+        if n == 0 {
+            return Ok(actual.read(&mut b[..1])? == 0);
+        }
+        actual.read_exact(&mut b[..n])?;
+        if a[..n] != b[..n] {
+            return Ok(false);
+        }
     }
 }
 

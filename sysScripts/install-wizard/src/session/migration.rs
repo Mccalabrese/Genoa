@@ -597,6 +597,29 @@ mod tests {
     }
 
     #[test]
+    fn command_line_commit_or_lost_reply_keeps_both_new_inputs_pending() {
+        use crate::root_protocol::Failure;
+        for failure in [
+            Failure::Committed(Error::other("sync")),
+            Failure::Unconfirmed(Error::other("lost reply")),
+        ] {
+            let env = fixture();
+            *env.after_publish.borrow_mut() = Some((KERNEL_CMDLINE_PATH.into(), failure));
+            assert!(
+                migrate(&env)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Do not reboot")
+            );
+            assert_eq!(env.fs.borrow()[MKINITCPIO_CONFIG_PATH], NEW);
+            assert_eq!(env.fs.borrow()[KERNEL_CMDLINE_PATH], UPDATED);
+            assert!(pending(&env).unwrap());
+            migrate(&env).unwrap();
+            assert!(!pending(&env).unwrap());
+        }
+    }
+
+    #[test]
     fn failed_second_write_restores_hooks_and_retains_the_retry() {
         let env = fixture();
         env.fail_next(install(KERNEL_CMDLINE_PATH));

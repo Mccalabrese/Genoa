@@ -67,6 +67,7 @@ impl Operation {
 pub struct MockEnv {
     pub operations: RefCell<Vec<Operation>>,
     failures: RefCell<Vec<Operation>>,
+    pub after_publish: RefCell<Option<(std::path::PathBuf, crate::root_protocol::Failure)>>,
     pub fs: RefCell<fs::FileSystem>,
     pub discovery: RefCell<HashMap<Discovery, IoResult<Option<String>>>>,
     pub boot_outputs: RefCell<HashMap<BootQuery, String>>,

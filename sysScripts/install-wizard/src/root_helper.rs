@@ -80,24 +80,20 @@ impl Root {
         m.uid() == self.uid.as_raw() && m.gid() == self.gid.as_raw() && m.mode() & 0o7777 == mode
     }
 
-    fn execute(
+    fn walk(
         &self,
         req: &Request<'_>,
-        source: impl Read,
+        created: &mut bool,
         sync_dir: fn(&File) -> Result<()>,
-    ) -> Outcome {
+    ) -> Result<Option<File>> {
         let ensure = req.action == Action::Ensure;
         let target = if ensure {
             req.path
         } else {
-            req.path
-                .parent()
-                .ok_or(ErrorKind::InvalidInput)
-                .map_err(Error::from)?
+            req.path.parent().ok_or(ErrorKind::InvalidInput)?
         };
         let mut dir = self.dir.try_clone()?;
         self.check_dir(&dir)?;
-        let mut created = false;
         for part in target
             .strip_prefix("/")
             .map_err(|_| Error::from(ErrorKind::InvalidInput))?
@@ -114,25 +110,44 @@ impl Root {
             let child = match open() {
                 Ok(child) => child,
                 Err(Errno::NOENT) if ensure => {
-                    fs::mkdirat(&dir, part, Mode::from_raw_mode(0o700)).map_err(Error::from)?;
+                    fs::mkdirat(&dir, part, Mode::from_raw_mode(0o700))?;
                     // Never adopt a pre-existing directory, including a raced mkdir.
-                    let child = open().map_err(Error::from).map_err(Failure::Committed)?;
-                    self.set_metadata(&child, 0o755)
-                        .and_then(|()| child.sync_all())
-                        .and_then(|()| sync_dir(&dir))
-                        .map_err(Failure::Committed)?;
-                    created = true;
+                    *created = true;
+                    let child = open()?;
+                    self.set_metadata(&child, 0o755)?;
+                    child.sync_all()?;
+                    sync_dir(&dir)?;
                     child
                 }
                 Err(Errno::NOENT) if matches!(req.action, Action::Remove | Action::Unlink) => {
-                    return Ok(false);
+                    return Ok(None);
                 }
-                Err(e) => return Err(Error::from(e).into()),
+                Err(e) => return Err(e.into()),
             };
             self.check_dir(&child)?;
             dir = child;
         }
-        if ensure {
+        Ok(Some(dir))
+    }
+
+    fn execute(
+        &self,
+        req: &Request<'_>,
+        source: impl Read,
+        sync_dir: fn(&File) -> Result<()>,
+    ) -> Outcome {
+        let mut created = false;
+        let Some(dir) = self.walk(req, &mut created, sync_dir).map_err(|e| {
+            if created {
+                Failure::Committed(e)
+            } else {
+                Failure::Rejected(e)
+            }
+        })?
+        else {
+            return Ok(false);
+        };
+        if req.action == Action::Ensure {
             return Ok(created);
         }
         let name = req
@@ -160,9 +175,7 @@ impl Root {
                         )
                         .map_err(Error::from)?,
                     );
-                    let mut existing = Vec::new();
-                    file.take(req.len + 1).read_to_end(&mut existing)?;
-                    if bytes == existing {
+                    if root_protocol::same_bytes(bytes.as_slice(), file)? {
                         return Ok(false);
                     }
                 }
@@ -254,50 +267,4 @@ fn inspect(dir: &File, name: &OsStr, action: Action) -> Result<Option<Metadata>>
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-    fn fixture() -> (tempfile::TempDir, Root) {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = Root {
-            dir: File::open(tmp.path()).unwrap(),
-            uid: rustix::process::geteuid(),
-            gid: rustix::process::getegid(),
-        };
-        (tmp, root)
-    }
-
-    #[test]
-    fn private_backup_is_idempotent_below_restricted_parents() {
-        let (tmp, root) = fixture();
-        let folder = Path::new("/etc/genoa/migrations");
-        let ensure = Request::new(Action::Ensure, folder, 0).unwrap();
-        assert!(
-            root.execute(&ensure, std::io::empty(), File::sync_all)
-                .unwrap()
-        );
-        for (path, mode) in [("etc", 0o750), ("etc/genoa/migrations", 0o700)] {
-            let path = tmp.path().join(path);
-            assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o755);
-            fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
-            assert!(
-                !root
-                    .execute(&ensure, std::io::empty(), File::sync_all)
-                    .unwrap()
-            );
-            assert_eq!(fs::metadata(path).unwrap().mode() & 0o7777, mode);
-        }
-        let path = folder.join("kernel-cmdline.pre-systemd-initramfs-v1");
-        let request = Request::new(Action::Publish(0o600), &path, 3).unwrap();
-        for (bytes, changed) in [("old", true), ("old", false), ("new", true)] {
-            assert_eq!(
-                root.execute(&request, bytes.as_bytes(), File::sync_all)
-                    .unwrap(),
-                changed
-            );
-        }
-        let file = tmp.path().join(path.strip_prefix("/").unwrap());
-        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o7777, 0o600);
-        assert_eq!(fs::read(file).unwrap(), b"new");
-    }
-}
+mod tests;

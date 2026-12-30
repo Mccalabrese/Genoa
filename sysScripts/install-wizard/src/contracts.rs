@@ -537,19 +537,35 @@ fn root_removal_checks_ancestors_before_reporting_absence() {
     let env = MockEnv::default();
     env.fs
         .borrow_mut()
-        .link("/etc/redirect".into(), "/etc/kernel".into());
-    for path in ["/tmp/missing", "/etc/redirect/absent"] {
-        assert_eq!(
-            env.remove_root_regular_file(Path::new(path))
-                .unwrap_err()
-                .kind(),
-            ErrorKind::PermissionDenied
-        );
-        assert_eq!(
-            env.remove_root_symlink(Path::new(path)).unwrap_err().kind(),
-            ErrorKind::PermissionDenied
-        );
-    }
+        .link("/etc/genoa".into(), "/etc/kernel".into());
+    let path = Path::new("/etc/genoa/migrations/nvidia-initramfs.pending");
+    assert_eq!(
+        env.remove_root_regular_file(path).unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+    env.fs.borrow_mut().remove("/etc/genoa");
+    env.fs
+        .borrow_mut()
+        .nodes
+        .get_mut(Path::new("/etc"))
+        .unwrap()
+        .mode = 0o777;
+    assert_eq!(
+        env.remove_root_regular_file(path).unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        env.remove_root_symlink(Path::new("/etc/tlp.conf"))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::PermissionDenied
+    );
+    env.fs
+        .borrow_mut()
+        .nodes
+        .get_mut(Path::new("/etc"))
+        .unwrap()
+        .mode = 0o755;
     assert!(
         !env.remove_root_regular_file(Path::new("/etc/genoa/migrations/nvidia-initramfs.pending"))
             .unwrap()

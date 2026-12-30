@@ -335,7 +335,15 @@ impl SystemProbe for MockEnv {
         if self.unreadable_files.contains(super::key(path)?) {
             return Err(ErrorKind::PermissionDenied.into());
         }
-        let node = fs.lookup(path)?;
+        let resolved = fs.resolve_link(path)?;
+        if resolved
+            .ancestors()
+            .skip(1)
+            .any(|dir| fs.nodes.get(dir).is_some_and(|n| n.permissions() & 1 == 0))
+        {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let node = fs.nodes.get(&resolved).ok_or(ErrorKind::NotFound)?;
         if !node.readable() {
             return Err(ErrorKind::PermissionDenied.into());
         }
@@ -618,10 +626,7 @@ impl MockEnv {
         fs.parents(dest, false)?;
         let wanted = Node::new(kind, 0, mode);
         if let Some(node) = fs.nodes.get(dest) {
-            if !node.file() {
-                return Err(ErrorKind::InvalidInput.into());
-            }
-            if node.nlink != 1 {
+            if !node.file() || node.nlink != 1 {
                 return Err(ErrorKind::InvalidInput.into());
             }
             if node.uid == 0
@@ -634,6 +639,13 @@ impl MockEnv {
         }
         self.record(Operation::publish(dest, mode))?;
         fs.nodes.insert(dest.into(), wanted);
+        if let Some((_, failure)) = self
+            .after_publish
+            .borrow_mut()
+            .take_if(|(path, _)| path == dest)
+        {
+            return Err(Error::other(failure));
+        }
         Ok(true)
     }
 }
@@ -709,6 +721,29 @@ impl RootFiles for MockEnv {
 mod tests {
     use super::*;
     #[test]
+    fn privileged_comparison_can_search_a_restricted_directory() {
+        let env = MockEnv::default();
+        let path = Path::new("/etc/genoa/kernel-policy");
+        env.create_root_dir_all(path.parent().unwrap()).unwrap();
+        for mode in [0o700, 0o750] {
+            env.fs
+                .borrow_mut()
+                .nodes
+                .get_mut(path.parent().unwrap())
+                .unwrap()
+                .mode = mode;
+            assert_eq!(
+                env.install_string_to_root_file(path, "lts", "644").unwrap(),
+                mode == 0o700
+            );
+            assert_eq!(
+                env.read_file_bytes(path).unwrap_err().kind(),
+                ErrorKind::PermissionDenied
+            );
+        }
+    }
+
+    #[test]
     fn protected_files_need_trusted_parents_and_obey_read_permissions() {
         let env = MockEnv::default();
         let path = Path::new("/etc/genoa/migrations/kernel-cmdline.pre-systemd-initramfs-v1");
@@ -719,6 +754,10 @@ mod tests {
         env.create_root_dir_all(path.parent().unwrap()).unwrap();
         env.install_string_to_root_file(path, "secret", "600")
             .unwrap();
+        assert!(
+            !env.install_string_to_root_file(path, "secret", "600")
+                .unwrap()
+        );
         assert_eq!(
             env.read_file_bytes(path).unwrap_err().kind(),
             ErrorKind::PermissionDenied
