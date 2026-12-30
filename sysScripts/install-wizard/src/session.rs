@@ -2398,8 +2398,8 @@ server_names = ['cloudflare']
         assert!(result.is_ok());
         assert_eq!(
             log.len(),
-            6,
-            "Expected exactly 6 commands to be run for session order enforcement"
+            7,
+            "Expected exactly 7 commands to be run for session order enforcement"
         );
         assert!(
             log[0].0 == "sudo"
@@ -2416,20 +2416,6 @@ server_names = ['cloudflare']
                 ])
         );
         assert!(
-            log[1].0 == "sudo"
-                && log[1].1.starts_with(&[
-                    "install".to_string(),
-                    "-m".to_string(),
-                    "644".to_string(),
-                    "-o".to_string(),
-                    "root".to_string(),
-                    "-g".to_string(),
-                    "root".to_string()
-                ])
-                && log[1].1.last()
-                    == Some(&"/etc/greetd/genoa-sessions/10-niri.desktop".to_string())
-        );
-        assert!(
             log[2].0 == "sudo"
                 && log[2].1.starts_with(&[
                     "install".to_string(),
@@ -2441,6 +2427,20 @@ server_names = ['cloudflare']
                     "root".to_string()
                 ])
                 && log[2].1.last()
+                    == Some(&"/etc/greetd/genoa-sessions/10-niri.desktop".to_string())
+        );
+        assert!(
+            log[3].0 == "sudo"
+                && log[3].1.starts_with(&[
+                    "install".to_string(),
+                    "-m".to_string(),
+                    "644".to_string(),
+                    "-o".to_string(),
+                    "root".to_string(),
+                    "-g".to_string(),
+                    "root".to_string()
+                ])
+                && log[3].1.last()
                     == Some(&"/etc/greetd/genoa-sessions/20-sway.desktop".to_string())
         );
     }
@@ -2477,11 +2477,11 @@ server_names = ['cloudflare']
         assert!(result.is_ok());
         assert_eq!(
             log.len(),
-            3,
-            "Expected script install plus greetd service commands when sessions are already current"
+            4,
+            "Expected script and directory install plus greetd service commands when sessions are already current"
         );
         assert_eq!(
-            log[1],
+            log[2],
             (
                 "sudo".to_string(),
                 vec![
@@ -2494,7 +2494,7 @@ server_names = ['cloudflare']
             )
         );
         assert_eq!(
-            log[2],
+            log[3],
             (
                 "sudo".to_string(),
                 vec![
@@ -2573,7 +2573,7 @@ server_names = ['cloudflare']
             .borrow_mut()
             .insert("/repo-root/tlp.conf".to_string(), "new config".to_string());
         env.mock_files.borrow_mut().insert(
-            "/etc/tlp.conf".to_string(),
+            "mock_symlink_target".to_string(),
             "legacy link target contents".to_string(),
         );
         env.symlink_paths.borrow_mut().insert(
@@ -2622,11 +2622,13 @@ server_names = ['cloudflare']
     #[test]
     fn test_enforce_session_order_missing_sessions_skips_greetd() {
         let env = MockEnv::default();
+        env.create_dir_all(Path::new("/usr/share/wayland-sessions"))
+            .unwrap();
         let result = enforce_session_order(&env, false, std::path::Path::new("/repo-root"));
         assert!(result.is_ok());
 
         let log = env.cmd_log.borrow();
-        assert_eq!(log.len(), 1, "Expected only proxy script install");
+        assert_eq!(log.len(), 2, "Expected proxy script and directory setup");
         assert!(
             log[0].0 == "sudo"
                 && log[0].1.starts_with(&[

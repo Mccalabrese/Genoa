@@ -1020,7 +1020,7 @@ mod tests {
         assert!(env.path_exists(Path::new("/etc/modprobe.d/nvidia.conf")));
         assert!(!env.path_exists(Path::new(udev)));
         let commands = env.cmd_log.borrow();
-        assert_eq!(commands[0].1.last().unwrap(), NVIDIA_REBUILD_PENDING);
+        assert_eq!(commands[1].1.last().unwrap(), NVIDIA_REBUILD_PENDING);
         assert!(
             !commands
                 .iter()
@@ -1048,11 +1048,11 @@ mod tests {
         assert!(apply_nvidia_configs(&NvidiaArch::Modern, &env).is_err());
         assert!(nvidia_rebuild_pending(&env).unwrap());
         assert_eq!(
-            env.cmd_log.borrow()[0].1.last().unwrap(),
+            env.cmd_log.borrow()[1].1.last().unwrap(),
             NVIDIA_REBUILD_PENDING
         );
         assert_eq!(
-            env.cmd_log.borrow()[1].1.last().unwrap(),
+            env.cmd_log.borrow()[2].1.last().unwrap(),
             "/etc/kernel/cmdline"
         );
         assert!(
