@@ -146,6 +146,58 @@ impl<'a> Request<'a> {
     }
 }
 
+/// Kept as the source of the io::Error returned through RootFiles.
+#[derive(Debug)]
+pub enum Failure {
+    Rejected(Error),
+    Committed(Error),
+    Unconfirmed(Error),
+}
+
+impl From<Error> for Failure {
+    fn from(e: Error) -> Self {
+        Self::Rejected(e)
+    }
+}
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected(e) => write!(f, "Root operation failed before commit: {e}"),
+            Self::Committed(e) => write!(f, "Root change visible, durability uncertain: {e}"),
+            Self::Unconfirmed(e) => write!(f, "Root operation outcome unknown: {e}"),
+        }
+    }
+}
+impl std::error::Error for Failure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Rejected(e) | Self::Committed(e) | Self::Unconfirmed(e) => Some(e),
+        }
+    }
+}
+
+pub type Outcome = std::result::Result<bool, Failure>;
+
+pub fn reply(outcome: &Outcome) -> &'static str {
+    match outcome {
+        Ok(true) => "changed",
+        Ok(false) => "unchanged",
+        Err(Failure::Rejected(_)) => "rejected",
+        Err(Failure::Committed(_)) => "committed",
+        Err(Failure::Unconfirmed(_)) => "unconfirmed",
+    }
+}
+
+pub fn decode(success: bool, stdout: &[u8], detail: Error) -> Outcome {
+    match (success, stdout) {
+        (true, b"changed\n") => Ok(true),
+        (true, b"unchanged\n") => Ok(false),
+        (false, b"rejected\n") => Err(Failure::Rejected(detail)),
+        (false, b"committed\n") => Err(Failure::Committed(detail)),
+        _ => Err(Failure::Unconfirmed(detail)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,5 +227,30 @@ mod tests {
         assert!(Request::parse(&args).is_err());
         assert!(Request::parse(&args[..3]).is_err());
         assert!(Request::new(Action::Unlink, Path::new("/etc/tlp.conf"), 1).is_err());
+    }
+
+    #[test]
+    fn missing_or_inconsistent_reply_does_not_promise_rollback() {
+        for outcome in [
+            Ok(true),
+            Ok(false),
+            Err(Failure::Rejected(Error::other("rejected"))),
+            Err(Failure::Committed(Error::other("sync"))),
+        ] {
+            let bytes = format!("{}\n", reply(&outcome));
+            let result = decode(outcome.is_ok(), bytes.as_bytes(), Error::other("status"));
+            assert_eq!(reply(&result), reply(&outcome));
+        }
+        for (status, bytes) in [
+            (false, ""),
+            (true, ""),
+            (false, "changed\n"),
+            (true, "rejected\n"),
+        ] {
+            assert!(matches!(
+                decode(status, bytes.as_bytes(), Error::other("status")),
+                Err(Failure::Unconfirmed(_))
+            ));
+        }
     }
 }
