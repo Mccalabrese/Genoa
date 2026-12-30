@@ -106,6 +106,29 @@ fn publish_with(
     Ok(())
 }
 
+/// Removal never follows the last component. The caller specifies the only
+/// acceptable entry type, keeping link retirement separate from regular files.
+pub(super) fn remove(path: &Path, symlink: bool) -> Result<bool> {
+    root_path(path)?;
+    match symlink_metadata(path) {
+        Ok(m) if (symlink && m.is_symlink()) || (!symlink && m.is_file()) => {}
+        Ok(_) => {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!("Unexpected file type at {}", path.display()),
+            ));
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    check_parents(path, false)?;
+    run(elevated("rm").arg("--").arg(path))?;
+    run(elevated("sync")
+        .arg("--")
+        .arg(path.parent().ok_or(ErrorKind::InvalidInput)?))?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,4 +1,3 @@
-use crate::live_env::command;
 use crate::traits::*;
 use colored::*;
 use serde_json::Value;
@@ -13,12 +12,12 @@ const LEGACY_REPO_DIR: &str = "rust-wayland-power";
 
 /// Silently transitions existing users from the legacy hardcoded paths
 /// to the new dynamic, config-driven architecture.
-pub fn migrate_legacy_users(home: &Path) {
+pub fn migrate_legacy_users(sys: &(impl SystemProbe + UserConfig + UserCommands), home: &Path) {
     let old_repo = home.join(LEGACY_REPO_DIR);
     let new_repo = home.join(NEW_REPO_DIR);
 
     // If the old repo exists, we have a legacy user who needs rescuing
-    if old_repo.exists() {
+    if sys.path_exists(&old_repo) {
         println!(
             "\n{}",
             "🔄 Legacy installation detected. Silently migrating system...".magenta()
@@ -26,67 +25,62 @@ pub fn migrate_legacy_users(home: &Path) {
 
         // 1. Move the physical folder to the new name
         // (This is safe because this binary is currently running from ~/.cargo/bin/)
-        if !new_repo.exists()
-            && let Err(e) = fs::rename(&old_repo, &new_repo)
+        if !sys.path_exists(&new_repo)
+            && let Err(e) = sys.rename_path(&old_repo, &new_repo)
         {
             eprintln!("   ⚠️ Failed to rename repository folder: {}", e);
             return; // Abort migration, let them safely remain on the old folder for now
         }
 
-        let active_repo = if new_repo.exists() {
+        let active_repo = if sys.path_exists(&new_repo) {
             &new_repo
         } else {
             &old_repo
         };
 
         // 2. Preserve transport (SSH vs HTTPS) and only swap repo path.
-        if let Ok(output) = command::system("git")
-            .current_dir(active_repo)
-            .args(["remote", "get-url", "origin"])
-            .output()
+        if let Ok(output) =
+            sys.command_output_in_dir(active_repo, "git", &["remote", "get-url", "origin"])
         {
-            if output.status.success() {
-                let current_origin = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                let migrated_origin = current_origin
-                    .replace(
-                        "Mccalabrese/rust-wayland-power.git",
-                        "Mccalabrese/Genoa.git",
-                    )
-                    .replace("Mccalabrese/rust-wayland-power", "Mccalabrese/Genoa");
+            let current_origin = output.trim();
+            let migrated_origin = current_origin
+                .replace(
+                    "Mccalabrese/rust-wayland-power.git",
+                    "Mccalabrese/Genoa.git",
+                )
+                .replace("Mccalabrese/rust-wayland-power", "Mccalabrese/Genoa");
 
-                if migrated_origin != current_origin {
-                    let _ = command::system("git")
-                        .current_dir(active_repo)
-                        .args(["remote", "set-url", "origin", migrated_origin.as_str()])
-                        .status();
-                }
-            } else {
-                eprintln!("   ⚠️ Failed to read current Git origin URL.");
+            if migrated_origin != current_origin {
+                let _ = sys.run_cmd_in_dir(
+                    active_repo,
+                    "git",
+                    &["remote", "set-url", "origin", &migrated_origin],
+                );
             }
         } else {
-            eprintln!("   ⚠️ Failed to execute git while migrating origin URL.");
+            eprintln!("   ⚠️ Failed to read current Git origin URL.");
         }
-
         // 3. Generate the new config.toml and burn the new path into it
-        let _ = write_repo_root(active_repo);
+        let _ = write_repo_root(sys, home, active_repo);
 
         println!("   ✅ Migration complete. Welcome to the new architecture.");
     }
 }
 
 /// Writes the repository root path to the user's config file for dynamic access by other tools.
-pub fn write_repo_root(repo_root: &Path) -> Result<(), std::io::Error> {
-    let home = dirs::home_dir().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::NotFound, "Home directory not found")
-    })?;
+pub fn write_repo_root(
+    sys: &(impl SystemProbe + UserConfig),
+    home: &Path,
+    repo_root: &Path,
+) -> Result<(), std::io::Error> {
     let config_path = home.join(".config/rust-dotfiles/config.toml");
     let repo_root_str = repo_root
         .to_str()
         .ok_or_else(|| std::io::Error::other("Invalid repo root path"))?;
-    let config_str = fs::read_to_string(&config_path)?;
+    let config_str = sys.read_file_to_string(&config_path)?;
     let updated_toml = upsert_repo_root_in_config(&config_str, repo_root_str)?;
     if updated_toml != config_str {
-        fs::write(&config_path, updated_toml)?;
+        sys.write_private_string_to_file(&config_path, &updated_toml)?;
     }
     Ok(())
 }
@@ -464,7 +458,11 @@ fn backup_existing_destination(dest: &Path) -> Result<PathBuf, std::io::Error> {
 /// Helper to parse `cargo metadata` and extract the expected binary names for a given app.
 /// Parses the JSON in a way that explicitly returns the app name if the parsing fails or the
 /// expected fields are missing
-pub fn expected_binary_names(app_path: &Path, app_name: &str) -> HashSet<String> {
+pub fn expected_binary_names(
+    sys: &impl UserCommands,
+    app_path: &Path,
+    app_name: &str,
+) -> HashSet<String> {
     let mut expected = HashSet::new();
     let err_closure = |detail: &str| {
         eprintln!(
@@ -473,8 +471,10 @@ pub fn expected_binary_names(app_path: &Path, app_name: &str) -> HashSet<String>
         );
         HashSet::from([app_name.to_string()])
     };
-    let metadata = match command::system("rustup")
-        .args([
+    let Ok(metadata) = sys.command_output_in_dir(
+        app_path,
+        "rustup",
+        &[
             "run",
             "stable",
             "cargo",
@@ -482,15 +482,11 @@ pub fn expected_binary_names(app_path: &Path, app_name: &str) -> HashSet<String>
             "--no-deps",
             "--format-version",
             "1",
-        ])
-        .current_dir(app_path)
-        .output()
-    {
-        Ok(metadata) if metadata.status.success() => metadata,
-        _ => return err_closure("Failed to run cargo metadata"),
+        ],
+    ) else {
+        return err_closure("Failed to run cargo metadata");
     };
-
-    let json: Value = match serde_json::from_slice(&metadata.stdout) {
+    let json: Value = match serde_json::from_str(&metadata) {
         Ok(json) => json,
         Err(_) => return err_closure("Failed to parse cargo metadata JSON"),
     };

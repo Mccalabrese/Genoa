@@ -2,11 +2,7 @@ use colored::Colorize;
 use std::path::Path;
 
 use crate::kernel::KernelFlavor;
-use crate::{
-    helpers::regular_file_matches,
-    traits::*,
-    update::{ensure_pinned_yay_for_legacy_nvidia, install_legacy_nvidia_aur_packages},
-};
+use crate::{helpers::regular_file_matches, traits::*};
 
 const TURING_IDS: &[&str] = &[
     "0x1e02", "0x1e04", "0x1e07", "0x1e30", // Titan RTX, 2080 Ti, Quadro...
@@ -207,7 +203,7 @@ pub fn setup_turing_gpu(
                 "Legacy NVIDIA setup was cancelled before any driver packages were changed",
             ));
         }
-        ensure_pinned_yay_for_legacy_nvidia()?;
+        sys.prepare_legacy_nvidia()?;
     }
     let mut inside_multilib = false;
     let mut lines: Vec<String> = pac_conf_content.lines().map(|s| s.to_string()).collect();
@@ -238,17 +234,15 @@ pub fn setup_turing_gpu(
     }
     let modified = sys.install_string_to_root_file(pacman_conf, &lines.join("\n"), "644")?;
     if modified {
-        sys.run_cmd("sudo", &["pacman", "-Sy"])?;
+        sys.refresh_package_databases()?;
     }
     if needs_legacy_driver {
         remove_conflicting_official_nvidia_packages(sys)?;
-        let mut kernel_args = vec!["pacman", "-S", "--needed", "--noconfirm"];
-        kernel_args.extend(kernel_flavor.kernel_packages());
-        sys.run_cmd("sudo", &kernel_args)?; // Ensure the selected kernel and its DKMS headers are installed
+        sys.packages(PackageAction::Install, kernel_flavor.kernel_packages())?;
     }
     if needs_legacy_driver {
         println!("   👉 Installing legacy NVIDIA drivers from AUR...");
-        install_legacy_nvidia_aur_packages()?;
+        sys.install_legacy_nvidia()?;
     }
     if needs_legacy_driver {
         crate::kernel::rebuild_all(sys)?; // Regenerate initramfs
@@ -262,7 +256,7 @@ pub fn setup_turing_gpu(
 /// legacy AUR stack.  A fresh install normally has none, so attempting a
 /// removal would only create misleading "target not found" output.
 fn remove_conflicting_official_nvidia_packages(
-    sys: &(impl UserCommands + PackageManager),
+    sys: &impl PackageManager,
 ) -> Result<(), std::io::Error> {
     const CONFLICTING_PACKAGES: &[&str] = &[
         "nvidia-dkms",
@@ -286,9 +280,7 @@ fn remove_conflicting_official_nvidia_packages(
         "   👉 Removing conflicting official NVIDIA packages: {}",
         installed.join(", ")
     );
-    let mut arguments = vec!["pacman", "-Rdd", "--noconfirm"];
-    arguments.extend(installed);
-    sys.run_cmd("sudo", &arguments)
+    sys.packages(PackageAction::RemoveDriverConflicts, &installed)
 }
 
 /// Generates the sway-hybrid wrapper script with DYNAMIC paths.
@@ -351,7 +343,7 @@ exec sway
 /// Finish boot configuration before touching services or the session wrapper.
 pub fn apply_nvidia_configs(
     arch: &NvidiaArch,
-    sys: &(impl SystemProbe + UserCommands + RootFiles + BootManager),
+    sys: &(impl SystemProbe + UserCommands + RootFiles + SystemServices + BootManager),
 ) -> std::io::Result<()> {
     println!("    Applying NVIDIA configs for {arch:?} hardware...");
     if crate::kernel::inputs::manages_boot(sys) {
@@ -582,7 +574,7 @@ fn nvidia_kernel_cmdline(content: &str) -> Option<String> {
 /// package provides them and they are not already enabled. This does not start
 /// the hooks during an ordinary install or refresh.
 fn enable_nvidia_sleep_services(
-    sys: &(impl SystemProbe + UserCommands),
+    sys: &(impl SystemProbe + UserCommands + SystemServices),
 ) -> Result<(), std::io::Error> {
     const UNIT_DIRECTORY: &str = "/usr/lib/systemd/system";
     const UNITS: &[&str] = &[
@@ -604,9 +596,7 @@ fn enable_nvidia_sleep_services(
         return Ok(());
     }
 
-    let mut arguments = vec!["systemctl", "enable"];
-    arguments.extend(available_units);
-    sys.run_cmd("sudo", &arguments)
+    sys.service(ServiceAction::Enable, &available_units)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1276,14 +1266,10 @@ mod tests {
 
         enable_nvidia_sleep_services(&env).unwrap();
         assert_eq!(
-            env.cmd_log.borrow().as_slice(),
-            &[(
-                "sudo".to_string(),
-                vec![
-                    "systemctl".to_string(),
-                    "enable".to_string(),
-                    "nvidia-resume.service".to_string(),
-                ],
+            *env.operations.borrow(),
+            [Op::service(
+                ServiceAction::Enable,
+                &["nvidia-resume.service"]
             )]
         );
     }
@@ -1386,15 +1372,7 @@ mod tests {
         assert!(updated.contains("[multilib]"));
         assert!(updated.contains("Include = /etc/pacman.d/mirrorlist"));
 
-        let log = env.cmd_log.borrow();
-        assert!(log.iter().any(|entry| {
-            entry.0 == "sudo"
-                && entry.1
-                    == ["pacman", "-Sy"]
-                        .iter()
-                        .map(|s| s.to_string())
-                        .collect::<Vec<_>>()
-        }));
+        assert!(env.operations.borrow().contains(&Op::RefreshPackages));
     }
 
     #[test]
@@ -1406,16 +1384,10 @@ mod tests {
         remove_conflicting_official_nvidia_packages(&env).unwrap();
 
         assert_eq!(
-            env.cmd_log.borrow().as_slice(),
-            &[(
-                "sudo".to_string(),
-                vec![
-                    "pacman".to_string(),
-                    "-Rdd".to_string(),
-                    "--noconfirm".to_string(),
-                    "nvidia-utils".to_string(),
-                    "nvidia-settings".to_string(),
-                ],
+            *env.operations.borrow(),
+            [Op::packages(
+                PackageAction::RemoveDriverConflicts,
+                &["nvidia-utils", "nvidia-settings"]
             )]
         );
     }

@@ -1,3 +1,23 @@
+use std::io::Result as IoResult;
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum ServiceAction {
+    Enable,
+    EnableNow,
+    ForceEnable,
+    Disable,
+    DisableNow,
+    Restart,
+    Reload,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum PackageAction {
+    Install,
+    Remove,
+    RemoveDriverConflicts,
+}
+
 pub trait SystemProbe {
     fn command_exists(&self, cmd: &str) -> bool;
     fn read_file_to_string(&self, path: &std::path::Path) -> Result<String, std::io::Error>;
@@ -38,6 +58,8 @@ pub trait UserConfig {
 /// LiveEnv resolves both under /usr/bin. Only unprivileged custom scripts
 /// and probes outside that directory use explicit absolute paths.
 pub trait UserCommands {
+    fn command_output_in_dir(&self, dir: &Path, cmd: &str, args: &[&str]) -> IoResult<String>;
+    fn inhibit_sleep(&self, executable: &Path, args: &[String]) -> IoResult<i32>;
     fn run_cmd(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error>;
     fn command_output(&self, cmd: &str, args: &[&str]) -> Result<String, std::io::Error>;
     fn run_cmd_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error>;
@@ -51,12 +73,19 @@ pub trait UserCommands {
 }
 
 pub trait PackageManager {
+    fn packages(&self, action: PackageAction, names: &[&str]) -> IoResult<()>;
+    fn refresh_package_databases(&self) -> IoResult<()>;
+    fn replace_jack2(&self) -> IoResult<()>;
+    fn install_local_package(&self, path: &Path) -> IoResult<()>;
+    fn prepare_legacy_nvidia(&self) -> IoResult<()>;
+    fn install_legacy_nvidia(&self) -> IoResult<()>;
     /// Return false only for a confirmed miss. Propagate database and command errors.
     fn is_package_installed(&self, package: &str) -> std::io::Result<bool>;
     fn dependency_satisfied(&self, dependency: &str) -> std::io::Result<bool>;
 }
 
 pub trait RootFiles {
+    fn remove_root_symlink(&self, path: &Path) -> IoResult<bool>;
     fn install_string_to_root_file(
         &self,
         dest_path: &std::path::Path,
@@ -76,6 +105,9 @@ pub trait RootFiles {
 }
 
 pub trait SystemServices {
+    fn authenticate(&self) -> IoResult<()>;
+    fn service(&self, action: ServiceAction, units: &[&str]) -> IoResult<()>;
+    fn set_login_shell_to_zsh(&self) -> IoResult<()>;
     fn reboot(&self) -> std::io::Result<()>;
 }
 

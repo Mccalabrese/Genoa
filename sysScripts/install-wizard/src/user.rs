@@ -1022,7 +1022,7 @@ pub fn build_custom_apps(
                     .is_ok()
                 {
                     let release_dir = app_path.join("target/release");
-                    let expected_bins = expected_binary_names(&app_path, app_name);
+                    let expected_bins = expected_binary_names(sys, &app_path, app_name);
 
                     if let Ok(bin_entries) = fs::read_dir(&release_dir) {
                         for bin_entry in bin_entries.flatten() {
@@ -1273,7 +1273,7 @@ fn update_sidebar_toggle_path(content: &str) -> Option<String> {
 
 /// Runs post-install hooks to set up themes and plugins.
 /// This ensures the user doesn't see "broken" visuals on first launch.
-pub fn finalize_setup(sys: &impl UserCommands, home: &Path) {
+pub fn finalize_setup(sys: &(impl SystemProbe + UserCommands), home: &Path) {
     println!(
         "\n{}",
         "✨ Finalizing Setup (Themes & Plugins)...".blue().bold()
@@ -1281,7 +1281,7 @@ pub fn finalize_setup(sys: &impl UserCommands, home: &Path) {
 
     // 1. Install Tmux Plugins (Fixes the Green Bar)
     let tpm_script = home.join(".tmux/plugins/tpm/bin/install_plugins");
-    if tpm_script.exists() {
+    if sys.path_exists(&tpm_script) {
         println!("   📦 Installing Tmux Plugins (Headless)...");
         // We capture output to avoid spamming the user's terminal unless it fails
         if tpm_script
@@ -1297,7 +1297,7 @@ pub fn finalize_setup(sys: &impl UserCommands, home: &Path) {
     // 2. Install Neovim Plugins (Lazy.nvim)
     // Only run if we actually installed the config (check if dest exists)
     let nvim_config = home.join(".config/nvim/init.lua"); // Check for main config file
-    if nvim_config.exists() {
+    if sys.path_exists(&nvim_config) {
         println!("   📦 Bootstrapping Neovim (Lazy.nvim)...");
         // --headless: Don't open a UI
         // "+Lazy! sync": Run the sync command

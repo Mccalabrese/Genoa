@@ -20,10 +20,28 @@ pub enum Operation {
     RemoveRootFile(std::path::PathBuf),
     RemoveRootSymlink(std::path::PathBuf),
     RebuildAll,
+    Service(ServiceAction, Vec<String>),
+    Packages(PackageAction, Vec<String>),
+    RefreshPackages,
+    ReplaceJack2,
+    LocalPackage(std::path::PathBuf),
+    PrepareNvidia,
+    InstallNvidia,
+    LoginShell,
+    Authenticate,
+    Reboot,
+    InhibitSleep,
     Command(String, Vec<String>),
 }
 
 impl Operation {
+    pub fn service(action: ServiceAction, units: &[&str]) -> Self {
+        Self::Service(action, units.iter().map(|u| u.to_string()).collect())
+    }
+    pub fn packages(action: PackageAction, names: &[&str]) -> Self {
+        Self::Packages(action, names.iter().map(|u| u.to_string()).collect())
+    }
+
     pub fn publish(dest: impl Into<std::path::PathBuf>, mode: u32) -> Self {
         Self::PublishRootFile {
             destination: dest.into(),
@@ -150,6 +168,23 @@ impl MockEnv {
 }
 
 impl UserCommands for MockEnv {
+    fn command_output_in_dir(
+        &self,
+        dir: &Path,
+        cmd: &str,
+        args: &[&str],
+    ) -> std::io::Result<String> {
+        self.working_dirs.borrow_mut().push(dir.into());
+        if !self.directory_present(dir)? {
+            return Err(ErrorKind::NotFound.into());
+        }
+        self.command_output(cmd, args)
+    }
+    fn inhibit_sleep(&self, _: &Path, _: &[String]) -> std::io::Result<i32> {
+        self.record(Operation::InhibitSleep)?;
+        Ok(0)
+    }
+
     fn run_cmd(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error> {
         crate::live_env::command::build(cmd, args)?;
         let command = (
@@ -158,9 +193,6 @@ impl UserCommands for MockEnv {
         );
         self.record(match (cmd, args) {
             ("sudo", ["mkinitcpio", "-P"]) => Operation::RebuildAll,
-            ("sudo", ["rm", "-f", "/etc/tlp.conf"]) => {
-                Operation::RemoveRootSymlink("/etc/tlp.conf".into())
-            }
             _ => Operation::Command(command.0.clone(), command.1.clone()),
         })?;
         self.cmd_log.borrow_mut().push(command.clone());
@@ -168,11 +200,6 @@ impl UserCommands for MockEnv {
             return Err(std::io::Error::other(format!(
                 "Mocked command failed: {cmd} {args:?}"
             )));
-        }
-        if cmd == "sudo"
-            && let ["rm", "-f", path] = args
-        {
-            self.fs.borrow_mut().remove(path);
         }
         if cmd == "sudo"
             && args == ["mkinitcpio", "-P"]
@@ -231,6 +258,25 @@ impl UserCommands for MockEnv {
 }
 
 impl PackageManager for MockEnv {
+    fn packages(&self, action: PackageAction, names: &[&str]) -> std::io::Result<()> {
+        self.record(Operation::packages(action, names))
+    }
+    fn refresh_package_databases(&self) -> std::io::Result<()> {
+        self.record(Operation::RefreshPackages)
+    }
+    fn replace_jack2(&self) -> std::io::Result<()> {
+        self.record(Operation::ReplaceJack2)
+    }
+    fn install_local_package(&self, path: &Path) -> std::io::Result<()> {
+        self.record(Operation::LocalPackage(path.into()))
+    }
+    fn prepare_legacy_nvidia(&self) -> std::io::Result<()> {
+        self.record(Operation::PrepareNvidia)
+    }
+    fn install_legacy_nvidia(&self) -> std::io::Result<()> {
+        self.record(Operation::InstallNvidia)
+    }
+
     fn is_package_installed(&self, package: &str) -> std::io::Result<bool> {
         self.package_probe("-Q", package)
     }
@@ -240,8 +286,17 @@ impl PackageManager for MockEnv {
 }
 
 impl SystemServices for MockEnv {
+    fn authenticate(&self) -> std::io::Result<()> {
+        self.record(Operation::Authenticate)
+    }
     fn reboot(&self) -> std::io::Result<()> {
-        self.run_cmd("sudo", &["reboot"])
+        self.record(Operation::Reboot)
+    }
+    fn service(&self, action: ServiceAction, units: &[&str]) -> std::io::Result<()> {
+        self.record(Operation::service(action, units))
+    }
+    fn set_login_shell_to_zsh(&self) -> std::io::Result<()> {
+        self.record(Operation::LoginShell)
     }
 }
 

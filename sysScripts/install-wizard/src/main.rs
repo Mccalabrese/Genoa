@@ -14,7 +14,6 @@
 //!    securely without storing them in git.
 //! 5. **Safety:** Implements "Fail Fast" logic—if a critical step fails, the installer halts immediately.
 
-use crate::live_env::command;
 use colored::*;
 use std::fs;
 use std::io::Write;
@@ -110,17 +109,17 @@ const IDLE_SERVICE_UNITS: &[(&str, &str)] = &[
     ),
 ];
 
-fn update_suspend_protection_enabled(home: &Path) -> bool {
+fn update_suspend_protection_enabled(sys: &impl SystemProbe, home: &Path) -> bool {
     let path = home.join(".config/genoa/idle.toml");
-    let Ok(contents) = fs::read_to_string(path) else {
+    let Ok(contents) = sys.read_file_to_string(&path) else {
         return true;
     };
     let Ok(document) = contents.parse::<toml_edit::DocumentMut>() else {
         return true;
     };
-    let profile = if std::env::var_os("SWAYSOCK").is_some() {
+    let profile = if sys.get_env_var("SWAYSOCK").is_some() {
         Some("sway")
-    } else if std::env::var_os("NIRI_SOCKET").is_some() {
+    } else if sys.get_env_var("NIRI_SOCKET").is_some() {
         Some("niri")
     } else {
         None
@@ -146,11 +145,15 @@ fn suspend_protection_enabled(document: &toml_edit::DocumentMut, profile: Option
         .unwrap_or(legacy_value)
 }
 
-fn run_with_suspend_protection(home: &Path, arguments: &[String]) -> Option<i32> {
+fn run_with_suspend_protection(
+    sys: &(impl SystemProbe + UserCommands),
+    home: &Path,
+    arguments: &[String],
+) -> Option<i32> {
     if arguments
         .iter()
         .any(|argument| argument == IDLE_INHIBITED_ARGUMENT)
-        || !update_suspend_protection_enabled(home)
+        || !update_suspend_protection_enabled(sys, home)
     {
         return None;
     }
@@ -161,20 +164,10 @@ fn run_with_suspend_protection(home: &Path, arguments: &[String]) -> Option<i32>
             return None;
         }
     };
-    let mut command = command::system("systemd-inhibit");
-    command.args([
-        "--what=sleep",
-        "--mode=block",
-        "--who=Genoa",
-        "--why=Genoa is updating the system",
-        "--",
-    ]);
-    command
-        .arg(executable)
-        .args(arguments.iter().skip(1))
-        .arg(IDLE_INHIBITED_ARGUMENT);
-    match command.status() {
-        Ok(status) => Some(status.code().unwrap_or(1)),
+    let mut args = arguments.iter().skip(1).cloned().collect::<Vec<_>>();
+    args.push(IDLE_INHIBITED_ARGUMENT.into());
+    match sys.inhibit_sleep(&executable, &args) {
+        Ok(code) => Some(code),
         Err(error) => {
             eprintln!("   ⚠️  Could not enable suspend protection: {error}");
             None
@@ -331,7 +324,7 @@ fn is_recognized_legacy_idle_service(name: &str, contents: &str) -> bool {
 /// that still invokes gtklock leaves the old package in place rather than
 /// risking a machine without a working screen lock.
 fn retire_gtklock(
-    sys: &(impl SystemProbe + UserConfig + UserCommands + PackageManager),
+    sys: &(impl SystemProbe + UserConfig + PackageManager),
     home: &Path,
 ) -> Result<(), std::io::Error> {
     if !migrate_gtklock_lock_commands(sys, home)? {
@@ -348,9 +341,7 @@ fn retire_gtklock(
         }
     }
     if !installed.is_empty() {
-        let mut args = vec!["pacman", "-R", "--noconfirm"];
-        args.extend(installed);
-        sys.run_cmd("sudo", &args)?;
+        sys.packages(PackageAction::Remove, &installed)?;
     }
 
     remove_retired_gtklock_config(sys, home)?;
@@ -367,54 +358,46 @@ struct RunOptions {
 /// On the first legacy refresh, the just-built updater can create its isolated
 /// signed-release keyring in the same terminal. Release-owned refreshes and
 /// ordinary installs intentionally never invoke this compatibility handoff.
-fn offer_signed_release_migration(home: &Path, repo_root: &Path, options: &RunOptions) {
+fn offer_signed_release_migration(
+    sys: &(impl SystemProbe + UserCommands),
+    home: &Path,
+    repo_root: &Path,
+    options: &RunOptions,
+) {
     if !options.refresh_mode || options.release_root {
         return;
     }
-    if !repo_root
-        .join("sysScripts/updater/assets/genoa-pubkey.asc")
-        .is_file()
-    {
-        return;
-    }
-
+    let key = repo_root.join("sysScripts/updater/assets/genoa-pubkey.asc");
     let updater = home.join(".cargo/bin/updater");
-    if !updater.is_file() {
+    if !sys.is_regular_file(&key).unwrap_or(false)
+        || !sys.is_regular_file(&updater).unwrap_or(false)
+    {
         return;
     }
-
     println!("\n🔐 Completing the signed-release updater migration...");
-    match command::explicit(&updater)
-        .arg("--initialize-release-trust")
-        .status()
+    if let Some(program) = updater.to_str()
+        && let Err(error) = sys.run_cmd(program, &["--initialize-release-trust"])
     {
-        Ok(status) if status.success() => {}
-        Ok(status) => eprintln!(
-            "   ⚠️  Signed-release verification was not initialized ({status}). You can retry from the next system update."
-        ),
-        Err(error) => eprintln!(
-            "   ⚠️  Could not start the rebuilt updater: {error}. You can retry from the next system update."
-        ),
+        eprintln!("   ⚠️  Signed-release verification was not initialized: {error}");
     }
 }
 
 /// Generates the user-owned compositor fragments before any config starts
 /// including them. This is intentionally unprivileged: a modified settings
 /// binary can only affect the invoking user's configuration, never root state.
-fn render_managed_compositor_config(home: &Path) -> Result<(), String> {
+fn render_managed_compositor_config(
+    sys: &(impl SystemProbe + UserCommands),
+    home: &Path,
+) -> Result<(), String> {
     let settings = home.join(".cargo/bin/genoa-settings");
-    if !settings.is_file() {
+    if !sys.is_regular_file(&settings).map_err(|e| e.to_string())? {
         return Err(format!("{} is not installed", settings.display()));
     }
-    let status = command::explicit(&settings)
-        .arg("--render-managed-config")
-        .status()
-        .map_err(|error| format!("could not start {}: {error}", settings.display()))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("genoa-settings exited with {status}"))
-    }
+    sys.run_cmd(
+        settings.to_str().ok_or("Invalid settings path")?,
+        &["--render-managed-config"],
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn parse_run_options(args: &[String]) -> RunOptions {
@@ -461,7 +444,7 @@ fn main() {
     let live_sys = LiveEnv;
     // 0. Parse Arguments
     let args: Vec<String> = std::env::args().collect();
-    if let Some(exit_code) = run_with_suspend_protection(&home, &args) {
+    if let Some(exit_code) = run_with_suspend_protection(&live_sys, &home, &args) {
         std::process::exit(exit_code);
     }
     let run_options = parse_run_options(&args);
@@ -472,9 +455,10 @@ fn main() {
     }
 
     let previous_repo_root = read_repo_root_from_config(&home);
-    let has_existing_install = home.join(".config/rust-dotfiles/config.toml").exists();
+    let has_existing_install =
+        live_sys.path_exists(&home.join(".config/rust-dotfiles/config.toml"));
     if !run_options.release_root {
-        migrate_legacy_users(&home);
+        migrate_legacy_users(&live_sys, &home);
     }
 
     let repo_root = resolve_repo_root(&home).unwrap_or_else(|e| {
@@ -486,7 +470,7 @@ fn main() {
     // sudo is available to write that policy safely.
     let mut kernel_flavor = read_kernel_flavor(&live_sys).unwrap_or(KernelFlavor::Mainline);
 
-    if let Err(e) = live_sys.run_cmd("sudo", &["-v"]) {
+    if let Err(e) = live_sys.authenticate() {
         eprintln!("❌ Sudo required: {e}");
         std::process::exit(1);
     }
@@ -539,7 +523,7 @@ fn main() {
         // GPU Drivers Checkpoint & Exit Logic
         let state_file = home.join(".cache/rust_installer_drivers_done");
 
-        if state_file.exists() {
+        if live_sys.path_exists(&state_file) {
             println!(
                 "\n{}",
                 "✅ Drivers already installed (Checkpoint found). Skipping to prevent crash."
@@ -637,7 +621,7 @@ fn main() {
 
         // A second installer pass skips the graphics checkpoint, but it still
         // needs to rebuild and select the LTS image prepared above.
-        if state_file.exists()
+        if live_sys.path_exists(&state_file)
             && let Some(uki) = &lts_uki
             && let Err(e) = finalize_lts_uki(&live_sys, uki)
         {
@@ -753,13 +737,14 @@ fn main() {
     };
     if custom_apps_built {
         let mut helpers_installed = helper_installed;
-        let managed_compositor_config_ready = match render_managed_compositor_config(&home) {
-            Ok(()) => true,
-            Err(error) => {
-                eprintln!("   ⚠️  Failed to render managed compositor config: {error}");
-                false
-            }
-        };
+        let managed_compositor_config_ready =
+            match render_managed_compositor_config(&live_sys, &home) {
+                Ok(()) => true,
+                Err(error) => {
+                    eprintln!("   ⚠️  Failed to render managed compositor config: {error}");
+                    false
+                }
+            };
         let mut idle_protection_ready = false;
         match install_genoa_lock(&live_sys, &repo_root) {
             Ok(()) => {
@@ -795,7 +780,7 @@ fn main() {
                 );
             }
         }
-        offer_signed_release_migration(&home, &repo_root, &run_options);
+        offer_signed_release_migration(&live_sys, &home, &repo_root, &run_options);
         if helpers_installed {
             println!("   ✅ Custom Rust apps ready.");
         }
@@ -875,7 +860,7 @@ fn main() {
                     "🔧 Repairing managed symlink targets...".blue().bold()
                 );
                 repair_repo_symlink_targets(&home, previous_repo_root.as_deref(), &repo_root);
-                if let Err(e) = write_repo_root(&repo_root) {
+                if let Err(e) = write_repo_root(&live_sys, &home, &repo_root) {
                     eprintln!("   ⚠️ Failed to write repository root to config: {}", e);
                 }
             }
@@ -910,7 +895,7 @@ fn main() {
             if let Err(e) = setup_secrets_and_geoclue(&live_sys, &home) {
                 eprintln!("   ⚠️ Failed to set up secrets and geoclue: {}", e);
             }
-            if let Err(e) = write_repo_root(&repo_root) {
+            if let Err(e) = write_repo_root(&live_sys, &home, &repo_root) {
                 eprintln!("   ⚠️ Failed to write repository root to config: {}", e);
             }
             finalize_setup(&live_sys, &home); // Neovim/Tmux plugins
@@ -936,7 +921,7 @@ fn main() {
                 "🔧 Repairing managed symlink targets...".blue().bold()
             );
             repair_repo_symlink_targets(&home, previous_repo_root.as_deref(), &repo_root);
-            if let Err(e) = write_repo_root(&repo_root) {
+            if let Err(e) = write_repo_root(&live_sys, &home, &repo_root) {
                 eprintln!("   ⚠️ Failed to write repository root to config: {}", e);
             }
         }
@@ -984,7 +969,7 @@ fn configure_detected_nvidia(
 /// Installs the battery life warning and exectes systemctl poweroff to protect battery
 fn setup_battery_daemon(
     home: &Path,
-    sys: &(impl SystemProbe + UserConfig + UserCommands + RootFiles),
+    sys: &(impl SystemProbe + UserConfig + UserCommands + RootFiles + SystemServices),
 ) -> Result<(), std::io::Error> {
     println!("   🔋 Configuring Battery Safety Daemon...");
 
@@ -1022,7 +1007,7 @@ fn setup_battery_daemon(
 }
 
 fn configure_upower(
-    sys: &(impl SystemProbe + UserConfig + UserCommands + RootFiles),
+    sys: &(impl SystemProbe + UserConfig + RootFiles + SystemServices),
 ) -> Result<(), std::io::Error> {
     println!("🔋 Enforcing UPower Critical Shutdown at 5%...");
 
@@ -1066,7 +1051,7 @@ fn configure_upower(
     sys.install_string_to_root_file(upower_conf, &lines.join("\n"), "644")?;
 
     // restarting to apply changes
-    sys.run_cmd("sudo", &["systemctl", "restart", "upower.service"])?;
+    sys.service(ServiceAction::Restart, &["upower.service"])?;
 
     Ok(())
 }
@@ -1284,7 +1269,7 @@ mod tests {
         let log = env.operations.borrow();
         let retire = log
             .iter()
-            .position(|op| matches!(op,Op::Command(_,args) if args.iter().any(|a|a=="gtklock")))
+            .position(|op| *op == Op::packages(PackageAction::Remove, RETIRED_GTKLOCK_PACKAGES))
             .unwrap();
         for file in [
             GENOA_LOCK_PATH,
@@ -1383,9 +1368,12 @@ mod tests {
 
         retire_gtklock(&env, home).unwrap();
 
-        assert!(!env.cmd_log.borrow().iter().any(|(command, args)| {
-            command == "sudo" && args.first().is_some_and(|argument| argument == "pacman")
-        }));
+        assert!(
+            !env.operations
+                .borrow()
+                .iter()
+                .any(|op| matches!(op, Op::Packages(PackageAction::Remove, _)))
+        );
         assert!(env.path_exists(&gtklock_config));
     }
 
@@ -1464,8 +1452,8 @@ mod tests {
             Op::publish("/etc/UPower/UPower.conf", 0o644)
         );
         assert_eq!(
-            env.cmd_log.borrow()[0].1,
-            ["systemctl", "restart", "upower.service"]
+            env.operations.borrow()[1],
+            Op::service(ServiceAction::Restart, &["upower.service"])
         );
     }
     #[test]

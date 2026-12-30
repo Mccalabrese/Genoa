@@ -446,23 +446,14 @@ mod tests {
         assert!(env.fs.borrow().get(LTS_PRESET_PATH).is_some_and(|preset| {
             preset.contains("default_uki=\"/boot/EFI/Linux/genoa-linux-lts.efi\"")
         }));
-        assert!(env.cmd_log.borrow().iter().any(|entry| {
-            entry.0 == "sudo"
-                && entry.1
-                    == [
-                        "pacman",
-                        "-S",
-                        "--needed",
-                        "--noconfirm",
-                        "linux",
-                        "linux-headers",
-                        "linux-lts",
-                        "linux-lts-headers",
-                    ]
-                    .iter()
-                    .map(|arg| arg.to_string())
-                    .collect::<Vec<_>>()
-        }));
+        assert!(
+            env.operations
+                .borrow()
+                .contains(&crate::mock_env::Operation::packages(
+                    PackageAction::Install,
+                    LTS_KERNEL_PACKAGES
+                ))
+        );
     }
 
     #[test]

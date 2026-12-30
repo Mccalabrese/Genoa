@@ -103,13 +103,13 @@ struct LegacyLuksRoot<'a> {
 /// configuring logind. This function is idempotent and can be safely run multiple times
 /// without causing issues.
 pub fn configure_system(
-    sys: &(impl SystemProbe + UserConfig + UserCommands + RootFiles),
+    sys: &(impl SystemProbe + UserConfig + UserCommands + RootFiles + SystemServices),
     home: &Path,
 ) -> Result<(), std::io::Error> {
-    sys.run_cmd("sudo", &["systemctl", "enable", "bluetooth.service"])?;
+    sys.service(ServiceAction::Enable, &["bluetooth.service"])?;
     // Prevent Pacman from eating the entire hard drive over time
     println!("   🧹 Enabling automated Pacman cache cleanup...");
-    sys.run_cmd("sudo", &["systemctl", "enable", "--now", "paccache.timer"])?;
+    sys.service(ServiceAction::EnableNow, &["paccache.timer"])?;
 
     // --- ENVIRONMENT & LOGIND ---
     println!("    🔧 Configuring Session Environment (PATH)...");
@@ -132,7 +132,7 @@ pub fn configure_system(
 /// separate from the fresh-install-only system setup so updates and config-refresh runs repair
 /// these services too.
 pub fn configure_printing_services(
-    sys: &(impl SystemProbe + UserCommands + PackageManager + RootFiles),
+    sys: &(impl SystemProbe + PackageManager + RootFiles + SystemServices),
 ) -> Result<(), std::io::Error> {
     println!("   🖨️  Enabling printing and network printer discovery...");
     install_pacman_packages(sys, &["nss-mdns"])?;
@@ -144,11 +144,8 @@ pub fn configure_printing_services(
         sys.install_string_to_root_file(nsswitch_path, &updated, "644")?;
     }
 
-    sys.run_cmd("sudo", &["systemctl", "enable", "--now", "cups.service"])?;
-    sys.run_cmd(
-        "sudo",
-        &["systemctl", "enable", "--now", "avahi-daemon.service"],
-    )?;
+    sys.service(ServiceAction::EnableNow, &["cups.service"])?;
+    sys.service(ServiceAction::EnableNow, &["avahi-daemon.service"])?;
     Ok(())
 }
 
@@ -633,7 +630,7 @@ fn is_canonical_uuid(value: &str) -> bool {
 /// This is intentionally callable outside fresh-install setup so existing systems receive
 /// configuration repairs during both ordinary updates and config refreshes.
 pub fn configure_dns(
-    sys: &(impl SystemProbe + UserCommands + PackageManager + RootFiles),
+    sys: &(impl SystemProbe + PackageManager + RootFiles + SystemServices),
 ) -> Result<(), std::io::Error> {
     // --- DNS Crypt Proxy CONFIGURATION ---
     println!("   🔧 Configuring dnscrypt-proxy (DNS Proxy)...");
@@ -651,20 +648,14 @@ pub fn configure_dns(
     let new_content = update_dnscrypt_config(&content)?;
     sys.install_string_to_root_file(dns_conf, &new_content, "644")?;
     // 3. Enable the service
-    sys.run_cmd("sudo", &["systemctl", "enable", "--now", "dnscrypt-proxy"])?;
+    sys.service(ServiceAction::EnableNow, &["dnscrypt-proxy"])?;
 
     // 4. Clean up old Cloudflared artifacts if they exist. These are expected to be absent on
     // current installs, so keep the probe quiet instead of presenting it as an error.
     println!("   🧹 Checking for retired Cloudflared DNS service...");
-    let _ = sys.run_cmd_silently_ignore_err(
-        "sudo",
-        &["systemctl", "disable", "--now", "cloudflared-dns"],
-    );
-    let _ = sys.run_cmd_ignore_err(
-        "sudo",
-        &["rm", "-f", "/etc/systemd/system/cloudflared-dns.service"],
-    );
-    sys.run_cmd("sudo", &["systemctl", "daemon-reload"])?;
+    let _ = sys.service(ServiceAction::DisableNow, &["cloudflared-dns"]);
+    sys.remove_root_regular_file(Path::new("/etc/systemd/system/cloudflared-dns.service"))?;
+    sys.service(ServiceAction::Reload, &[])?;
     Ok(())
 }
 
@@ -706,14 +697,11 @@ fn update_dnscrypt_config(content: &str) -> Result<String, std::io::Error> {
 ///Configures the user's shell to Zsh and sets up Tmux Plugin Manager for enhanced terminal
 ///experience.
 fn configure_shell(
-    sys: &(impl SystemProbe + UserCommands),
+    sys: &(impl SystemProbe + UserCommands + SystemServices),
     home: &Path,
 ) -> Result<(), std::io::Error> {
     println!("    🔧 Setting Shell to Zsh...");
-    let user = sys
-        .get_env_var("USER")
-        .unwrap_or_else(|| "root".to_string());
-    if let Err(e) = sys.run_cmd("sudo", &["chsh", "-s", "/usr/bin/zsh", &user]) {
+    if let Err(e) = sys.set_login_shell_to_zsh() {
         eprintln!("   ⚠️  Failed to change shell: {}", e)
     };
 
@@ -780,7 +768,7 @@ fn configure_logind(sys: &(impl SystemProbe + RootFiles)) -> Result<(), std::io:
 /// Next, on all computers we copy tlp.conf from ~/genoa/tlp.conf to /etc/tlp.conf and start/restart the tlp service.
 /// This is needed to enable battery optimizations on laptops.
 pub fn configure_tlp(
-    sys: &(impl SystemProbe + UserCommands + RootFiles),
+    sys: &(impl SystemProbe + RootFiles + SystemServices),
     repo_root: &Path,
 ) -> Result<(), std::io::Error> {
     println!("    🔧 Configuring TLP (Power Management)...");
@@ -788,7 +776,7 @@ pub fn configure_tlp(
     let tlp_conf_dest = Path::new("/etc/tlp.conf");
     if sys.is_symlink(tlp_conf_dest) {
         println!("   ⚠️  Detected deprecated TLP symlink. Removing...");
-        sys.run_cmd("sudo", &["rm", "-f", "/etc/tlp.conf"])?;
+        sys.remove_root_symlink(tlp_conf_dest)?;
     }
     let modified = sys.install_string_to_root_file(
         tlp_conf_dest,
@@ -796,9 +784,8 @@ pub fn configure_tlp(
         "644",
     )?;
     if modified {
-        let _ = sys.run_cmd_ignore_err("sudo", &["systemctl", "enable", "tlp.service"]);
-        let _ = sys.run_cmd_ignore_err("systemctl", &["is-active", "--quiet", "tlp.service"]);
-        sys.run_cmd("sudo", &["systemctl", "restart", "tlp.service"])?;
+        let _ = sys.service(ServiceAction::Enable, &["tlp.service"]);
+        sys.service(ServiceAction::Restart, &["tlp.service"])?;
     }
     Ok(())
 }
@@ -809,7 +796,7 @@ pub fn configure_tlp(
 /// session if NVIDIA is detected). This way we don't mess with the system files directly and can
 /// maintain order and custom display names without risking package manager conflicts.
 pub fn enforce_session_order(
-    sys: &(impl SystemProbe + UserCommands + RootFiles),
+    sys: &(impl SystemProbe + RootFiles + SystemServices),
     is_nvidia: bool,
     repo_root: &Path,
 ) -> Result<(), std::io::Error> {
@@ -893,7 +880,7 @@ pub fn enforce_session_order(
 
 /// Configures Greetd with a custom tuigreet session and disables other DMs.
 fn configure_greetd(
-    sys: &(impl SystemProbe + UserCommands + RootFiles),
+    sys: &(impl SystemProbe + RootFiles + SystemServices),
 ) -> Result<(), std::io::Error> {
     println!("    🔧 Configuring Greetd...");
     let greetd_path = Path::new("/etc/greetd/config.toml");
@@ -911,12 +898,8 @@ user = "greeter"
     // These display managers are mutually exclusive with Greetd and are commonly not installed.
     // Suppress their expected "unit not found" output while retaining the cleanup attempt.
     println!("   🧹 Checking for legacy display managers...");
-    let _ = sys
-        .run_cmd_silently_ignore_err("sudo", &["systemctl", "disable", "gdm", "sddm", "lightdm"]);
-    sys.run_cmd(
-        "sudo",
-        &["systemctl", "enable", "--force", "greetd.service"],
-    )?;
+    let _ = sys.service(ServiceAction::Disable, &["gdm", "sddm", "lightdm"]);
+    sys.service(ServiceAction::ForceEnable, &["greetd.service"])?;
     Ok(())
 }
 
@@ -938,15 +921,15 @@ mod tests {
             "\nserver_names = ['quad9-dnscrypt-ip4-filter-pri']\nlisten_addresses = ['127.0.0.1:5353']\n".to_string(),
         );
         configure_dns(&env).unwrap();
-        let log = env.operations.borrow();
-        assert_eq!(log.len(), 6);
-        assert!(log.contains(&Op::publish(
-            "/etc/dnscrypt-proxy/dnscrypt-proxy.toml",
-            0o644
-        )));
         assert_eq!(
-            env.cmd_log.borrow()[1].1,
-            ["systemctl", "enable", "--now", "dnscrypt-proxy"]
+            *env.operations.borrow(),
+            [
+                Op::packages(PackageAction::Install, &["dnscrypt-proxy"]),
+                Op::publish("/etc/dnscrypt-proxy/dnscrypt-proxy.toml", 0o644),
+                Op::service(ServiceAction::EnableNow, &["dnscrypt-proxy"]),
+                Op::service(ServiceAction::DisableNow, &["cloudflared-dns"]),
+                Op::service(ServiceAction::Reload, &[])
+            ]
         );
     }
     #[test]
@@ -959,15 +942,14 @@ mod tests {
                 + "\n",
         );
         configure_dns(&env).unwrap();
-        let log = env.operations.borrow();
-        assert_eq!(log.len(), 5);
-        assert!(!log.contains(&Op::publish(
-            "/etc/dnscrypt-proxy/dnscrypt-proxy.toml",
-            0o644
-        )));
         assert_eq!(
-            env.cmd_log.borrow()[1].1,
-            ["systemctl", "enable", "--now", "dnscrypt-proxy"]
+            *env.operations.borrow(),
+            [
+                Op::packages(PackageAction::Install, &["dnscrypt-proxy"]),
+                Op::service(ServiceAction::EnableNow, &["dnscrypt-proxy"]),
+                Op::service(ServiceAction::DisableNow, &["cloudflared-dns"]),
+                Op::service(ServiceAction::Reload, &[])
+            ]
         );
     }
 
@@ -1627,31 +1609,15 @@ server_names = ['cloudflare']
         env.env_vars
             .insert("USER".to_string(), "testuser".to_string());
         let result = configure_shell(&env, std::path::Path::new("/home/testuser"));
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
+        result.unwrap();
+        assert_eq!(env.operations.borrow()[0], Op::LoginShell);
         assert_eq!(
-            log.len(),
-            2,
-            "Expected two commands to be run when TPM does not exist"
-        );
-        assert!(
-            log[0].0 == "sudo"
-                && log[0].1.starts_with(&[
-                    "chsh".to_string(),
-                    "-s".to_string(),
-                    "/usr/bin/zsh".to_string(),
-                ])
-        );
-        assert_eq!(
-            log[1],
-            (
-                "git".to_string(),
-                vec![
-                    "clone".to_string(),
-                    "https://github.com/tmux-plugins/tpm".to_string(),
-                    "/home/testuser/.tmux/plugins/tpm".to_string()
-                ]
-            )
+            env.cmd_log.borrow()[0].1,
+            [
+                "clone",
+                "https://github.com/tmux-plugins/tpm",
+                "/home/testuser/.tmux/plugins/tpm"
+            ]
         );
     }
     #[test]
@@ -1664,21 +1630,9 @@ server_names = ['cloudflare']
             "".to_string(),
         );
         let result = configure_shell(&env, std::path::Path::new("/home/testuser"));
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
-        assert_eq!(
-            log.len(),
-            1,
-            "Expected one commands to be run when TPM already exists"
-        );
-        assert!(
-            log[0].0 == "sudo"
-                && log[0].1.starts_with(&[
-                    "chsh".to_string(),
-                    "-s".to_string(),
-                    "/usr/bin/zsh".to_string(),
-                ])
-        );
+        result.unwrap();
+        assert_eq!(env.operations.borrow()[0], Op::LoginShell);
+        assert!(env.cmd_log.borrow().is_empty());
     }
     #[test]
     fn test_config_logind_happy_path() {
@@ -1748,31 +1702,13 @@ server_names = ['cloudflare']
             "/etc/greetd/config.toml".to_string(),
             "[terminal]\nvt = 1\n[default_session]\ncommand = \"tuigreet --time --remember --sessions /etc/greetd/genoa-sessions\"\nuser = \"greeter\"".to_string());
         let result = configure_greetd(&env);
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
+        result.unwrap();
         assert_eq!(
-            log.len(),
-            2,
-            "Expected 2 commands to execute and no modifications to be performed"
-        );
-        assert!(
-            log[0].0 == "sudo"
-                && log[0].1.starts_with(&[
-                    "systemctl".to_string(),
-                    "disable".to_string(),
-                    "gdm".to_string(),
-                    "sddm".to_string(),
-                    "lightdm".to_string()
-                ])
-        );
-        assert!(
-            log[1].0 == "sudo"
-                && log[1].1.starts_with(&[
-                    "systemctl".to_string(),
-                    "enable".to_string(),
-                    "--force".to_string(),
-                    "greetd.service".to_string()
-                ])
+            *env.operations.borrow(),
+            [
+                Op::service(ServiceAction::Disable, &["gdm", "sddm", "lightdm"]),
+                Op::service(ServiceAction::ForceEnable, &["greetd.service"])
+            ]
         );
     }
     #[test]
@@ -1994,16 +1930,14 @@ server_names = ['cloudflare']
             )
         );
 
-        let log = env.operations.borrow();
-        assert_eq!(log.len(), 4);
-        assert_eq!(log[1], Op::publish("/etc/nsswitch.conf", 0o644));
         assert_eq!(
-            env.cmd_log.borrow()[1].1,
-            ["systemctl", "enable", "--now", "cups.service"]
-        );
-        assert_eq!(
-            env.cmd_log.borrow()[2].1,
-            ["systemctl", "enable", "--now", "avahi-daemon.service"]
+            *env.operations.borrow(),
+            [
+                Op::packages(PackageAction::Install, &["nss-mdns"]),
+                Op::publish("/etc/nsswitch.conf", 0o644),
+                Op::service(ServiceAction::EnableNow, &["cups.service"]),
+                Op::service(ServiceAction::EnableNow, &["avahi-daemon.service"])
+            ]
         );
     }
 
@@ -2015,15 +1949,15 @@ server_names = ['cloudflare']
             "\nserver_names = ['cloudflare']\nlisten_addresses = ['8.8.8.8:53']\n".to_string(),
         );
         configure_dns(&env).unwrap();
-        let log = env.operations.borrow();
-        assert_eq!(log.len(), 6);
-        assert!(log.contains(&Op::publish(
-            "/etc/dnscrypt-proxy/dnscrypt-proxy.toml",
-            0o644
-        )));
         assert_eq!(
-            env.cmd_log.borrow()[1].1,
-            ["systemctl", "enable", "--now", "dnscrypt-proxy"]
+            *env.operations.borrow(),
+            [
+                Op::packages(PackageAction::Install, &["dnscrypt-proxy"]),
+                Op::publish("/etc/dnscrypt-proxy/dnscrypt-proxy.toml", 0o644),
+                Op::service(ServiceAction::EnableNow, &["dnscrypt-proxy"]),
+                Op::service(ServiceAction::DisableNow, &["cloudflared-dns"]),
+                Op::service(ServiceAction::Reload, &[])
+            ]
         );
     }
 
@@ -2134,8 +2068,8 @@ server_names = ['cloudflare']
                 .contains(&Op::publish("/etc/tlp.conf", 0o644))
         );
         assert_eq!(
-            env.cmd_log.borrow().last().unwrap().1,
-            ["systemctl", "restart", "tlp.service"]
+            *env.operations.borrow().last().unwrap(),
+            Op::service(ServiceAction::Restart, &["tlp.service"])
         );
         let binding = env.fs.borrow();
         let updated = binding.get("/etc/tlp.conf").unwrap();
@@ -2168,8 +2102,8 @@ server_names = ['cloudflare']
             Op::RemoveRootSymlink("/etc/tlp.conf".into())
         );
         assert_eq!(
-            env.cmd_log.borrow().last().unwrap().1,
-            ["systemctl", "restart", "tlp.service"]
+            *env.operations.borrow().last().unwrap(),
+            Op::service(ServiceAction::Restart, &["tlp.service"])
         );
         let binding = env.fs.borrow();
         let updated = binding.get("/etc/tlp.conf").unwrap();

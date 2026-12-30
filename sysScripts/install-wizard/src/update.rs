@@ -1,6 +1,5 @@
 use crate::traits::*;
 use colored::*;
-use genoa_package_manager::{LEGACY_NVIDIA_AUR_PACKAGES, ensure_pinned_yay, install_aur_packages};
 use std::path::Path;
 
 const CLEPSYDRE_PACKAGE_NAME: &str = "clepsydre-git-r.head-2-x86_64.pkg.tar.zst";
@@ -19,7 +18,7 @@ const PIPEWIRE_JACK_PACKAGE: &str = "pipewire-jack";
 /// Filtering installed targets prevents pacman from emitting one warning per
 /// already-current package during ordinary refreshes.
 pub fn install_pacman_packages(
-    sys: &(impl UserCommands + PackageManager),
+    sys: &impl PackageManager,
     packages: &[&str],
 ) -> Result<(), std::io::Error> {
     let mut missing_packages = Vec::new();
@@ -37,9 +36,7 @@ pub fn install_pacman_packages(
         return Ok(());
     }
 
-    let mut args = vec!["pacman", "-S", "--needed", "--noconfirm"];
-    args.extend(&missing_packages);
-    if let Err(e) = sys.run_cmd("sudo", &args) {
+    if let Err(e) = sys.packages(PackageAction::Install, &missing_packages) {
         eprintln!(
             "{}",
             format!(
@@ -62,7 +59,7 @@ pub fn install_pacman_packages(
 /// deliberately restricted to this one fixed package transition; the regular
 /// package batch never accepts arbitrary conflict removals.
 fn transition_jack2_to_pipewire_if_needed(
-    sys: &(impl UserCommands + PackageManager),
+    sys: &impl PackageManager,
     missing_packages: &mut Vec<&str>,
 ) -> Result<(), std::io::Error> {
     if !missing_packages.contains(&PIPEWIRE_JACK_PACKAGE)
@@ -72,18 +69,7 @@ fn transition_jack2_to_pipewire_if_needed(
     }
 
     println!("   🔊 Replacing jack2 with PipeWire's JACK compatibility layer...");
-    sys.run_cmd(
-        "sudo",
-        &[
-            "pacman",
-            "-S",
-            "--needed",
-            "--noconfirm",
-            "--ask=4",
-            PIPEWIRE_JACK_PACKAGE,
-        ],
-    )
-    .map_err(|error| {
+    sys.replace_jack2().map_err(|error| {
         std::io::Error::other(format!(
             "could not replace {JACK2_PACKAGE} with {PIPEWIRE_JACK_PACKAGE}: {error}"
         ))
@@ -144,11 +130,7 @@ pub fn install_clepsydre_package(
     sys.run_cmd("sha256sum", &["--check", checksum_path_str])?;
 
     println!("   📦 Installing clepsydre dependency...");
-    let install_result = sys.run_cmd(
-        "sudo",
-        &["pacman", "-U", "--needed", "--noconfirm", package_path_str],
-    );
-
+    let install_result = sys.install_local_package(&package_path);
     if install_result.is_ok() {
         let _ = sys.run_cmd_ignore_err("rm", &["-f", package_path_str, checksum_path_str]);
         println!("   ✅ Installed clepsydre dependency.");
@@ -157,29 +139,9 @@ pub fn install_clepsydre_package(
     install_result
 }
 
-/// Ensures the explicitly requested legacy NVIDIA flow has a reviewed, pinned
-/// Yay helper available before it changes any installed driver packages.
-///
-/// Ordinary Genoa installation never reaches this function. Building an AUR
-/// package executes its PKGBUILD as the current user and may subsequently
-/// request sudo for installation, so this path is deliberately opt-in.
-pub fn ensure_pinned_yay_for_legacy_nvidia() -> Result<(), std::io::Error> {
-    ensure_pinned_yay("legacy NVIDIA support")
-}
-
-/// Installs the legacy NVIDIA packages after the caller has explicitly
-/// approved and prepared the optional AUR helper.
-pub fn install_legacy_nvidia_aur_packages() -> Result<(), std::io::Error> {
-    install_aur_packages(LEGACY_NVIDIA_AUR_PACKAGES)?;
-    let _ = install_aur_packages(&["lib32-nvidia-580xx-utils"]);
-    Ok(())
-}
-
 /// Gleans pacman.conf to remove unwanted sessions and prevent future installs.
 /// Gnome installs a lot of sessions we don't need, this keeps the list clean.
-pub fn optimize_pacman_config(
-    sys: &(impl SystemProbe + UserCommands + RootFiles),
-) -> Result<(), std::io::Error> {
+pub fn optimize_pacman_config(sys: &(impl SystemProbe + RootFiles)) -> Result<(), std::io::Error> {
     println!("   🔧 Optimizing pacman.conf & Cleaning Sessions...");
 
     let sessions_to_remove = vec![
@@ -188,7 +150,7 @@ pub fn optimize_pacman_config(
     ];
 
     for session in sessions_to_remove {
-        let _ = sys.run_cmd_ignore_err("sudo", &["rm", "-f", session]);
+        sys.remove_root_regular_file(Path::new(session))?;
     }
 
     let pacman_conf = Path::new("/etc/pacman.conf");
@@ -247,6 +209,7 @@ fn parse_ignored_packages(content: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::mock_env::MockEnv;
+    use crate::mock_env::Operation as Op;
     use std::path::Path;
 
     #[test]
@@ -257,14 +220,14 @@ mod tests {
             vec!["-Q".into(), "--".into(), "foo".into()],
         ));
         assert!(install_pacman_packages(&env, &["foo"]).is_err());
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
     #[test]
     fn test_install_pacman_packages_empty() {
         let env = MockEnv::default();
         let result = install_pacman_packages(&env, &[]);
         assert!(result.is_ok());
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
@@ -272,21 +235,9 @@ mod tests {
         let env = MockEnv::default();
         let result = install_pacman_packages(&env, &["foo", "bar"]);
         assert!(result.is_ok());
-        let log = env.cmd_log.borrow();
-        assert_eq!(log.len(), 1);
         assert_eq!(
-            log[0],
-            (
-                "sudo".to_string(),
-                vec![
-                    "pacman".to_string(),
-                    "-S".to_string(),
-                    "--needed".to_string(),
-                    "--noconfirm".to_string(),
-                    "foo".to_string(),
-                    "bar".to_string(),
-                ]
-            )
+            *env.operations.borrow(),
+            [Op::packages(PackageAction::Install, &["foo", "bar"])]
         );
     }
 
@@ -297,7 +248,7 @@ mod tests {
         env.installed_packages.insert("bar".to_string());
 
         install_pacman_packages(&env, &["foo", "bar"]).unwrap();
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
@@ -308,29 +259,10 @@ mod tests {
         install_pacman_packages(&env, &["foo", PIPEWIRE_JACK_PACKAGE]).unwrap();
 
         assert_eq!(
-            env.cmd_log.borrow().as_slice(),
-            &[
-                (
-                    "sudo".to_string(),
-                    vec![
-                        "pacman".to_string(),
-                        "-S".to_string(),
-                        "--needed".to_string(),
-                        "--noconfirm".to_string(),
-                        "--ask=4".to_string(),
-                        PIPEWIRE_JACK_PACKAGE.to_string(),
-                    ],
-                ),
-                (
-                    "sudo".to_string(),
-                    vec![
-                        "pacman".to_string(),
-                        "-S".to_string(),
-                        "--needed".to_string(),
-                        "--noconfirm".to_string(),
-                        "foo".to_string(),
-                    ],
-                ),
+            *env.operations.borrow(),
+            [
+                Op::ReplaceJack2,
+                Op::packages(PackageAction::Install, &["foo"])
             ]
         );
     }
@@ -344,22 +276,16 @@ mod tests {
 
         assert!(result.is_ok());
         let log = env.cmd_log.borrow();
-        assert_eq!(log.len(), 4);
+        assert_eq!(log.len(), 3);
         assert_eq!(log[0].0, "curl");
         assert!(log[0].1.contains(&CLEPSYDRE_PACKAGE_URL.to_string()));
         assert_eq!(log[1].0, "sha256sum");
         assert_eq!(log[1].1[0], "--check");
-        assert_eq!(log[2].0, "sudo");
         assert_eq!(
-            log[2].1[0..4],
-            [
-                "pacman".to_string(),
-                "-U".to_string(),
-                "--needed".to_string(),
-                "--noconfirm".to_string(),
-            ]
+            env.operations.borrow()[2],
+            Op::LocalPackage(home.join(".cache/genoa").join(CLEPSYDRE_PACKAGE_NAME))
         );
-        assert_eq!(log[3].0, "rm");
+        assert_eq!(log[2].0, "rm");
     }
 
     #[test]
@@ -371,7 +297,7 @@ mod tests {
         let result = install_clepsydre_package(&env, Path::new("/home/testuser"));
 
         assert!(result.is_ok());
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]

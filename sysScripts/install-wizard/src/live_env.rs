@@ -187,6 +187,29 @@ impl UserConfig for LiveEnv {
 }
 
 impl UserCommands for LiveEnv {
+    fn command_output_in_dir(
+        &self,
+        dir: &Path,
+        cmd: &str,
+        args: &[&str],
+    ) -> std::io::Result<String> {
+        command::output(command::build(cmd, args)?.current_dir(dir))
+    }
+    fn inhibit_sleep(&self, executable: &Path, args: &[String]) -> std::io::Result<i32> {
+        let status = command::system("systemd-inhibit")
+            .args([
+                "--what=sleep",
+                "--mode=block",
+                "--who=Genoa",
+                "--why=Genoa is updating the system",
+                "--",
+            ])
+            .arg(executable)
+            .args(args)
+            .status()?;
+        Ok(status.code().unwrap_or(1))
+    }
+
     fn run_cmd(&self, cmd: &str, args: &[&str]) -> Result<(), Error> {
         command::run(&mut command::build(cmd, args)?)
     }
@@ -209,14 +232,7 @@ impl UserCommands for LiveEnv {
     }
 }
 
-impl PackageManager for LiveEnv {
-    fn is_package_installed(&self, package: &str) -> std::io::Result<bool> {
-        command::pacman("-Q", package)
-    }
-    fn dependency_satisfied(&self, dependency: &str) -> std::io::Result<bool> {
-        command::pacman("-T", dependency)
-    }
-}
+mod system;
 
 impl RootFiles for LiveEnv {
     fn install_string_to_root_file(
@@ -250,37 +266,16 @@ impl RootFiles for LiveEnv {
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
             _ => {}
         }
-        self.run_cmd(
-            "sudo",
-            &[
-                "install", "-d", "-m", "755", "-o", "root", "-g", "root", "--", name,
-            ],
+        command::run(
+            command::elevated("install")
+                .args(["-d", "-m", "755", "-o", "root", "-g", "root", "--", name]),
         )
     }
-    fn remove_root_regular_file(&self, path: &Path) -> Result<bool, Error> {
-        let name = root_path(path)?;
-        if regular_destination(path)?.is_none() {
-            return Ok(false);
-        }
-        root::check_parents(path, false)?;
-        self.run_cmd("sudo", &["rm", "--", name])?;
-        self.run_cmd(
-            "sudo",
-            &[
-                "sync",
-                "--",
-                path.parent()
-                    .and_then(Path::to_str)
-                    .ok_or(ErrorKind::InvalidInput)?,
-            ],
-        )?;
-        Ok(true)
+    fn remove_root_regular_file(&self, path: &Path) -> std::io::Result<bool> {
+        root::remove(path, false)
     }
-}
-
-impl SystemServices for LiveEnv {
-    fn reboot(&self) -> std::io::Result<()> {
-        self.run_cmd("sudo", &["reboot"])
+    fn remove_root_symlink(&self, path: &Path) -> std::io::Result<bool> {
+        root::remove(path, true)
     }
 }
 

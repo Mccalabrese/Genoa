@@ -403,6 +403,21 @@ impl MockEnv {
     }
 }
 impl RootFiles for MockEnv {
+    fn remove_root_symlink(&self, path: &Path) -> Result<bool> {
+        root_path(path)?;
+        let mut fs = self.fs.borrow_mut();
+        let Some(n) = fs.nodes.get(path) else {
+            return Ok(false);
+        };
+        if !matches!(n.kind, Kind::Symlink(_)) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        fs.parents(path, false)?;
+        self.record(Operation::RemoveRootSymlink(path.into()))?;
+        fs.nodes.remove(path);
+        Ok(true)
+    }
+
     fn install_string_to_root_file(&self, dest: &Path, content: &str, mode: &str) -> Result<bool> {
         self.publish(dest, Kind::Text(content.into()), root_mode(mode)?, true)
     }
