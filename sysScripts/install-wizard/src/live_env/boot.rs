@@ -48,6 +48,7 @@ impl BootManager for LiveEnv {
         bootctl_result(option, output.status.code(), &output.stdout, &output.stderr)
     }
     fn boot_query(&self, query: BootQuery) -> Result<String> {
+        query.validate()?;
         use BootQuery::*;
         let read =
             |program: &str, args: &[&str]| command::output(command::elevated(program).args(args));
@@ -74,34 +75,21 @@ impl BootManager for LiveEnv {
                 &[if may_create { "-m" } else { "-e" }, "--", &dir],
             ),
             ImageKind(path) => {
-                let (dir, name) = root_path(std::path::Path::new(&path))?
-                    .rsplit_once('/')
-                    .ok_or(ErrorKind::InvalidInput)?;
+                let (dir, name) = path.rsplit_once('/').ok_or(ErrorKind::InvalidInput)?;
                 read("find", &image_query(dir, name))
             }
-            Identify(path) => read(
-                "bootctl",
-                &["kernel-identify", root_path(std::path::Path::new(&path))?],
+            Identify(path) => read("bootctl", &["kernel-identify", &path]),
+            Verify(path) => read("sbctl", &["verify", "--json", &path]),
+            DeviceUuid(id) => read(
+                "blkid",
+                &[
+                    "-s",
+                    "UUID",
+                    "-o",
+                    "value",
+                    &format!("/dev/disk/by-partuuid/{id}"),
+                ],
             ),
-            Verify(path) => read(
-                "sbctl",
-                &["verify", "--json", root_path(std::path::Path::new(&path))?],
-            ),
-            DeviceUuid(id) => {
-                if !crate::session::is_canonical_uuid(&id) {
-                    return Err(ErrorKind::InvalidInput.into());
-                }
-                read(
-                    "blkid",
-                    &[
-                        "-s",
-                        "UUID",
-                        "-o",
-                        "value",
-                        &format!("/dev/disk/by-partuuid/{id}"),
-                    ],
-                )
-            }
             Read(file) => read("cat", &["--", file.path()]),
         }
     }

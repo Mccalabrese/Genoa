@@ -572,3 +572,50 @@ fn root_removal_checks_ancestors_before_reporting_absence() {
     );
     assert!(env.operations.borrow().is_empty());
 }
+
+#[test]
+fn every_boot_path_operand_is_checked_before_execution() {
+    use BootQuery::*;
+    fn invalid(env: &impl BootManager) {
+        for bad in [
+            "relative",
+            "-f",
+            "!",
+            "/",
+            "/etc/../boot",
+            "/boot//foo",
+            "/boot/./foo",
+            "/boot/",
+        ] {
+            for q in [
+                Mount(bad.into()),
+                SameFile(bad.into(), "/boot/a".into()),
+                SameFile("/boot/a".into(), bad.into()),
+                Canonical {
+                    dir: bad.into(),
+                    may_create: true,
+                },
+                Canonical {
+                    dir: bad.into(),
+                    may_create: false,
+                },
+                Identify(bad.into()),
+                Verify(bad.into()),
+                ImageKind(bad.into()),
+            ] {
+                assert_eq!(
+                    env.boot_query(q).unwrap_err().kind(),
+                    ErrorKind::InvalidInput
+                );
+            }
+        }
+        assert_eq!(
+            env.boot_query(ImageKind("/boot/*.img".into()))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+    invalid(&MockEnv::default());
+    invalid(&LiveEnv);
+}

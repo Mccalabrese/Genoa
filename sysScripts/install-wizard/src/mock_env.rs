@@ -331,6 +331,7 @@ impl BootManager for MockEnv {
         }
     }
     fn boot_query(&self, query: BootQuery) -> IoResult<String> {
+        query.validate()?;
         if let BootQuery::Read(file) = query {
             return self
                 .fs

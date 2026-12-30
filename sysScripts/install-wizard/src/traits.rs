@@ -319,6 +319,38 @@ pub enum BootQuery {
     Read(BootFile),
 }
 
+impl BootQuery {
+    /// Check every caller-provided operand before constructing elevated argv.
+    pub(crate) fn validate(&self) -> IoResult<()> {
+        use BootQuery::*;
+        use std::io::ErrorKind::InvalidInput;
+        let path = |name: &str| -> IoResult<()> {
+            root_path(Path::new(name))?;
+            if name.contains("//") || name.contains("/./") || name.contains(['\n', '\r']) {
+                return Err(InvalidInput.into());
+            }
+            Ok(())
+        };
+        match self {
+            Mount(name) | Canonical { dir: name, .. } | Identify(name) | Verify(name) => path(name),
+            SameFile(a, b) => {
+                path(a)?;
+                path(b)
+            }
+            ImageKind(name) => {
+                path(name)?;
+                if name.contains(['*', '?', '[', '\\']) || !name[1..].contains('/') {
+                    return Err(InvalidInput.into());
+                }
+                Ok(())
+            }
+            DeviceUuid(id) if !crate::session::is_canonical_uuid(id) => Err(InvalidInput.into()),
+            DeviceUuid(_) | Read(_) | GrubLocations | GrubMenu | StubPath | Entries
+            | SignerState => Ok(()),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Presets {
     All,
