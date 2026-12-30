@@ -22,6 +22,7 @@ pub struct Node {
     pub uid: u32,
     pub gid: u32,
     pub mode: u32,
+    pub nlink: u64,
     pub modified: std::time::SystemTime,
 }
 impl Node {
@@ -30,6 +31,7 @@ impl Node {
             kind,
             uid,
             gid: uid,
+            nlink: 1,
             modified: std::time::SystemTime::now(),
             mode,
         }
@@ -44,16 +46,18 @@ impl Node {
             _ => Err(ErrorKind::InvalidInput.into()),
         }
     }
+    fn permissions(&self) -> u32 {
+        let shift = if self.uid == USER {
+            6
+        } else if self.gid == USER {
+            3
+        } else {
+            0
+        };
+        (self.mode >> shift) & 7
+    }
     fn readable(&self) -> bool {
-        self.mode
-            & (if self.uid == USER {
-                0o400
-            } else if self.gid == USER {
-                0o040
-            } else {
-                0o004
-            })
-            != 0
+        self.permissions() & 4 != 0
     }
 }
 
@@ -460,20 +464,28 @@ impl UserConfig for MockEnv {
         node.modified = std::time::SystemTime::now();
         Ok(())
     }
-    fn write_private_string_to_file(&self, path: &Path, contents: &str) -> Result<()> {
+    fn publish_user_file(&self, path: &Path, content: &str) -> PublishResult {
+        self.publish_user(path, content, Publication::Managed)
+    }
+    fn create_user_file(&self, path: &Path, content: &str) -> PublishResult {
+        self.publish_user(path, content, Publication::CreateOnly)
+    }
+    fn write_private_string_to_file(&self, path: &Path, content: &str) -> PublishResult {
+        self.publish_user(path, content, Publication::Private)
+    }
+    fn edit_user_file_in_place(&self, path: &Path, content: &str) -> Result<()> {
         let mut fs = self.fs.borrow_mut();
-        fs.private(path.parent().ok_or(ErrorKind::InvalidInput)?)?;
-        if fs
-            .nodes
-            .get(path)
-            .is_some_and(|n| !n.file() || n.uid != USER)
-        {
+        let target = fs.resolve_link(path)?;
+        let node = fs.nodes.get_mut(&target).ok_or(ErrorKind::NotFound)?;
+        if !node.file() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if node.permissions() & 2 == 0 {
             return Err(ErrorKind::PermissionDenied.into());
         }
-        fs.nodes.insert(
-            path.into(),
-            Node::new(Kind::Text(contents.into()), USER, 0o600),
-        );
+        self.record(Operation::EditUserFile(path.into()))?;
+        node.kind = Kind::Text(content.into());
+        node.modified = std::time::SystemTime::now();
         Ok(())
     }
     fn remove_dir_all(&self, path: &Path) -> Result<()> {
@@ -525,6 +537,60 @@ impl UserConfig for MockEnv {
 }
 
 impl MockEnv {
+    fn publish_user(&self, path: &Path, content: &str, policy: Publication) -> PublishResult {
+        let parent = self
+            .commit_user_file(path, content, policy)
+            .map_err(PublishError::BeforeCommit)?;
+        self.record(Operation::SyncUserDirectory(parent))
+            .map_err(PublishError::CommittedButNotDurable)
+    }
+
+    fn commit_user_file(&self, path: &Path, content: &str, policy: Publication) -> Result<PathBuf> {
+        let mut fs = self.fs.borrow_mut();
+        let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
+        if policy == Publication::Private {
+            fs.private(parent)?;
+        }
+        let dir = fs.lookup(parent)?;
+        if dir.kind != Kind::Directory {
+            return Err(ErrorKind::NotADirectory.into());
+        }
+        if dir.permissions() != 7 {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let gid = if dir.mode & 0o2000 != 0 {
+            dir.gid
+        } else {
+            USER
+        };
+        let mut mode = if policy == Publication::Private {
+            0o600
+        } else {
+            0o644
+        };
+        if let Some(old) = fs.nodes.get(path) {
+            if policy == Publication::CreateOnly {
+                return Err(ErrorKind::AlreadyExists.into());
+            }
+            if !old.file() || old.nlink != 1 || old.mode & 0o7000 != 0 {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            if old.uid != USER || old.permissions() & 2 == 0 {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            if policy == Publication::Managed {
+                if gid != old.gid {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+                mode = old.mode;
+            }
+        }
+        self.record(Operation::PublishUserFile(path.into()))?;
+        let mut node = Node::new(Kind::Text(content.into()), USER, mode);
+        node.gid = gid;
+        fs.nodes.insert(path.into(), node);
+        Ok(parent.into())
+    }
     fn publish(&self, dest: &Path, kind: Kind, mode: u32, compare: bool) -> Result<bool> {
         let mut fs = self.fs.borrow_mut();
         fs.parents(dest, false)?;

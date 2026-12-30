@@ -583,10 +583,7 @@ pub fn setup_librewolf(
     "#;
 
     // Write it
-    let override_path = override_file
-        .to_str()
-        .ok_or_else(|| std::io::Error::other("Invalid LibreWolf override path"))?;
-    sys.write_string_to_file(override_path, config_content)?;
+    sys.publish_user_file(&override_file, config_content)?;
     // Set as Default Browser (XDG)
     println!("   👉 Setting LibreWolf as default browser...");
     let mimes = [
@@ -626,16 +623,15 @@ pub fn setup_waybar_configs(sys: &(impl SystemProbe + UserConfig), home: &Path) 
         let target_exists = sys.path_exists(&target);
         if template_exists && !target_exists {
             match sys.read_file_to_string(&template) {
-                Ok(content) => {
-                    let Some(target_path) = target.to_str() else {
-                        println!("   ⚠️  Failed to create {}: invalid path", config);
+                Ok(content) => match sys.create_user_file(&target, &content) {
+                    Err(PublishError::BeforeCommit(e))
+                        if e.kind() == std::io::ErrorKind::AlreadyExists =>
+                    {
                         continue;
-                    };
-                    match sys.write_string_to_file(target_path, &content) {
-                        Ok(()) => println!("   ✅ Created {} from template", config),
-                        Err(e) => println!("   ⚠️  Failed to create {}: {}", config, e),
                     }
-                }
+                    Ok(()) => println!("   ✅ Created {} from template", config),
+                    Err(e) => println!("   ⚠️  Failed to create {}: {}", config, e),
+                },
                 Err(e) => println!("   ⚠️  Failed to read {}: {}", config, e),
             }
         }
@@ -1140,11 +1136,7 @@ pub fn patch_waybar_known_genoa_commands(sys: &(impl SystemProbe + UserConfig), 
         return;
     }
 
-    let Some(modules_path_str) = modules_path.to_str() else {
-        return;
-    };
-
-    match sys.write_string_to_file(modules_path_str, &updated) {
+    match sys.edit_user_file_in_place(&modules_path, &updated) {
         Ok(()) => println!(
             "   ✅ Updated known Genoa Waybar commands in {}",
             modules_path.display()

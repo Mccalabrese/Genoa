@@ -8,7 +8,7 @@ use std::fs::{
 };
 use std::io::{Error, ErrorKind, Write};
 use std::io::{Read, Seek};
-use std::os::fd::AsRawFd;
+
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -16,6 +16,7 @@ use tempfile::Builder as TempFileBuilder;
 mod boot;
 mod command;
 mod root;
+mod user_files;
 
 pub struct LiveEnv;
 
@@ -215,29 +216,17 @@ impl UserConfig for LiveEnv {
             Err(e) => Err(e),
         }
     }
-    fn write_private_string_to_file(&self, path: &Path, content: &str) -> Result<(), Error> {
-        let parent = path
-            .parent()
-            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "Missing config parent"))?;
-        let dir = private_dir(parent)?;
-        // Keep both the temporary file and rename relative to this pinned directory.
-        let anchored = std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-        let dest = anchored.join(path.file_name().ok_or(ErrorKind::InvalidInput)?);
-        match symlink_metadata(&dest) {
-            Ok(m) if !m.is_file() || m.uid() != rustix::process::geteuid().as_raw() => {
-                return Err(ErrorKind::PermissionDenied.into());
-            }
-            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-        let mut temp_file = TempFileBuilder::new()
-            .prefix(".config.toml.")
-            .permissions(Permissions::from_mode(0o600))
-            .tempfile_in(&anchored)?;
-        temp_file.write_all(content.as_bytes())?;
-        temp_file.as_file().sync_all()?;
-        temp_file.persist(dest).map_err(|e| e.error)?;
-        dir.sync_all()
+    fn publish_user_file(&self, path: &Path, content: &str) -> PublishResult {
+        user_files::publish(path, content, Publication::Managed)
+    }
+    fn create_user_file(&self, path: &Path, content: &str) -> PublishResult {
+        user_files::publish(path, content, Publication::CreateOnly)
+    }
+    fn write_private_string_to_file(&self, path: &Path, content: &str) -> PublishResult {
+        user_files::publish(path, content, Publication::Private)
+    }
+    fn edit_user_file_in_place(&self, path: &Path, content: &str) -> std::io::Result<()> {
+        user_files::edit_in_place(path, content)
     }
     fn create_dir_all(&self, path: &Path) -> Result<(), Error> {
         create_dir_all(path)

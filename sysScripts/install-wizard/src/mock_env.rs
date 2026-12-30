@@ -14,6 +14,9 @@ fn key(path: &Path) -> std::io::Result<&str> {
 mod fs;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Operation {
+    PublishUserFile(std::path::PathBuf),
+    SyncUserDirectory(std::path::PathBuf),
+    EditUserFile(std::path::PathBuf),
     PublishRootFile {
         destination: std::path::PathBuf,
         mode: u32,

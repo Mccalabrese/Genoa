@@ -46,6 +46,57 @@ pub enum CopyPolicy {
     NewerExecutable,
 }
 
+/// The rename is the commit point. A failure after it leaves the new
+/// contents visible, with crash durability still uncertain.
+#[derive(Debug)]
+pub enum PublishError {
+    BeforeCommit(std::io::Error),
+    CommittedButNotDurable(std::io::Error),
+}
+
+impl PublishError {
+    pub fn kind(&self) -> std::io::ErrorKind {
+        match self {
+            Self::BeforeCommit(e) | Self::CommittedButNotDurable(e) => e.kind(),
+        }
+    }
+}
+
+impl std::fmt::Display for PublishError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BeforeCommit(e) => write!(f, "File was not published: {e}"),
+            Self::CommittedButNotDurable(e) => {
+                write!(f, "File was published but directory sync failed: {e}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PublishError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::BeforeCommit(e) | Self::CommittedButNotDurable(e) => Some(e),
+        }
+    }
+}
+
+// Preserve both the error kind and the commit phase across io::Result callers.
+impl From<PublishError> for std::io::Error {
+    fn from(e: PublishError) -> Self {
+        Self::new(e.kind(), e)
+    }
+}
+
+pub type PublishResult = Result<(), PublishError>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Publication {
+    Managed,
+    CreateOnly,
+    Private,
+}
+
 pub trait UserConfig {
     fn remove_user_file(&self, path: &Path) -> IoResult<()>;
     fn copy_user_file(&self, src: &Path, dest: &Path, policy: CopyPolicy) -> IoResult<bool>;
@@ -53,7 +104,16 @@ pub trait UserConfig {
     /// Move an existing entry, including a dangling link, to a private sibling backup.
     fn backup_if_present(&self, dest: &Path) -> IoResult<Option<PathBuf>>;
     fn write_string_to_file(&self, path: &str, content: &str) -> IoResult<()>;
-    fn write_private_string_to_file(&self, path: &Path, content: &str) -> IoResult<()>;
+    /// Atomically create or replace a writable, owned, single-link regular file.
+    /// Never follow final links or fall back to truncation.
+    fn publish_user_file(&self, path: &Path, content: &str) -> PublishResult;
+    /// Publish a new file only. Any existing entry wins, including a dangling link.
+    fn create_user_file(&self, path: &Path, content: &str) -> PublishResult;
+    /// Same commit contract, with a private parent and mode 0600.
+    fn write_private_string_to_file(&self, path: &Path, content: &str) -> PublishResult;
+    /// Follow user links to an existing regular file and preserve the inode.
+    /// A failure after truncation may leave partial contents.
+    fn edit_user_file_in_place(&self, path: &Path, content: &str) -> IoResult<()>;
     fn create_dir_all(&self, path: &Path) -> IoResult<()>;
     fn create_private_dir_all(&self, path: &Path) -> IoResult<()>;
     fn ensure_private_dir(&self, path: &Path) -> IoResult<()>;
