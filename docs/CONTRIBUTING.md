@@ -79,12 +79,22 @@ the module that owns it.
 | Package installation | [update.rs](../sysScripts/install-wizard/src/update.rs) |
 | App builds, dotfile links and user config migrations | [user.rs](../sysScripts/install-wizard/src/user.rs) |
 
-Follow [CmdExecutor](../sysScripts/install-wizard/src/traits.rs)
-to [LiveEnv](../sysScripts/install-wizard/src/live_env.rs) for real system
-operations and [MockEnv](../sysScripts/install-wizard/src/mock_env.rs) for tests.
-For example, set up a missing package or a failed command in `MockEnv`, then
-check the recorded commands and files. For a migration, run it twice and
-check that the second pass leaves the finished setup alone.
+Give each helper only the [traits](../sysScripts/install-wizard/src/traits.rs)
+it uses. For example, a hardware probe takes `&impl SystemProbe`. A helper that
+also publishes a system file takes `&(impl SystemProbe + RootFiles)`.
+
+Use `UserConfig` for user files and `UserCommands` for approved unprivileged
+tools. Route package transactions through `PackageManager`, service changes
+through `SystemServices`, and boot image work through `BootManager`. Keep
+privileged command construction inside
+[LiveEnv](../sysScripts/install-wizard/src/live_env.rs).
+
+In [MockEnv](../sysScripts/install-wizard/src/mock_env.rs), seed the filesystem
+and inject failures by operation, such as `env.fail_next(Operation::RebuildAll)`.
+Check the resulting files and operation order. For a migration, run it twice
+and check that the second pass leaves the finished setup alone. Add shared
+[contract tests](../sysScripts/install-wizard/src/contracts.rs) for behavior
+that can be exercised without elevation.
 
 Run the Rust checks above in `sysScripts/install-wizard`. **`cargo run` here
 starts the real installer.** If you changed the bootstrap script, also run

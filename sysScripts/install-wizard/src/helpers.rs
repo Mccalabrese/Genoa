@@ -2,10 +2,10 @@ use crate::traits::*;
 use colored::*;
 use serde_json::Value;
 use std::collections::HashSet;
+#[cfg(test)]
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use tempfile::Builder as TempDirBuilder;
 
 const NEW_REPO_DIR: &str = "Genoa";
 const LEGACY_REPO_DIR: &str = "rust-wayland-power";
@@ -107,10 +107,14 @@ pub fn upsert_repo_root_in_config(
 
 /// Reads a package list from a text file (one package per line).
 /// Ignores empty lines and comments starting with '#'.
-pub fn load_packages_from_file(filename: &str, repo_root: &Path) -> std::io::Result<Vec<String>> {
+pub fn load_packages_from_file(
+    sys: &impl SystemProbe,
+    filename: &str,
+    repo_root: &Path,
+) -> std::io::Result<Vec<String>> {
     let path = repo_root.join(filename);
 
-    let content = fs::read_to_string(&path)?;
+    let content = sys.read_file_to_string(&path)?;
     println!("   ✅ Loaded package list from '{}'.", filename);
     Ok(parse_package_list(&content))
 }
@@ -118,10 +122,14 @@ pub fn load_packages_from_file(filename: &str, repo_root: &Path) -> std::io::Res
 /// Combines release-owned defaults with the user's never-overwritten package
 /// additions. The local file is deliberately outside the Genoa checkout so a
 /// release update can never discard it.
-pub fn load_effective_packages(repo_root: &Path, home: &Path) -> std::io::Result<Vec<String>> {
-    let mut packages = load_packages_from_file("pkglist.txt", repo_root)?;
+pub fn load_effective_packages(
+    sys: &impl SystemProbe,
+    repo_root: &Path,
+    home: &Path,
+) -> std::io::Result<Vec<String>> {
+    let mut packages = load_packages_from_file(sys, "pkglist.txt", repo_root)?;
     let local_path = home.join(".config/genoa/pkglist.local");
-    match fs::read_to_string(&local_path) {
+    match sys.read_file_to_string(&local_path) {
         Ok(content) => {
             let local_packages = parse_package_list(&content);
             println!(
@@ -149,33 +157,33 @@ fn parse_package_list(content: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn resolve_repo_root(home: &Path) -> Result<PathBuf, std::io::Error> {
-    if let Ok(env_path) = std::env::var("REPO_ROOT") {
+pub fn resolve_repo_root(sys: &impl SystemProbe, home: &Path) -> Result<PathBuf, std::io::Error> {
+    if let Some(env_path) = sys.get_env_var("REPO_ROOT") {
         let path = PathBuf::from(env_path);
-        if path.exists() {
+        if sys.path_exists(&path) {
             return Ok(path);
         }
     }
 
-    if let Some(path) = read_repo_root_from_config(home)
-        && path.exists()
+    if let Some(path) = read_repo_root_from_config(sys, home)
+        && sys.path_exists(&path)
     {
         return Ok(path);
     }
 
-    if let Ok(path) = get_repo_root()
-        && path.exists()
+    if let Ok(path) = get_repo_root(sys)
+        && sys.path_exists(&path)
     {
         return Ok(path);
     }
 
     let preferred = home.join(NEW_REPO_DIR);
-    if preferred.exists() {
+    if sys.path_exists(&preferred) {
         return Ok(preferred);
     }
 
     let legacy = home.join(LEGACY_REPO_DIR);
-    if legacy.exists() {
+    if sys.path_exists(&legacy) {
         return Ok(legacy);
     }
 
@@ -184,9 +192,9 @@ pub fn resolve_repo_root(home: &Path) -> Result<PathBuf, std::io::Error> {
     ))
 }
 
-pub fn read_repo_root_from_config(home: &Path) -> Option<PathBuf> {
+pub fn read_repo_root_from_config(sys: &impl SystemProbe, home: &Path) -> Option<PathBuf> {
     let config_path = home.join(".config/rust-dotfiles/config.toml");
-    let contents = fs::read_to_string(config_path).ok()?;
+    let contents = sys.read_file_to_string(&config_path).ok()?;
     parse_repo_root_from_config(&contents, home)
 }
 
@@ -226,21 +234,18 @@ fn parse_repo_root_from_config(contents: &str, home: &Path) -> Option<PathBuf> {
 }
 
 /// Reliably finds the root of the dotfiles repository regardless of where the binary is executed.
-pub fn get_repo_root() -> Result<PathBuf, std::io::Error> {
+pub fn get_repo_root(sys: &impl SystemProbe) -> Result<PathBuf, std::io::Error> {
     // Prefer deriving the repo from the current working directory so this works for
     // both `cargo run` and installed binaries invoked from the repo.
-    let cwd = std::env::current_dir()?;
+    let cwd = sys.current_dir()?;
 
     for ancestor in cwd.ancestors() {
-        if ancestor
-            .join("sysScripts/install-wizard/Cargo.toml")
-            .exists()
-        {
+        if sys.path_exists(&ancestor.join("sysScripts/install-wizard/Cargo.toml")) {
             return Ok(ancestor.to_path_buf());
         }
 
         if ancestor.file_name().and_then(|n| n.to_str()) == Some("install-wizard")
-            && ancestor.join("Cargo.toml").exists()
+            && sys.path_exists(&ancestor.join("Cargo.toml"))
             && let Some(sys_scripts) = ancestor.parent()
             && sys_scripts.file_name().and_then(|n| n.to_str()) == Some("sysScripts")
             && let Some(repo_root) = sys_scripts.parent()
@@ -257,6 +262,7 @@ pub fn get_repo_root() -> Result<PathBuf, std::io::Error> {
 /// During updates, only repair symlinks that were previously managed by this repo.
 /// Never rewrite regular files/directories in the user's config.
 pub fn repair_repo_symlink_targets(
+    sys: &(impl SystemProbe + UserConfig),
     home: &Path,
     previous_repo_root: Option<&Path>,
     active_repo_root: &Path,
@@ -281,26 +287,26 @@ pub fn repair_repo_symlink_targets(
     for (src_rel, dest_rel) in managed_links {
         let expected_target = active_repo_root.join(src_rel);
         let dest = home.join(dest_rel);
-        maybe_repair_symlink(home, &dest, src_rel, previous_repo_root, &expected_target);
+        maybe_repair_symlink(
+            sys,
+            home,
+            &dest,
+            src_rel,
+            previous_repo_root,
+            &expected_target,
+        );
     }
 }
 
 pub fn maybe_repair_symlink(
+    sys: &(impl SystemProbe + UserConfig),
     home: &Path,
     dest: &Path,
     src_rel: &str,
     previous_repo_root: Option<&Path>,
     expected_target: &Path,
 ) {
-    let Ok(metadata) = fs::symlink_metadata(dest) else {
-        return;
-    };
-
-    if !metadata.file_type().is_symlink() {
-        return;
-    }
-
-    let Ok(link_target_raw) = fs::read_link(dest) else {
+    let Ok(link_target_raw) = sys.read_link(dest) else {
         return;
     };
 
@@ -327,11 +333,11 @@ pub fn maybe_repair_symlink(
         return;
     }
 
-    if !expected_target.exists() {
+    if !sys.path_exists(expected_target) {
         return;
     }
 
-    if fs::remove_file(dest).is_ok() && std::os::unix::fs::symlink(expected_target, dest).is_ok() {
+    if sys.remove_user_file(dest).is_ok() && sys.create_user_link(expected_target, dest).is_ok() {
         println!(
             "   ✅ Repaired symlink: {} -> {}",
             dest.display(),
@@ -345,15 +351,19 @@ pub fn maybe_repair_symlink(
 /// Any existing file, directory, or foreign symlink is moved into a unique,
 /// private sibling backup directory first. If creating the new link fails, the
 /// original destination is restored before the error reaches the caller.
-pub fn create_symlink(src: &Path, dest: &Path) -> Result<(), std::io::Error> {
-    fs::metadata(src).map_err(|error| {
-        std::io::Error::new(
-            error.kind(),
-            format!("could not read symlink source {}: {error}", src.display()),
-        )
-    })?;
+pub fn create_symlink(
+    sys: &(impl SystemProbe + UserConfig),
+    src: &Path,
+    dest: &Path,
+) -> Result<(), std::io::Error> {
+    if !sys.path_exists(src) {
+        return Err(std::io::Error::new(
+            ErrorKind::NotFound,
+            format!("could not read symlink source {}", src.display()),
+        ));
+    }
     if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
+        sys.create_dir_all(parent)?;
     } else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -361,28 +371,14 @@ pub fn create_symlink(src: &Path, dest: &Path) -> Result<(), std::io::Error> {
         ));
     }
 
-    if existing_symlink_points_to(dest, src) {
+    if existing_symlink_points_to(sys, dest, src) {
         return Ok(());
     }
 
-    let backup = match fs::symlink_metadata(dest) {
-        Ok(_) => Some(backup_existing_destination(dest)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(std::io::Error::new(
-                error.kind(),
-                format!(
-                    "could not inspect existing destination {}: {error}",
-                    dest.display()
-                ),
-            ));
-        }
-    };
-
-    #[cfg(unix)]
-    if let Err(link_error) = std::os::unix::fs::symlink(src, dest) {
+    let backup = sys.backup_if_present(dest)?;
+    if let Err(link_error) = sys.create_user_link(src, dest) {
         if let Some(backup) = backup {
-            return match fs::rename(&backup, dest) {
+            return match sys.rename_path(&backup, dest) {
                 Ok(()) => Err(std::io::Error::other(format!(
                     "failed to link {} to {}; the original destination was restored from {}: {link_error}",
                     dest.display(),
@@ -410,8 +406,8 @@ pub fn create_symlink(src: &Path, dest: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-fn existing_symlink_points_to(dest: &Path, src: &Path) -> bool {
-    let Ok(target) = fs::read_link(dest) else {
+fn existing_symlink_points_to(sys: &impl SystemProbe, dest: &Path, src: &Path) -> bool {
+    let Ok(target) = sys.read_link(dest) else {
         return false;
     };
     if target == src {
@@ -421,38 +417,6 @@ fn existing_symlink_points_to(dest: &Path, src: &Path) -> bool {
         && dest
             .parent()
             .is_some_and(|parent| parent.join(target) == src)
-}
-
-fn backup_existing_destination(dest: &Path) -> Result<PathBuf, std::io::Error> {
-    let parent = dest.parent().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("symlink destination has no parent: {}", dest.display()),
-        )
-    })?;
-    let file_name = dest.file_name().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("symlink destination has no file name: {}", dest.display()),
-        )
-    })?;
-
-    // tempfile creates this directory atomically. Its random name means a
-    // prior backup can never be overwritten by a later installer pass.
-    let backup_dir = TempDirBuilder::new()
-        .prefix(".genoa-backup-")
-        .tempdir_in(parent)?
-        .keep();
-    let backup = backup_dir.join(file_name);
-    if let Err(error) = fs::rename(dest, &backup) {
-        let _ = fs::remove_dir(&backup_dir);
-        return Err(std::io::Error::other(format!(
-            "failed to back up {} to {}: {error}",
-            dest.display(),
-            backup.display()
-        )));
-    }
-    Ok(backup)
 }
 
 /// Helper to parse `cargo metadata` and extract the expected binary names for a given app.
@@ -557,7 +521,7 @@ mod tests {
         let old_backup = PathBuf::from(format!("{}.backup", destination.display()));
         fs::write(&old_backup, "older backup").unwrap();
 
-        create_symlink(&source, &destination).unwrap();
+        create_symlink(&crate::live_env::LiveEnv, &source, &destination).unwrap();
 
         assert_eq!(fs::read_link(&destination).unwrap(), source);
         assert_eq!(fs::read_to_string(&old_backup).unwrap(), "older backup");
@@ -586,7 +550,7 @@ mod tests {
         fs::write(&source, "managed config").unwrap();
         std::os::unix::fs::symlink(&source, &destination).unwrap();
 
-        create_symlink(&source, &destination).unwrap();
+        create_symlink(&crate::live_env::LiveEnv, &source, &destination).unwrap();
 
         assert_eq!(fs::read_link(&destination).unwrap(), source);
         assert!(fs::read_dir(temp.path()).unwrap().all(|entry| {
@@ -605,7 +569,7 @@ mod tests {
         let destination = temp.path().join("destination");
         fs::write(&destination, "user config").unwrap();
 
-        assert!(create_symlink(&source, &destination).is_err());
+        assert!(create_symlink(&crate::live_env::LiveEnv, &source, &destination).is_err());
         assert_eq!(fs::read_to_string(&destination).unwrap(), "user config");
     }
 

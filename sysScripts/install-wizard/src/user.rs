@@ -1,8 +1,7 @@
 use crate::helpers::{create_symlink, expected_binary_names};
 use crate::traits::*;
 use colored::*;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
+
 use std::path::{Path, PathBuf};
 
 const GEOCLUE_CONF_PATH: &str = "/etc/geoclue/geoclue.conf";
@@ -191,11 +190,14 @@ const SWAY_MANAGED_LOCK_PREFIXES: &[&str] = &[
 ///
 /// Cargo can clear compiled output, but a stale untracked `build.rs` is still
 /// discovered automatically and can break the next build.
-pub fn remove_retired_tool_sources(repo_root: &Path) -> Result<(), std::io::Error> {
+pub fn remove_retired_tool_sources(
+    sys: &(impl SystemProbe + UserConfig),
+    repo_root: &Path,
+) -> Result<(), std::io::Error> {
     for source in RETIRED_TOOL_SOURCES {
         let path = repo_root.join(source);
-        if path.is_file() || path.is_symlink() {
-            fs::remove_file(&path)?;
+        if sys.is_regular_file(&path)? || sys.is_symlink(&path) {
+            sys.remove_user_file(&path)?;
             println!("   🧹 Removed retired source: {}", source);
         }
     }
@@ -990,7 +992,7 @@ fn upsert_enable_true(
 /// Builds custom Rust apps using native caching.
 /// If source files haven't changed, this takes milliseconds.
 pub fn build_custom_apps(
-    sys: &impl UserCommands,
+    sys: &(impl SystemProbe + UserConfig + UserCommands),
     home: &Path,
     repo_root: &Path,
 ) -> Result<(), std::io::Error> {
@@ -999,12 +1001,11 @@ pub fn build_custom_apps(
     // Ensure ~/.cargo/bin exists
     let cargo_bin_dir = home.join(".cargo/bin");
 
-    fs::create_dir_all(&cargo_bin_dir)?;
+    sys.create_dir_all(&cargo_bin_dir)?;
 
-    if let Ok(entries) = fs::read_dir(&sys_scripts_dir) {
-        for entry in entries.flatten() {
-            let app_path = entry.path();
-            if app_path.is_dir() && app_path.join("Cargo.toml").exists() {
+    if let Ok(entries) = sys.list_paths(&sys_scripts_dir) {
+        for app_path in entries {
+            if sys.path_is_dir(&app_path) && sys.path_exists(&app_path.join("Cargo.toml")) {
                 let app_name = match app_path.file_name().and_then(|n| n.to_str()) {
                     Some(name) => name,
                     None => {
@@ -1012,7 +1013,7 @@ pub fn build_custom_apps(
                         continue;
                     }
                 };
-                //let app_name = app_path.file_name().unwrap().to_str().unwrap();
+
                 if sys
                     .run_cmd_in_dir(
                         &app_path,
@@ -1024,58 +1025,23 @@ pub fn build_custom_apps(
                     let release_dir = app_path.join("target/release");
                     let expected_bins = expected_binary_names(sys, &app_path, app_name);
 
-                    if let Ok(bin_entries) = fs::read_dir(&release_dir) {
-                        for bin_entry in bin_entries.flatten() {
-                            let bin_path = bin_entry.path();
-                            if !bin_path.is_file() {
-                                continue;
-                            }
-
-                            // On Linux, real executables have at least one execute bit set.
-                            let is_executable = fs::metadata(&bin_path)
-                                .map(|m| m.permissions().mode() & 0o111 != 0)
-                                .unwrap_or(false);
-                            if !is_executable {
-                                continue;
-                            }
-
-                            // Ignore hidden entries and extension-based artifacts.
-                            let filename = match bin_path.file_name() {
-                                Some(name) => name.to_string_lossy().to_string(),
-                                None => continue,
-                            };
-                            if filename.starts_with('.') || bin_path.extension().is_some() {
-                                continue;
-                            }
-                            if !expected_bins.contains(&filename) {
-                                continue;
-                            }
-
-                            let target_bin = cargo_bin_dir.join(&filename);
-                            let compiled_time = fs::metadata(&bin_path).and_then(|m| m.modified());
-                            let target_time = fs::metadata(&target_bin).and_then(|m| m.modified());
-                            let should_update = match (compiled_time, target_time) {
-                                (Ok(c_time), Ok(t_time)) => c_time > t_time,
-                                (_, Err(_)) => true,
-                                _ => false,
-                            };
-                            if should_update {
-                                if target_bin.exists() {
-                                    let _ = fs::remove_file(&target_bin);
-                                }
-                                match fs::copy(&bin_path, &target_bin) {
-                                    Ok(_) => {
-                                        println!("   ✅ Synced binary: {}", filename);
-                                    }
-                                    Err(e) => {
-                                        eprintln!("   ❌ Failed to sync {}: {}", filename, e);
-                                        return Err(std::io::Error::other(format!(
-                                            "Failed to sync {}: {}",
-                                            filename, e
-                                        )));
-                                    }
-                                }
-                            }
+                    for bin_path in sys.list_paths(&release_dir)? {
+                        let Some(filename) = bin_path.file_name().and_then(|name| name.to_str())
+                        else {
+                            continue;
+                        };
+                        if filename.starts_with('.')
+                            || bin_path.extension().is_some()
+                            || !expected_bins.contains(filename)
+                        {
+                            continue;
+                        }
+                        if sys.copy_user_file(
+                            &bin_path,
+                            &cargo_bin_dir.join(filename),
+                            CopyPolicy::NewerExecutable,
+                        )? {
+                            println!("   ✅ Synced binary: {}", filename);
                         }
                     }
                 } else {
@@ -1093,7 +1059,7 @@ pub fn build_custom_apps(
 
 ///Walks through dotfiles in repo and symlinks them to home directory.
 pub fn link_dotfiles_and_copy_resources(
-    sys: &(impl UserConfig + UserCommands),
+    sys: &(impl SystemProbe + UserConfig + UserCommands),
     home: &Path,
     repo_root: &Path,
 ) -> Result<(), std::io::Error> {
@@ -1104,12 +1070,12 @@ pub fn link_dotfiles_and_copy_resources(
     for (src, dest) in FRESH_INSTALL_LINKS {
         let src_path = repo_root.join(src);
         let dest_path = home.join(dest);
-        create_symlink(&src_path, &dest_path)?;
+        create_symlink(sys, &src_path, &dest_path)?;
     }
     // --- SPECIAL HANDLING FOR NEOVIM ---
     // We only install this if the user has NO config, to avoid angering Vim power users.
     let nvim_dest = home.join(".config/nvim");
-    if nvim_dest.exists() {
+    if sys.path_exists(&nvim_dest) {
         println!(
             "   ℹ️  Neovim config found. Skipping to preserve your setup. If you would like my setup, copy {}/.config/nvim to ~/.config/nvim",
             repo_root.display()
@@ -1118,7 +1084,7 @@ pub fn link_dotfiles_and_copy_resources(
     } else {
         println!("   ✨ Installing LazyVim Config...");
         let nvim_src = repo_root.join(".config/nvim");
-        create_symlink(&nvim_src, &nvim_dest)?;
+        create_symlink(sys, &nvim_src, &nvim_dest)?;
     }
 
     // Copy Wallpapers
@@ -1126,17 +1092,16 @@ pub fn link_dotfiles_and_copy_resources(
     let wallpaper_src = repo_root.join("wallpapers");
     let wallpaper_dest = home.join("Pictures/Wallpapers");
 
-    if wallpaper_src.exists() {
-        if let Ok(entries) = fs::read_dir(&wallpaper_src) {
-            fs::create_dir_all(&wallpaper_dest).unwrap_or_else(|e| {
-                eprintln!("❌ Failed to create wallpaper destination dir: {}", e);
-                std::process::exit(1);
-            });
-            for entry in entries.flatten() {
-                let file_name = entry.file_name();
-                let dest_path = wallpaper_dest.join(&file_name);
-                if !dest_path.exists() {
-                    let _ = fs::copy(entry.path(), dest_path);
+    if sys.path_exists(&wallpaper_src) {
+        if let Ok(entries) = sys.list_paths(&wallpaper_src) {
+            sys.create_dir_all(&wallpaper_dest)?;
+            for entry in entries {
+                if let Some(name) = entry.file_name() {
+                    let _ = sys.copy_user_file(
+                        &entry,
+                        &wallpaper_dest.join(name),
+                        CopyPolicy::MissingOnly,
+                    );
                 }
             }
             println!("   ✅ Copied wallpapers to ~/Pictures/Wallpapers");
@@ -1548,7 +1513,7 @@ mod tests {
         configure_automatic_timezone(&env, config_dir);
 
         assert_eq!(
-            *env.cmd_log.borrow(),
+            env.user_commands(),
             vec![
                 (
                     "gsettings".to_string(),
@@ -1585,7 +1550,7 @@ mod tests {
 
         configure_automatic_timezone(&env, config_dir);
 
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.user_commands().is_empty());
         assert!(!env.path_exists(&config_dir.join(AUTOMATIC_TIMEZONE_MIGRATION_MARKER)));
     }
 
@@ -1687,7 +1652,7 @@ setting = "preserved"
         configure_neovim_health(&env);
 
         assert_eq!(
-            *env.cmd_log.borrow(),
+            env.user_commands(),
             vec![
                 (
                     "rustup".to_string(),
@@ -1717,7 +1682,7 @@ setting = "preserved"
         setup_papers(&env);
 
         assert_eq!(
-            *env.cmd_log.borrow(),
+            env.user_commands(),
             vec![
                 (
                     "xdg-mime".to_string(),

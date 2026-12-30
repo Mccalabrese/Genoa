@@ -1061,6 +1061,7 @@ mod tests {
         assert!(rebuild_all(&env).is_err());
         let log = env.operations.borrow();
         assert!(log.contains(&Op::DiscardBackup(backup.into())));
+        assert!(!env.path_exists(Path::new(backup)));
         assert!(!log.contains(&Op::RebuildAll));
     }
 
@@ -1096,6 +1097,11 @@ mod tests {
         env.fail_next(Op::RebuildAll);
         env.fail_next(Op::Restore(path.into()));
         let error = rebuild_all(&env).unwrap_err().to_string();
+        assert!(env.path_exists(Path::new(backup)));
+        assert_eq!(
+            env.read_file_bytes(Path::new(backup)).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
         assert!(error.contains(backup));
         assert!(
             !env.operations

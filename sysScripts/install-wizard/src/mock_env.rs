@@ -1,8 +1,7 @@
 use crate::kernel::{BootDirectory, BootImage, ImageBackup};
 use crate::traits::*;
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Result as IoResult;
 use std::io::{Error, ErrorKind};
 use std::path::Path;
@@ -61,7 +60,6 @@ impl Operation {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Default)]
 pub struct MockEnv {
     pub operations: RefCell<Vec<Operation>>,
@@ -69,18 +67,29 @@ pub struct MockEnv {
     pub fs: RefCell<fs::FileSystem>,
     pub discovery: RefCell<HashMap<Discovery, IoResult<Option<String>>>>,
     pub boot_outputs: RefCell<HashMap<BootQuery, String>>,
+    pub cwd: Option<std::path::PathBuf>,
+    pub failed_package_queries: HashSet<String>,
     pub working_dirs: RefCell<Vec<std::path::PathBuf>>,
     pub env_vars: std::collections::HashMap<String, String>,
     pub available_commands: HashSet<String>,
     pub unreadable_files: HashSet<String>,
     pub installed_packages: HashSet<String>,
     pub failing_commands: RefCell<HashSet<(String, Vec<String>)>>,
-    pub cmd_log: RefCell<Vec<(String, Vec<String>)>>,
     pub command_outputs: RefCell<std::collections::HashMap<(String, Vec<String>), String>>,
     pub edit_during_rebuild: RefCell<Option<(String, String)>>,
 }
 
 impl MockEnv {
+    pub fn user_commands(&self) -> Vec<(String, Vec<String>)> {
+        self.operations
+            .borrow()
+            .iter()
+            .filter_map(|op| match op {
+                Operation::Command(name, args) => Some((name.clone(), args.clone())),
+                _ => None,
+            })
+            .collect()
+    }
     pub fn fail_next(&self, op: Operation) {
         self.failures.borrow_mut().push(op);
     }
@@ -95,12 +104,8 @@ impl MockEnv {
         Ok(())
     }
 
-    fn package_probe(&self, option: &str, target: &str) -> std::io::Result<bool> {
-        let key = (
-            "pacman".into(),
-            vec![option.into(), "--".into(), target.into()],
-        );
-        if self.failing_commands.borrow().contains(&key) {
+    fn package_probe(&self, target: &str) -> IoResult<bool> {
+        if self.failed_package_queries.contains(target) {
             return Err(Error::other("Pacman query failed"));
         }
         Ok(self.installed_packages.contains(target))
@@ -198,6 +203,7 @@ impl UserCommands for MockEnv {
         cmd: &str,
         args: &[&str],
     ) -> std::io::Result<String> {
+        validate_user_command(cmd, args)?;
         self.working_dirs.borrow_mut().push(dir.into());
         if !self.directory_present(dir)? {
             return Err(ErrorKind::NotFound.into());
@@ -216,7 +222,6 @@ impl UserCommands for MockEnv {
             args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
         );
         self.record(Operation::Command(command.0.clone(), command.1.clone()))?;
-        self.cmd_log.borrow_mut().push(command.clone());
         if self.failing_commands.borrow().contains(&command) {
             return Err(std::io::Error::other(format!(
                 "Mocked command failed: {cmd} {args:?}"
@@ -255,6 +260,7 @@ impl UserCommands for MockEnv {
         Ok(())
     }
     fn run_cmd_in_dir(&self, dir: &Path, cmd: &str, args: &[&str]) -> std::io::Result<()> {
+        validate_user_command(cmd, args)?;
         self.working_dirs.borrow_mut().push(dir.to_owned());
         if !self.directory_present(dir)? {
             return Err(ErrorKind::NotFound.into());
@@ -265,6 +271,7 @@ impl UserCommands for MockEnv {
 
 impl PackageManager for MockEnv {
     fn packages(&self, action: PackageAction, names: &[&str]) -> std::io::Result<()> {
+        validate_packages(names)?;
         self.record(Operation::packages(action, names))
     }
     fn refresh_package_databases(&self) -> std::io::Result<()> {
@@ -274,6 +281,7 @@ impl PackageManager for MockEnv {
         self.record(Operation::ReplaceJack2)
     }
     fn install_local_package(&self, path: &Path) -> std::io::Result<()> {
+        validate_local_package(self, path)?;
         self.record(Operation::LocalPackage(path.into()))
     }
     fn prepare_legacy_nvidia(&self) -> std::io::Result<()> {
@@ -284,10 +292,10 @@ impl PackageManager for MockEnv {
     }
 
     fn is_package_installed(&self, package: &str) -> std::io::Result<bool> {
-        self.package_probe("-Q", package)
+        self.package_probe(package)
     }
     fn dependency_satisfied(&self, dependency: &str) -> std::io::Result<bool> {
-        self.package_probe("-T", dependency)
+        self.package_probe(dependency)
     }
 }
 
@@ -299,6 +307,7 @@ impl SystemServices for MockEnv {
         self.record(Operation::Reboot)
     }
     fn service(&self, action: ServiceAction, units: &[&str]) -> std::io::Result<()> {
+        validate_service(action, units)?;
         self.record(Operation::service(action, units))
     }
     fn set_login_shell_to_zsh(&self) -> std::io::Result<()> {
@@ -361,19 +370,33 @@ impl BootManager for MockEnv {
             .path()
             .rsplit_once('/')
             .ok_or(ErrorKind::InvalidInput)?;
-        Ok(format!("/var/tmp/genoa-{name}.1234567890"))
+        Ok(self.fs.borrow_mut().reserve_image_backup(name))
     }
-    fn copy_to_backup(&self, image: BootImage<'_>, _: &ImageBackup) -> IoResult<()> {
-        self.record(Operation::Backup(image.path().into()))
+    fn copy_to_backup(&self, image: BootImage<'_>, backup: &ImageBackup) -> IoResult<()> {
+        self.record(Operation::Backup(image.path().into()))?;
+        // A mock snapshot records its source so swapping two backups fails.
+        let mut fs = self.fs.borrow_mut();
+        let snapshot = fs.get_mut(backup.path()).ok_or(ErrorKind::NotFound)?;
+        *snapshot = image.path().into();
+        Ok(())
     }
-    fn restore_image(&self, _: &ImageBackup, image: BootImage<'_>) -> IoResult<()> {
-        self.record(Operation::Restore(image.path().into()))
+    fn restore_image(&self, backup: &ImageBackup, image: BootImage<'_>) -> IoResult<()> {
+        self.record(Operation::Restore(image.path().into()))?;
+        if self.fs.borrow().get(backup.path()).map(String::as_str) != Some(image.path()) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        self.mock_boot(BootQuery::ImageKind(image.path().into()), "f");
+        Ok(())
     }
     fn discard_backup(&self, backup: &ImageBackup) -> IoResult<()> {
-        self.record(Operation::DiscardBackup(backup.path().into()))
+        self.record(Operation::DiscardBackup(backup.path().into()))?;
+        self.fs.borrow_mut().remove(backup.path());
+        Ok(())
     }
     fn remove_new_image(&self, image: BootImage<'_>) -> IoResult<()> {
-        self.record(Operation::RemoveNewImage(image.path().into()))
+        self.record(Operation::RemoveNewImage(image.path().into()))?;
+        self.mock_boot(BootQuery::ImageKind(image.path().into()), "");
+        Ok(())
     }
 }
 

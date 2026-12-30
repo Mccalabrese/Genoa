@@ -1,5 +1,6 @@
+use crate::kernel::{BootDirectory, BootImage, ImageBackup};
 use std::io::Result as IoResult;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum ServiceAction {
@@ -18,59 +19,96 @@ pub enum PackageAction {
     RemoveDriverConflicts,
 }
 
+/// Observations available to the invoking user. No elevation or writes.
 pub trait SystemProbe {
+    fn current_dir(&self) -> IoResult<PathBuf>;
+    fn read_link(&self, path: &Path) -> IoResult<PathBuf>;
+    fn list_paths(&self, path: &Path) -> IoResult<Vec<PathBuf>>;
     fn command_exists(&self, cmd: &str) -> bool;
-    fn read_file_to_string(&self, path: &std::path::Path) -> Result<String, std::io::Error>;
-    fn read_file_bytes(&self, path: &std::path::Path) -> std::io::Result<Vec<u8>>;
+    fn read_file_to_string(&self, path: &Path) -> IoResult<String>;
+    fn read_file_bytes(&self, path: &Path) -> IoResult<Vec<u8>>;
     /// Reject oversized records instead of accepting a truncated prefix.
-    fn read_small_file(&self, path: &std::path::Path, max_bytes: usize) -> std::io::Result<String>;
+    fn read_small_file(&self, path: &Path, max_bytes: usize) -> IoResult<String>;
     fn get_env_var(&self, key: &str) -> Option<String>;
-    fn path_exists(&self, path: &std::path::Path) -> bool;
-    fn path_is_dir(&self, path: &std::path::Path) -> bool;
+    fn path_exists(&self, path: &Path) -> bool;
+    fn path_is_dir(&self, path: &Path) -> bool;
     /// Return false only for a missing directory. Propagate lookup and type errors.
-    fn directory_present(&self, path: &std::path::Path) -> std::io::Result<bool>;
-    fn list_dir_file_names(&self, path: &std::path::Path) -> Result<Vec<String>, std::io::Error>;
-    fn is_symlink(&self, path: &std::path::Path) -> bool;
+    fn directory_present(&self, path: &Path) -> IoResult<bool>;
+    fn list_dir_file_names(&self, path: &Path) -> IoResult<Vec<String>>;
+    fn is_symlink(&self, path: &Path) -> bool;
     /// Check the directory entry itself, without following a final symlink.
-    fn is_regular_file(&self, path: &std::path::Path) -> std::io::Result<bool>;
+    fn is_regular_file(&self, path: &Path) -> IoResult<bool>;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CopyPolicy {
+    MissingOnly,
+    NewerExecutable,
 }
 
 pub trait UserConfig {
-    fn write_string_to_file(&self, path: &str, content: &str) -> Result<(), std::io::Error>;
-    fn write_private_string_to_file(
-        &self,
-        path: &std::path::Path,
-        content: &str,
-    ) -> Result<(), std::io::Error>;
-    fn create_dir_all(&self, path: &std::path::Path) -> Result<(), std::io::Error>;
-    fn create_private_dir_all(&self, path: &std::path::Path) -> Result<(), std::io::Error>;
-    fn ensure_private_dir(&self, path: &std::path::Path) -> Result<(), std::io::Error>;
-    fn private_file_needs_repair(&self, path: &std::path::Path) -> Result<bool, std::io::Error>;
-    fn remove_dir_all(&self, path: &std::path::Path) -> Result<(), std::io::Error>;
-    fn rename_path(
-        &self,
-        from: &std::path::Path,
-        to: &std::path::Path,
-    ) -> Result<(), std::io::Error>;
+    fn remove_user_file(&self, path: &Path) -> IoResult<()>;
+    fn copy_user_file(&self, src: &Path, dest: &Path, policy: CopyPolicy) -> IoResult<bool>;
+    fn create_user_link(&self, target: &Path, dest: &Path) -> IoResult<()>;
+    /// Move an existing entry, including a dangling link, to a private sibling backup.
+    fn backup_if_present(&self, dest: &Path) -> IoResult<Option<PathBuf>>;
+    fn write_string_to_file(&self, path: &str, content: &str) -> IoResult<()>;
+    fn write_private_string_to_file(&self, path: &Path, content: &str) -> IoResult<()>;
+    fn create_dir_all(&self, path: &Path) -> IoResult<()>;
+    fn create_private_dir_all(&self, path: &Path) -> IoResult<()>;
+    fn ensure_private_dir(&self, path: &Path) -> IoResult<()>;
+    fn private_file_needs_repair(&self, path: &Path) -> IoResult<bool>;
+    fn remove_dir_all(&self, path: &Path) -> IoResult<()>;
+    fn rename_path(&self, from: &Path, to: &Path) -> IoResult<()>;
 }
 
 /// Only installer user tools belong here. This guards the API against accidental
 /// elevation. It does not sandbox code running under the installer user's UID.
 pub(crate) fn validate_user_command(cmd: &str, args: &[&str]) -> IoResult<()> {
     let allowed = match cmd {
-        "git"
-        | "rustup"
-        | "xdg-mime"
+        "git" => matches!(
+            args,
+            [] | ["remote", "get-url", "origin"]
+                | ["remote", "set-url", "origin", _]
+                | ["clone", "https://github.com/tmux-plugins/tpm", _]
+        ),
+        "rustup" => matches!(
+            args,
+            ["default", "stable"]
+                | ["component", "add", "rust-analyzer", "clippy"]
+                | [
+                    "run",
+                    "stable",
+                    "cargo",
+                    "metadata",
+                    "--no-deps",
+                    "--format-version",
+                    "1"
+                ]
+                | ["run", "stable", "cargo", "build", "--release", "-q"]
+        ),
+        "nvim" => matches!(
+            args,
+            [
+                "--headless",
+                "+Lazy! sync" | "+TSInstall css latex norg scss svelte typst vue",
+                "+qa"
+            ]
+        ),
+        "xdg-mime"
         | "xdg-settings"
         | "xdg-user-dirs-update"
-        | "nvim"
         | "gsettings"
         | "curl"
         | "sha256sum"
-        | "rm"
         | "pacman-conf"
         | "findmnt" => true,
-        "systemctl" => matches!(args, ["--user", ..] | ["is-enabled", "--quiet", _]),
+        "systemctl" => matches!(
+            args,
+            ["--user", "daemon-reload"]
+                | ["--user", "enable", "--now", "battery-daemon.service"]
+                | ["is-enabled", "--quiet", _]
+        ),
         "mkinitcpio" => matches!(args, ["-H", _]),
         _ => {
             let path = Path::new(cmd);
@@ -95,16 +133,38 @@ pub(crate) fn validate_user_command(cmd: &str, args: &[&str]) -> IoResult<()> {
 pub trait UserCommands {
     fn command_output_in_dir(&self, dir: &Path, cmd: &str, args: &[&str]) -> IoResult<String>;
     fn inhibit_sleep(&self, args: &[String]) -> IoResult<i32>;
-    fn run_cmd(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error>;
-    fn command_output(&self, cmd: &str, args: &[&str]) -> Result<String, std::io::Error>;
-    fn run_cmd_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error>;
-    fn run_cmd_silently_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error>;
-    fn run_cmd_in_dir(
-        &self,
-        dir: &std::path::Path,
-        cmd: &str,
-        args: &[&str],
-    ) -> Result<(), std::io::Error>;
+    fn run_cmd(&self, cmd: &str, args: &[&str]) -> IoResult<()>;
+    fn command_output(&self, cmd: &str, args: &[&str]) -> IoResult<String>;
+    fn run_cmd_ignore_err(&self, cmd: &str, args: &[&str]) -> IoResult<()>;
+    fn run_cmd_silently_ignore_err(&self, cmd: &str, args: &[&str]) -> IoResult<()>;
+    fn run_cmd_in_dir(&self, dir: &Path, cmd: &str, args: &[&str]) -> IoResult<()>;
+}
+
+pub(crate) fn validate_packages(names: &[&str]) -> IoResult<()> {
+    if names.is_empty()
+        || names
+            .iter()
+            .any(|n| n.is_empty() || n.starts_with('-') || n.contains('\0'))
+    {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(())
+}
+pub(crate) fn validate_service(action: ServiceAction, units: &[&str]) -> IoResult<()> {
+    if (action == ServiceAction::Reload) != units.is_empty()
+        || units
+            .iter()
+            .any(|s| s.is_empty() || s.starts_with('-') || s.contains(['/', '\0']))
+    {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(())
+}
+pub(crate) fn validate_local_package(sys: &impl SystemProbe, path: &Path) -> IoResult<()> {
+    if !path.is_absolute() || !sys.is_regular_file(path)? {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(())
 }
 
 pub trait PackageManager {
@@ -115,38 +175,38 @@ pub trait PackageManager {
     fn prepare_legacy_nvidia(&self) -> IoResult<()>;
     fn install_legacy_nvidia(&self) -> IoResult<()>;
     /// Return false only for a confirmed miss. Propagate database and command errors.
-    fn is_package_installed(&self, package: &str) -> std::io::Result<bool>;
-    fn dependency_satisfied(&self, dependency: &str) -> std::io::Result<bool>;
+    fn is_package_installed(&self, package: &str) -> IoResult<bool>;
+    fn dependency_satisfied(&self, dependency: &str) -> IoResult<bool>;
 }
 
+/// Root-controlled parents and checked entry types. Boot partitions have
+/// separate ownership and mount rules handled by BootManager.
 pub trait RootFiles {
     fn remove_root_symlink(&self, path: &Path) -> IoResult<bool>;
     fn install_string_to_root_file(
         &self,
-        dest_path: &std::path::Path,
+        dest_path: &Path,
         content: &str,
         mode: &str,
-    ) -> Result<bool, std::io::Error>;
+    ) -> IoResult<bool>;
     fn install_file_to_root(
         &self,
-        source_path: &std::path::Path,
-        dest_path: &std::path::Path,
+        source_path: &Path,
+        dest_path: &Path,
         mode: &str,
-    ) -> Result<(), std::io::Error>;
-    fn create_root_dir_all(&self, path: &std::path::Path) -> Result<(), std::io::Error>;
+    ) -> IoResult<()>;
+    fn create_root_dir_all(&self, path: &Path) -> IoResult<()>;
     /// Remove a regular file at an absolute path. Return false only if absent.
     /// Reject symlinks (including dangling ones), directories and special files.
-    fn remove_root_regular_file(&self, path: &std::path::Path) -> std::io::Result<bool>;
+    fn remove_root_regular_file(&self, path: &Path) -> IoResult<bool>;
 }
 
 pub trait SystemServices {
     fn authenticate(&self) -> IoResult<()>;
     fn service(&self, action: ServiceAction, units: &[&str]) -> IoResult<()>;
     fn set_login_shell_to_zsh(&self) -> IoResult<()>;
-    fn reboot(&self) -> std::io::Result<()>;
+    fn reboot(&self) -> IoResult<()>;
 }
-
-use crate::kernel::{BootDirectory, BootImage, ImageBackup};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Discovery {
@@ -211,7 +271,7 @@ pub trait BootManager {
 }
 
 /// Root operations never accept a relative path, a parent traversal or the root itself.
-pub(crate) fn root_path(path: &std::path::Path) -> std::io::Result<&str> {
+pub(crate) fn root_path(path: &Path) -> IoResult<&str> {
     use std::io::{Error, ErrorKind};
     if !path.is_absolute()
         || path.file_name().is_none()
@@ -229,7 +289,7 @@ pub(crate) fn root_path(path: &std::path::Path) -> std::io::Result<&str> {
         .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "Invalid root path"))
 }
 
-pub(crate) fn root_mode(mode: &str) -> std::io::Result<u32> {
+pub(crate) fn root_mode(mode: &str) -> IoResult<u32> {
     match mode {
         "600" => Ok(0o600),
         "644" => Ok(0o644),

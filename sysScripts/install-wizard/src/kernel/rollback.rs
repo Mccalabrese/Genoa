@@ -1,10 +1,9 @@
 //! Snapshot only the exact outputs of the selected presets. Never unlink a
 //! file that was present before the build or follow a replacement symlink.
-use super::{RebuildError, RecoveryState, boot_paths};
+use super::{BootImage, ImageBackup, RebuildError, RecoveryState, boot_paths};
 use crate::traits::*;
 use std::io::{Error, Result};
 
-use super::{BootImage, ImageBackup};
 // The ESP may be inaccessible to the desktop user. A successful find with
 // empty output means a new image, while a failed lookup must stop the build.
 pub(super) fn existing_image(sys: &impl BootManager, path: &str) -> Result<bool> {

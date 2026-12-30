@@ -15,10 +15,11 @@
 //! 5. **Safety:** Implements "Fail Fast" logic—if a critical step fails, the installer halts immediately.
 
 use colored::*;
-use std::fs;
-use std::io::Write;
+
 use std::path::Path;
 
+#[cfg(test)]
+mod contracts;
 mod graphics;
 mod helpers;
 mod kernel;
@@ -447,14 +448,14 @@ fn main() {
         std::process::exit(1);
     }
 
-    let previous_repo_root = read_repo_root_from_config(&home);
+    let previous_repo_root = read_repo_root_from_config(&live_sys, &home);
     let has_existing_install =
         live_sys.path_exists(&home.join(".config/rust-dotfiles/config.toml"));
     if !run_options.release_root {
         migrate_legacy_users(&live_sys, &home);
     }
 
-    let repo_root = resolve_repo_root(&home).unwrap_or_else(|e| {
+    let repo_root = resolve_repo_root(&live_sys, &home).unwrap_or_else(|e| {
         eprintln!("❌ Error determining repository root: {}", e);
         std::process::exit(1);
     });
@@ -584,15 +585,24 @@ fn main() {
                 std::process::exit(1);
             }
 
-            let is_gui =
-                std::env::var("WAYLAND_DISPLAY").is_ok() || std::env::var("DISPLAY").is_ok();
+            let is_gui = live_sys.get_env_var("WAYLAND_DISPLAY").is_some()
+                || live_sys.get_env_var("DISPLAY").is_some();
 
             if is_gui && manage_boot {
                 println!("\n{}", "⚠️  GRAPHICS DRIVERS INSTALLED".yellow().bold());
                 println!("We must reboot to load the new kernel modules safely.");
 
-                if let Ok(mut file) = fs::File::create(&state_file) {
-                    writeln!(file, "Drivers installed successfully.").unwrap();
+                if let Err(error) = live_sys
+                    .create_dir_all(&home.join(".cache"))
+                    .and_then(|()| {
+                        let path = state_file
+                            .to_str()
+                            .ok_or(std::io::ErrorKind::InvalidInput)?;
+                        live_sys.write_string_to_file(path, "Drivers installed successfully.\n")
+                    })
+                {
+                    eprintln!("Could not save the graphics checkpoint: {error}");
+                    std::process::exit(1);
                 }
 
                 println!(
@@ -638,7 +648,7 @@ fn main() {
     // depend on Yay.
     if run_options.sync_packages {
         println!("\n{}", "📦 Syncing Standard Packages...".blue().bold());
-        let mut common_pkgs = match load_effective_packages(&repo_root, &home) {
+        let mut common_pkgs = match load_effective_packages(&live_sys, &repo_root, &home) {
             Ok(pkgs) => pkgs,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 println!("   ⚠️  Release package list not found. Skipping package installation.");
@@ -706,7 +716,7 @@ fn main() {
         std::process::exit(1);
     }
 
-    if let Err(e) = remove_retired_tool_sources(&repo_root) {
+    if let Err(e) = remove_retired_tool_sources(&live_sys, &repo_root) {
         eprintln!("   ❌ Failed to remove retired tool sources: {}", e);
         std::process::exit(1);
     }
@@ -852,7 +862,12 @@ fn main() {
                     "\n{}",
                     "🔧 Repairing managed symlink targets...".blue().bold()
                 );
-                repair_repo_symlink_targets(&home, previous_repo_root.as_deref(), &repo_root);
+                repair_repo_symlink_targets(
+                    &live_sys,
+                    &home,
+                    previous_repo_root.as_deref(),
+                    &repo_root,
+                );
                 if let Err(e) = write_repo_root(&live_sys, &home, &repo_root) {
                     eprintln!("   ⚠️ Failed to write repository root to config: {}", e);
                 }
@@ -913,7 +928,12 @@ fn main() {
                 "\n{}",
                 "🔧 Repairing managed symlink targets...".blue().bold()
             );
-            repair_repo_symlink_targets(&home, previous_repo_root.as_deref(), &repo_root);
+            repair_repo_symlink_targets(
+                &live_sys,
+                &home,
+                previous_repo_root.as_deref(),
+                &repo_root,
+            );
             if let Err(e) = write_repo_root(&live_sys, &home, &repo_root) {
                 eprintln!("   ⚠️ Failed to write repository root to config: {}", e);
             }
@@ -1305,7 +1325,7 @@ mod tests {
             );
             assert!(contents.contains("ExecStart=%h/.cargo/bin/genoa-idle run"));
         }
-        assert!(env.cmd_log.borrow().contains(&(
+        assert!(env.user_commands().contains(&(
             "systemctl".to_string(),
             vec!["--user".to_string(), "daemon-reload".to_string()]
         )));
@@ -1382,7 +1402,7 @@ mod tests {
             "\nPercentageAction=5.0\nCriticalPowerAction=PowerOff\n".to_string(),
         );
         let result = setup_battery_daemon(std::path::Path::new("/home"), &env);
-        let log = env.cmd_log.borrow();
+        let log = env.user_commands();
         assert!(result.is_ok());
         assert!(
             log.contains(&(
@@ -1404,7 +1424,7 @@ mod tests {
             "\nPercentageAction=5.0\nCriticalPowerAction=PowerOff\n".to_string(),
         );
         let result = setup_battery_daemon(std::path::Path::new("/home"), &env);
-        let log = env.cmd_log.borrow();
+        let log = env.user_commands();
         assert!(result.is_ok());
         assert!(
             !log.contains(&(

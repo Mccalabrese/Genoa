@@ -14,9 +14,7 @@ impl PackageManager for LiveEnv {
         command::pacman("-T", dependency)
     }
     fn packages(&self, action: PackageAction, names: &[&str]) -> Result<()> {
-        if names.is_empty() || names.iter().any(|n| n.is_empty() || n.starts_with('-')) {
-            return Err(ErrorKind::InvalidInput.into());
-        }
+        validate_packages(names)?;
         let flags: &[&str] = match action {
             PackageAction::Install => &["-S", "--needed", "--noconfirm"],
             PackageAction::Remove => &["-R", "--noconfirm"],
@@ -42,9 +40,7 @@ impl PackageManager for LiveEnv {
         ]))
     }
     fn install_local_package(&self, path: &Path) -> Result<()> {
-        if !path.is_absolute() || !self.is_regular_file(path)? {
-            return Err(ErrorKind::InvalidInput.into());
-        }
+        validate_local_package(self, path)?;
         command::run(
             command::elevated("pacman")
                 .args(["-U", "--needed", "--noconfirm", "--"])
@@ -69,13 +65,7 @@ impl SystemServices for LiveEnv {
     }
     fn service(&self, action: ServiceAction, units: &[&str]) -> Result<()> {
         use ServiceAction::*;
-        if (action == Reload) != units.is_empty()
-            || units
-                .iter()
-                .any(|s| s.is_empty() || s.starts_with('-') || s.contains('/'))
-        {
-            return Err(ErrorKind::InvalidInput.into());
-        }
+        validate_service(action, units)?;
         let flags: &[&str] = match action {
             Enable => &["enable"],
             EnableNow => &["enable", "--now"],

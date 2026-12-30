@@ -132,7 +132,8 @@ pub fn install_clepsydre_package(
     println!("   📦 Installing clepsydre dependency...");
     let install_result = sys.install_local_package(&package_path);
     if install_result.is_ok() {
-        let _ = sys.run_cmd_ignore_err("rm", &["-f", package_path_str, checksum_path_str]);
+        let _ = sys.remove_user_file(&package_path);
+        let _ = sys.remove_user_file(&checksum_path);
         println!("   ✅ Installed clepsydre dependency.");
     }
 
@@ -214,11 +215,8 @@ mod tests {
 
     #[test]
     fn package_query_errors_stop_before_installing() {
-        let env = MockEnv::default();
-        env.failing_commands.borrow_mut().insert((
-            "pacman".into(),
-            vec!["-Q".into(), "--".into(), "foo".into()],
-        ));
+        let mut env = MockEnv::default();
+        env.failed_package_queries.insert("foo".into());
         assert!(install_pacman_packages(&env, &["foo"]).is_err());
         assert!(env.operations.borrow().is_empty());
     }
@@ -272,11 +270,17 @@ mod tests {
         let env = MockEnv::default();
         let home = Path::new("/home/testuser");
 
+        // The mock command runner does not perform the download.
+        let archive = home.join(".cache/genoa").join(CLEPSYDRE_PACKAGE_NAME);
+        env.fs
+            .borrow_mut()
+            .binary(archive.to_str().unwrap().into(), vec![1, 2, 3]);
         let result = install_clepsydre_package(&env, home);
+        assert!(!env.path_exists(&archive));
 
         assert!(result.is_ok());
-        let log = env.cmd_log.borrow();
-        assert_eq!(log.len(), 3);
+        let log = env.user_commands();
+        assert_eq!(log.len(), 2);
         assert_eq!(log[0].0, "curl");
         assert!(log[0].1.contains(&CLEPSYDRE_PACKAGE_URL.to_string()));
         assert_eq!(log[1].0, "sha256sum");
@@ -285,7 +289,9 @@ mod tests {
             env.operations.borrow()[2],
             Op::LocalPackage(home.join(".cache/genoa").join(CLEPSYDRE_PACKAGE_NAME))
         );
-        assert_eq!(log[2].0, "rm");
+        assert!(!env.path_exists(
+            &home.join(".cache/genoa/clepsydre-git-r.head-2-x86_64.pkg.tar.zst.sha256")
+        ));
     }
 
     #[test]

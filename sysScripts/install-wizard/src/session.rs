@@ -1592,7 +1592,7 @@ server_names = ['cloudflare']
         result.unwrap();
         assert_eq!(env.operations.borrow()[0], Op::LoginShell);
         assert_eq!(
-            env.cmd_log.borrow()[0].1,
+            env.user_commands()[0].1,
             [
                 "clone",
                 "https://github.com/tmux-plugins/tpm",
@@ -1612,7 +1612,7 @@ server_names = ['cloudflare']
         let result = configure_shell(&env, std::path::Path::new("/home/testuser"));
         result.unwrap();
         assert_eq!(env.operations.borrow()[0], Op::LoginShell);
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.user_commands().is_empty());
     }
     #[test]
     fn test_config_logind_happy_path() {
@@ -1622,7 +1622,7 @@ server_names = ['cloudflare']
             "\n[Login]\nKillUserProcesses=yes\n".to_string(),
         );
         let result = configure_logind(&env);
-        let log = env.cmd_log.borrow();
+        let log = env.operations.borrow();
         assert!(result.is_ok());
         assert_eq!(
             log.len(),
@@ -1848,7 +1848,6 @@ server_names = ['cloudflare']
         env.fail_next(Op::RebuildAll);
         assert!(configure_quiet_boot(&env).is_err());
         assert_eq!(env.fs.borrow()["/etc/kernel/cmdline"], original);
-        env.failing_commands.borrow_mut().clear();
         configure_quiet_boot(&env).unwrap();
         assert_eq!(
             env.operations

@@ -236,7 +236,6 @@ mod tests {
         configure_quiet_boot(&env).unwrap();
         assert_eq!(env.fs.borrow()[RECEIPT], format!("{}\n", "a".repeat(64)));
         env.operations.borrow_mut().clear();
-        env.cmd_log.borrow_mut().clear();
         configure_quiet_boot(&env).unwrap();
         assert!(env.operations.borrow().is_empty());
 
@@ -258,7 +257,6 @@ mod tests {
         env.fail_next(Op::RebuildAll);
         assert!(configure_quiet_boot(&env).is_err());
         assert!(!env.fs.borrow().contains_key(RECEIPT));
-        env.failing_commands.borrow_mut().clear();
         configure_quiet_boot(&env).unwrap();
         assert!(env.fs.borrow().contains_key(RECEIPT));
     }

@@ -600,7 +600,6 @@ mod tests {
         let position = |path| log.iter().position(|cmd| *cmd == install(path)).unwrap();
         assert!(position(PENDING) < position(MKINITCPIO_CONFIG_PATH));
         drop(log);
-        env.failing_commands.borrow_mut().clear();
         migrate(&env).unwrap();
         assert!(!pending(&env).unwrap());
     }

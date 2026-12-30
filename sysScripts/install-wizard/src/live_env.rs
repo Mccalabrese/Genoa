@@ -1,6 +1,7 @@
 use crate::traits::*;
 use rustix::fs::{Mode, OFlags, open};
 use std::env::var;
+use std::fs;
 use std::fs::{
     DirBuilder, File, Permissions, create_dir_all, metadata, read, read_dir, read_to_string,
     symlink_metadata, write,
@@ -9,7 +10,7 @@ use std::io::{Error, ErrorKind, Write};
 use std::io::{Read, Seek};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tempfile::Builder as TempFileBuilder;
 mod boot;
@@ -19,6 +20,17 @@ mod root;
 pub struct LiveEnv;
 
 impl SystemProbe for LiveEnv {
+    fn current_dir(&self) -> std::io::Result<PathBuf> {
+        std::env::current_dir()
+    }
+    fn read_link(&self, path: &Path) -> std::io::Result<PathBuf> {
+        fs::read_link(path)
+    }
+    fn list_paths(&self, path: &Path) -> std::io::Result<Vec<PathBuf>> {
+        read_dir(path)?
+            .map(|entry| entry.map(|e| e.path()))
+            .collect()
+    }
     fn command_exists(&self, cmd: &str) -> bool {
         command::executable(cmd).is_some_and(|path| is_executable(&path))
     }
@@ -87,7 +99,92 @@ impl SystemProbe for LiveEnv {
     }
 }
 
+fn backup_existing_destination(dest: &Path) -> Result<PathBuf, std::io::Error> {
+    let parent = dest.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("symlink destination has no parent: {}", dest.display()),
+        )
+    })?;
+    let file_name = dest.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("symlink destination has no file name: {}", dest.display()),
+        )
+    })?;
+
+    // tempfile creates this directory atomically. Its random name means a
+    // prior backup can never be overwritten by a later installer pass.
+    let backup_dir = TempFileBuilder::new()
+        .prefix(".genoa-backup-")
+        .tempdir_in(parent)?
+        .keep();
+    let backup = backup_dir.join(file_name);
+    if let Err(error) = fs::rename(dest, &backup) {
+        let _ = fs::remove_dir(&backup_dir);
+        return Err(std::io::Error::other(format!(
+            "failed to back up {} to {}: {error}",
+            dest.display(),
+            backup.display()
+        )));
+    }
+    Ok(backup)
+}
+
 impl UserConfig for LiveEnv {
+    fn remove_user_file(&self, path: &Path) -> std::io::Result<()> {
+        fs::remove_file(path)
+    }
+    fn create_user_link(&self, target: &Path, dest: &Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, dest)
+    }
+    fn backup_if_present(&self, dest: &Path) -> std::io::Result<Option<PathBuf>> {
+        match symlink_metadata(dest) {
+            Ok(_) => backup_existing_destination(dest).map(Some),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    fn copy_user_file(&self, src: &Path, dest: &Path, policy: CopyPolicy) -> std::io::Result<bool> {
+        let meta = metadata(src)?;
+        if !meta.is_file() {
+            return Ok(false);
+        }
+        if policy == CopyPolicy::NewerExecutable {
+            if meta.mode() & 0o111 == 0 {
+                return Ok(false);
+            }
+            match metadata(dest) {
+                Ok(existing) if existing.modified()? >= meta.modified()? => return Ok(false),
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        // Stage next to the destination. Never truncate a link target or remove
+        // an installed binary until its replacement is complete.
+        let parent = dest.parent().ok_or(ErrorKind::InvalidInput)?;
+        if policy == CopyPolicy::MissingOnly && symlink_metadata(dest).is_ok() {
+            return Ok(false);
+        }
+        let mut stage = tempfile::NamedTempFile::new_in(parent)?;
+        let mut input = File::open(src)?;
+        std::io::copy(&mut input, stage.as_file_mut())?;
+        stage
+            .as_file()
+            .set_permissions(input.metadata()?.permissions())?;
+        stage.as_file().sync_all()?;
+        if policy == CopyPolicy::MissingOnly {
+            match stage.persist_noclobber(dest) {
+                Ok(_) => {}
+                Err(e) if e.error.kind() == ErrorKind::AlreadyExists => return Ok(false),
+                Err(e) => return Err(e.error),
+            }
+        } else {
+            stage.persist(dest).map_err(|e| e.error)?;
+        }
+        Ok(true)
+    }
+
     fn write_string_to_file(&self, path: &str, content: &str) -> Result<(), std::io::Error> {
         let dest = Path::new(path);
         // Preserve user-managed symlink and hard-link semantics. A replacement
@@ -254,6 +351,7 @@ impl RootFiles for LiveEnv {
         Ok(true)
     }
     fn install_file_to_root(&self, source: &Path, dest: &Path, mode: &str) -> std::io::Result<()> {
+        root_mode(mode)?;
         root::check_parents(dest, false)?;
         regular_destination(dest)?;
         let input = open_regular(source)?;
