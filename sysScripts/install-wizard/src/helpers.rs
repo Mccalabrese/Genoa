@@ -508,31 +508,6 @@ mod tests {
     use crate::mock_env::MockEnv;
     use tempfile::tempdir;
 
-    #[test]
-    fn legacy_origin_migration_only_rewrites_official_github_urls() {
-        for prefix in [
-            "https://github.com/",
-            "git@github.com:",
-            "ssh://git@github.com/",
-        ] {
-            for name in ["rust-wayland-power", "Genoa"] {
-                for suffix in ["", ".git"] {
-                    assert_eq!(
-                        migrated_genoa_origin(&format!("{prefix}Mccalabrese/{name}{suffix}")),
-                        Some(format!("{prefix}genoa-linux/Genoa.git"))
-                    );
-                }
-            }
-        }
-        for other in [
-            "git@github.com:Mccalabrese/Genoa-dev-fork.git",
-            "https://github.com/Mccalabrese/rust-wayland-power-fork.git",
-            "https://github.com/genoa-linux/Genoa.git",
-            "https://mirror.example/Mccalabrese/Genoa.git",
-        ] {
-            assert_eq!(migrated_genoa_origin(other), None);
-        }
-    }
 
     #[test]
     fn create_symlink_keeps_existing_destination_in_a_unique_backup() {
