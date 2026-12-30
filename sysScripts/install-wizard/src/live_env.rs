@@ -12,7 +12,8 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::Stdio;
 use tempfile::Builder as TempFileBuilder;
-pub(crate) mod command;
+mod boot;
+mod command;
 mod root;
 
 pub struct LiveEnv;
@@ -195,7 +196,7 @@ impl UserCommands for LiveEnv {
     ) -> std::io::Result<String> {
         command::output(command::build(cmd, args)?.current_dir(dir))
     }
-    fn inhibit_sleep(&self, executable: &Path, args: &[String]) -> std::io::Result<i32> {
+    fn inhibit_sleep(&self, args: &[String]) -> std::io::Result<i32> {
         let status = command::system("systemd-inhibit")
             .args([
                 "--what=sleep",
@@ -204,7 +205,7 @@ impl UserCommands for LiveEnv {
                 "--why=Genoa is updating the system",
                 "--",
             ])
-            .arg(executable)
+            .arg(std::env::current_exe()?)
             .args(args)
             .status()?;
         Ok(status.code().unwrap_or(1))
@@ -276,16 +277,6 @@ impl RootFiles for LiveEnv {
     }
     fn remove_root_symlink(&self, path: &Path) -> std::io::Result<bool> {
         root::remove(path, true)
-    }
-}
-
-impl BootManager for LiveEnv {
-    fn bootctl_probe(&self, option: &str) -> std::io::Result<Option<String>> {
-        let output = command::elevated("bootctl")
-            .arg(option)
-            .env("LC_ALL", "C")
-            .output()?;
-        bootctl_result(option, output.status.code(), &output.stdout, &output.stderr)
     }
 }
 

@@ -226,13 +226,13 @@ mod tests {
         env.fs
             .borrow_mut()
             .insert("/proc/cmdline".into(), "rw".into());
-        let stub = &["bootctl", "--print-stub-path"];
+
         for path in ["", "/boot/EFI/Linux/other.efi"] {
-            env.mock_output("sudo", stub, path);
+            env.mock_boot(BootQuery::StubPath, path);
             configure_quiet_boot(&env).unwrap();
             assert!(env.operations.borrow().is_empty());
         }
-        env.mock_output("sudo", stub, "/boot/EFI/Linux/arch-linux.efi");
+        env.mock_boot(BootQuery::StubPath, "/boot/EFI/Linux/arch-linux.efi");
         configure_quiet_boot(&env).unwrap();
         assert_eq!(env.fs.borrow()[RECEIPT], format!("{}\n", "a".repeat(64)));
         env.operations.borrow_mut().clear();
@@ -255,9 +255,7 @@ mod tests {
         env.fs
             .borrow_mut()
             .insert("/proc/cmdline".into(), "rw".into());
-        env.failing_commands
-            .borrow_mut()
-            .insert(("sudo".into(), vec!["mkinitcpio".into(), "-P".into()]));
+        env.fail_next(Op::RebuildAll);
         assert!(configure_quiet_boot(&env).is_err());
         assert!(!env.fs.borrow().contains_key(RECEIPT));
         env.failing_commands.borrow_mut().clear();

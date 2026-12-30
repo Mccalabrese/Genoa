@@ -124,6 +124,9 @@ impl FileSystem {
     pub fn link(&mut self, path: String, target: String) {
         self.seed(path, Kind::Symlink(target.into()), 0o777)
     }
+    pub fn private_text(&mut self, path: &str, value: &str) {
+        self.seed(path.into(), Kind::Text(value.into()), 0o600);
+    }
     pub fn insert(&mut self, path: String, value: String) {
         let mode = if owner(Path::new(&path)) == 0 {
             0o644

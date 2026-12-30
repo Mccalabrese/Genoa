@@ -11,10 +11,10 @@ use toml_edit::{DocumentMut, Item};
 const MKINITCPIO_CONFIG_PATH: &str = "/etc/mkinitcpio.conf";
 const MKINITCPIO_DROP_IN_DIRECTORY: &str = "/etc/mkinitcpio.conf.d";
 const MKINITCPIO_PRESET_DIRECTORY: &str = "/etc/mkinitcpio.d";
-const MKINITCPIO_MIGRATION_BACKUP_PATH: &str =
+pub(crate) const MKINITCPIO_MIGRATION_BACKUP_PATH: &str =
     "/etc/genoa/migrations/mkinitcpio.conf.pre-systemd-initramfs-v1";
-const CRYPTTAB_PATH: &str = "/etc/crypttab";
-const LUKS_CMDLINE_MIGRATION_BACKUP_PATH: &str =
+pub(crate) const CRYPTTAB_PATH: &str = "/etc/crypttab";
+pub(crate) const LUKS_CMDLINE_MIGRATION_BACKUP_PATH: &str =
     "/etc/genoa/migrations/kernel-cmdline.pre-systemd-initramfs-v1";
 const LEGACY_HOOKS: &[&str] = &[
     "base",
@@ -190,7 +190,7 @@ pub fn configure_quiet_boot(
     quiet::record_build(sys, expected)
 }
 
-fn running_uki_missing_quiet(sys: &(impl SystemProbe + UserCommands), images: &[String]) -> bool {
+fn running_uki_missing_quiet(sys: &(impl SystemProbe + BootManager), images: &[String]) -> bool {
     sys.read_file_to_string(Path::new("/proc/cmdline"))
         .is_ok_and(|content| !crate::kernel_cmdline::live_has_quiet(&content))
         && crate::kernel::inputs::booted_from_uki(sys, images)
@@ -247,7 +247,7 @@ fn enable_mdns_hostname_resolution(content: &str) -> Option<String> {
 
 /// Only the standalone final line is a known Archinstall artifact. A valid
 /// assignment can end in the same two characters.
-fn sanitize_mkinitcpio(sys: &(impl SystemProbe + UserCommands + RootFiles)) -> std::io::Result<()> {
+fn sanitize_mkinitcpio(sys: &(impl SystemProbe + RootFiles + BootManager)) -> std::io::Result<()> {
     let path = Path::new(MKINITCPIO_CONFIG_PATH);
     if !crate::kernel::inputs::manages_boot(sys) || !sys.is_regular_file(path)? {
         return Ok(());
@@ -451,7 +451,7 @@ fn inspect_systemd_hook_migration(contents: &str) -> SystemdHookMigration {
 /// Keyfiles, LVM, extra initramfs volumes, and other arrangements deliberately
 /// remain manual because their safe conversion needs more context.
 fn standard_luks_command_line_migration(
-    sys: &(impl SystemProbe + UserCommands + BootManager),
+    sys: &(impl SystemProbe + BootManager),
 ) -> Result<Option<LuksCommandLineMigration>, std::io::Error> {
     let command_line_path = Path::new(KERNEL_CMDLINE_PATH);
     if !sys.is_regular_file(command_line_path)? {
@@ -461,7 +461,7 @@ fn standard_luks_command_line_migration(
 }
 
 fn plan_luks_migration(
-    sys: &(impl SystemProbe + UserCommands + BootManager),
+    sys: &(impl SystemProbe + BootManager),
     original: String,
 ) -> std::io::Result<Option<LuksCommandLineMigration>> {
     let initramfs = Path::new("/etc/crypttab.initramfs");
@@ -485,13 +485,10 @@ fn plan_luks_migration(
     let luks_uuid = match &parts.device {
         LegacyLuksDevice::Uuid(uuid) => (*uuid).to_string(),
         LegacyLuksDevice::PartUuid(part_uuid) => {
-            let device = format!("/dev/disk/by-partuuid/{part_uuid}");
             // Resolving a PARTUUID requires reading the block device. On a
             // normal Archinstall system that is intentionally not readable by
             // the desktop user, even though `/etc/kernel/cmdline` is.
-            let Ok(uuid) =
-                sys.command_output("sudo", &["blkid", "-s", "UUID", "-o", "value", &device])
-            else {
+            let Ok(uuid) = sys.boot_query(BootQuery::DeviceUuid(part_uuid.to_string())) else {
                 return Ok(None);
             };
             let uuid = uuid.trim();
@@ -523,7 +520,7 @@ fn same_kernel_arguments(current: &[crate::kernel_cmdline::Argument<'_>], update
 }
 
 fn has_active_crypttab_entries(
-    sys: &(impl SystemProbe + UserCommands),
+    sys: &(impl SystemProbe + BootManager),
 ) -> Result<bool, std::io::Error> {
     let crypttab_path = Path::new(CRYPTTAB_PATH);
     if !sys.is_regular_file(crypttab_path)? {
@@ -534,7 +531,7 @@ fn has_active_crypttab_entries(
     // still need to inspect it before deciding that a LUKS migration is safe,
     // so use the fixed root-owned path instead of weakening its permissions.
     let contents = sys
-        .command_output("sudo", &["cat", CRYPTTAB_PATH])
+        .boot_query(BootQuery::Read(BootFile::Crypttab))
         .map_err(|error| {
             std::io::Error::other(format!(
                 "could not inspect the root-only {CRYPTTAB_PATH} before the LUKS migration: {error}"
@@ -617,7 +614,7 @@ fn parse_standard_cryptdevice(value: &str) -> Option<(LegacyLuksDevice<'_>, &str
     Some((device, mapper))
 }
 
-fn is_canonical_uuid(value: &str) -> bool {
+pub(crate) fn is_canonical_uuid(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(index, byte)| {
             matches!(index, 8 | 13 | 18 | 23) && byte == b'-'
@@ -1463,19 +1460,9 @@ server_names = ['cloudflare']
             "cryptdevice=PARTUUID=01234567-89ab-cdef-0123-456789abcdef:cryptroot root=/dev/mapper/cryptroot rw\n"
                 .to_string(),
         );
-        env.command_outputs.borrow_mut().insert(
-            (
-                "sudo".to_string(),
-                vec![
-                    "blkid".to_string(),
-                    "-s".to_string(),
-                    "UUID".to_string(),
-                    "-o".to_string(),
-                    "value".to_string(),
-                    "/dev/disk/by-partuuid/01234567-89ab-cdef-0123-456789abcdef".to_string(),
-                ],
-            ),
-            "fedcba98-7654-3210-fedc-ba9876543210\n".to_string(),
+        env.mock_boot(
+            BootQuery::DeviceUuid("01234567-89ab-cdef-0123-456789abcdef".into()),
+            "fedcba98-7654-3210-fedc-ba9876543210\n",
         );
 
         let live = env.fs.borrow()[KERNEL_CMDLINE_PATH].clone();
@@ -1523,20 +1510,16 @@ server_names = ['cloudflare']
             "cryptdevice=UUID=01234567-89ab-cdef-0123-456789abcdef:cryptroot root=/dev/mapper/cryptroot rw\n"
                 .to_string(),
         );
-        // Presence is enough to model Archinstall's 0600 crypttab; the
-        // contents can be supplied only through the privileged fixed-path
-        // read used by the real installer.
-        env.fs
-            .borrow_mut()
-            .insert(CRYPTTAB_PATH.to_string(), String::new());
-        env.command_outputs.borrow_mut().insert(
-            (
-                "sudo".to_string(),
-                vec!["cat".to_string(), CRYPTTAB_PATH.to_string()],
-            ),
-            "cryptroot UUID=01234567-89ab-cdef-0123-456789abcdef none luks\n".to_string(),
+        env.fs.borrow_mut().private_text(
+            CRYPTTAB_PATH,
+            "cryptroot UUID=01234567-89ab-cdef-0123-456789abcdef none luks\n",
         );
-
+        assert_eq!(
+            env.read_file_to_string(Path::new(CRYPTTAB_PATH))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
         assert!(
             standard_luks_command_line_migration(&env)
                 .unwrap()
@@ -1560,10 +1543,7 @@ server_names = ['cloudflare']
                 "hook available".to_string(),
             );
         }
-        env.failing_commands.borrow_mut().insert((
-            "sudo".to_string(),
-            vec!["mkinitcpio".to_string(), "-P".to_string()],
-        ));
+        env.fail_next(Op::RebuildAll);
 
         assert!(migrate_mkinitcpio_to_systemd_initramfs(&env).is_err());
         assert_eq!(
@@ -1571,10 +1551,10 @@ server_names = ['cloudflare']
             Some(&STANDARD_LEGACY_HOOKS.to_string())
         );
         let rebuild_attempts = env
-            .cmd_log
+            .operations
             .borrow()
             .iter()
-            .filter(|(program, args)| program == "sudo" && args == &["mkinitcpio", "-P"])
+            .filter(|op| **op == Op::RebuildAll)
             .count();
         assert_eq!(
             rebuild_attempts, 2,
@@ -1783,15 +1763,13 @@ server_names = ['cloudflare']
 
     #[test]
     fn quiet_boot_leaves_grub_alone_with_or_without_a_leftover_cmdline() {
-        use crate::kernel::inputs::{GRUB_LOCATIONS, GRUB_MENU};
-
         for path in ["/etc/default/grub", "/boot/grub/grub.cfg"] {
             let env = MockEnv::with_uki();
             if path == "/etc/default/grub" {
-                env.mock_output("sudo", GRUB_LOCATIONS, "/etc/default/grub:f");
+                env.mock_boot(BootQuery::GrubLocations, "/etc/default/grub:f");
             } else {
-                env.mock_output("sudo", GRUB_LOCATIONS, "/boot/grub:d");
-                env.mock_output("sudo", GRUB_MENU, path);
+                env.mock_boot(BootQuery::GrubLocations, "/boot/grub:d");
+                env.mock_boot(BootQuery::GrubMenu, path);
             }
             configure_quiet_boot(&env).unwrap();
             env.fs
@@ -1867,18 +1845,16 @@ server_names = ['cloudflare']
         for path in ["/etc/kernel/cmdline", "/proc/cmdline"] {
             env.fs.borrow_mut().insert(path.into(), original.into());
         }
-        env.failing_commands
-            .borrow_mut()
-            .insert(("sudo".into(), vec!["mkinitcpio".into(), "-P".into()]));
+        env.fail_next(Op::RebuildAll);
         assert!(configure_quiet_boot(&env).is_err());
         assert_eq!(env.fs.borrow()["/etc/kernel/cmdline"], original);
         env.failing_commands.borrow_mut().clear();
         configure_quiet_boot(&env).unwrap();
         assert_eq!(
-            env.cmd_log
+            env.operations
                 .borrow()
                 .iter()
-                .filter(|(_, args)| args == &["mkinitcpio", "-P"])
+                .filter(|op| **op == Op::RebuildAll)
                 .count(),
             2
         );

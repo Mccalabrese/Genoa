@@ -1,6 +1,9 @@
+use crate::kernel::{BootDirectory, BootImage, ImageBackup};
 use crate::traits::*;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::collections::HashSet;
+use std::io::Result as IoResult;
 use std::io::{Error, ErrorKind};
 use std::path::Path;
 
@@ -20,6 +23,14 @@ pub enum Operation {
     RemoveRootFile(std::path::PathBuf),
     RemoveRootSymlink(std::path::PathBuf),
     RebuildAll,
+    RebuildLts,
+    SetLtsDefault,
+    CreateBootDirectory(String),
+    Sign(String),
+    Backup(String),
+    Restore(String),
+    RemoveNewImage(String),
+    DiscardBackup(String),
     Service(ServiceAction, Vec<String>),
     Packages(PackageAction, Vec<String>),
     RefreshPackages,
@@ -54,9 +65,10 @@ impl Operation {
 #[derive(Default)]
 pub struct MockEnv {
     pub operations: RefCell<Vec<Operation>>,
-    failures: RefCell<HashSet<Operation>>,
+    failures: RefCell<Vec<Operation>>,
     pub fs: RefCell<fs::FileSystem>,
-    pub absent_bootctl: RefCell<HashSet<String>>,
+    pub discovery: RefCell<HashMap<Discovery, IoResult<Option<String>>>>,
+    pub boot_outputs: RefCell<HashMap<BootQuery, String>>,
     pub working_dirs: RefCell<Vec<std::path::PathBuf>>,
     pub env_vars: std::collections::HashMap<String, String>,
     pub available_commands: HashSet<String>,
@@ -70,12 +82,14 @@ pub struct MockEnv {
 
 impl MockEnv {
     pub fn fail_next(&self, op: Operation) {
-        self.failures.borrow_mut().insert(op);
+        self.failures.borrow_mut().push(op);
     }
     fn record(&self, op: Operation) -> std::io::Result<()> {
-        let fail = self.failures.borrow_mut().remove(&op);
+        let mut failures = self.failures.borrow_mut();
+        let fail = failures.iter().position(|next| next == &op);
         self.operations.borrow_mut().push(op);
-        if fail {
+        if let Some(i) = fail {
+            failures.remove(i);
             return Err(Error::other("Injected operation failure"));
         }
         Ok(())
@@ -100,13 +114,15 @@ impl MockEnv {
 
     pub fn with_systemd_boot() -> Self {
         let env = Self::with_mkinitcpio();
-        env.absent_bootctl.borrow_mut().extend([
-            "is-installed".into(),
-            "--print-esp-path".into(),
-            "--print-boot-path".into(),
-        ]);
+        for probe in [
+            Discovery::Installed,
+            Discovery::BootPath,
+            Discovery::EspPath,
+        ] {
+            env.discovery.borrow_mut().insert(probe, Ok(None));
+        }
         crate::kernel::mock_firmware(&env, 0);
-        env.mock_output("sudo", crate::kernel::inputs::GRUB_LOCATIONS, "");
+        env.mock_boot(BootQuery::GrubLocations, "");
         env.mock_output(
             "sha256sum",
             &["--", crate::kernel::inputs::CMDLINE],
@@ -125,6 +141,14 @@ impl MockEnv {
         env
     }
 
+    pub fn mock_boot(&self, query: BootQuery, value: &str) {
+        self.boot_outputs.borrow_mut().insert(query, value.into());
+    }
+    pub fn discover(&self, probe: Discovery, value: &str) {
+        self.discovery
+            .borrow_mut()
+            .insert(probe, Ok(Some(value.into())));
+    }
     pub fn mock_output(&self, cmd: &str, args: &[&str], output: &str) {
         self.command_outputs.borrow_mut().insert(
             (
@@ -147,22 +171,22 @@ impl MockEnv {
     pub fn with_uki() -> Self {
         let mut env = Self::with_systemd_boot();
         env.available_commands.insert("bootctl".into());
-        env.mock_output("sudo", &["bootctl", "--print-boot-path"], "/boot");
+        env.discover(Discovery::BootPath, "/boot");
         for dir in ["/boot", "/boot/EFI/Linux"] {
-            env.mock_output("sudo", &["realpath", "-e", "--", dir], dir);
+            env.mock_boot(
+                BootQuery::Canonical {
+                    dir: dir.into(),
+                    may_create: false,
+                },
+                dir,
+            );
         }
         env.fs.borrow_mut().dir("/etc/mkinitcpio.d".into());
         env.fs.borrow_mut().insert(
             "/etc/mkinitcpio.d/linux.preset".into(),
             "ALL_kver=/boot/vmlinuz-linux\nPRESETS=('default')\ndefault_uki=/boot/EFI/Linux/arch-linux.efi\n".into(),
         );
-        env.command_outputs.borrow_mut().insert(
-            (
-                "sudo".into(),
-                vec!["bootctl".into(), "--print-stub-path".into()],
-            ),
-            "/boot/EFI/Linux/arch-linux.efi\n".into(),
-        );
+        env.mock_boot(BootQuery::StubPath, "/boot/EFI/Linux/arch-linux.efi\n");
         env
     }
 }
@@ -180,54 +204,34 @@ impl UserCommands for MockEnv {
         }
         self.command_output(cmd, args)
     }
-    fn inhibit_sleep(&self, _: &Path, _: &[String]) -> std::io::Result<i32> {
+    fn inhibit_sleep(&self, _: &[String]) -> std::io::Result<i32> {
         self.record(Operation::InhibitSleep)?;
         Ok(0)
     }
 
     fn run_cmd(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error> {
-        crate::live_env::command::build(cmd, args)?;
+        validate_user_command(cmd, args)?;
         let command = (
             cmd.to_string(),
             args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
         );
-        self.record(match (cmd, args) {
-            ("sudo", ["mkinitcpio", "-P"]) => Operation::RebuildAll,
-            _ => Operation::Command(command.0.clone(), command.1.clone()),
-        })?;
+        self.record(Operation::Command(command.0.clone(), command.1.clone()))?;
         self.cmd_log.borrow_mut().push(command.clone());
         if self.failing_commands.borrow().contains(&command) {
             return Err(std::io::Error::other(format!(
                 "Mocked command failed: {cmd} {args:?}"
             )));
         }
-        if cmd == "sudo"
-            && args == ["mkinitcpio", "-P"]
-            && let Some((path, text)) = self.edit_during_rebuild.take()
-        {
-            self.fs.borrow_mut().insert(path, text);
-        }
         Ok(())
     }
     fn command_output(&self, cmd: &str, args: &[&str]) -> Result<String, std::io::Error> {
-        crate::live_env::command::build(cmd, args)?;
+        validate_user_command(cmd, args)?;
         let key = (
             cmd.to_string(),
             args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>(),
         );
         if self.failing_commands.borrow().contains(&key) {
             return Err(std::io::ErrorKind::PermissionDenied.into());
-        }
-        if cmd == "sudo"
-            && let ["cat", "--", path] = args
-            && self.is_regular_file(Path::new(path))?
-        {
-            return self
-                .fs
-                .borrow()
-                .get(path)
-                .cloned()
-                .ok_or_else(|| ErrorKind::InvalidData.into());
         }
         self.command_outputs
             .borrow()
@@ -241,10 +245,12 @@ impl UserCommands for MockEnv {
             })
     }
     fn run_cmd_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error> {
+        validate_user_command(cmd, args)?;
         let _ = self.run_cmd(cmd, args);
         Ok(())
     }
     fn run_cmd_silently_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error> {
+        validate_user_command(cmd, args)?;
         let _ = self.run_cmd(cmd, args);
         Ok(())
     }
@@ -301,21 +307,73 @@ impl SystemServices for MockEnv {
 }
 
 impl BootManager for MockEnv {
-    fn bootctl_probe(&self, option: &str) -> std::io::Result<Option<String>> {
-        let key = ("sudo".into(), vec!["bootctl".into(), option.into()]);
-        if self.failing_commands.borrow().contains(&key) {
-            return Err(std::io::ErrorKind::PermissionDenied.into());
-        }
-        if let Some(output) = self.command_outputs.borrow().get(&key) {
-            Ok(Some(output.clone()))
-        } else if self.absent_bootctl.borrow().contains(option) {
-            Ok(None)
-        } else {
-            Err(Error::new(
+    fn bootctl_probe(&self, probe: Discovery) -> IoResult<Option<String>> {
+        match self.discovery.borrow().get(&probe) {
+            Some(Ok(value)) => Ok(value.clone()),
+            Some(Err(e)) => Err(e.kind().into()),
+            None => Err(Error::new(
                 ErrorKind::NotFound,
-                format!("Unconfigured bootctl probe {option}"),
-            ))
+                format!("Unconfigured discovery {probe:?}"),
+            )),
         }
+    }
+    fn boot_query(&self, query: BootQuery) -> IoResult<String> {
+        if let BootQuery::Read(file) = query {
+            return self
+                .fs
+                .borrow()
+                .get(file.path())
+                .cloned()
+                .ok_or_else(|| ErrorKind::NotFound.into());
+        }
+        self.boot_outputs
+            .borrow()
+            .get(&query)
+            .cloned()
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::NotFound,
+                    format!("Unconfigured boot query {query:?}"),
+                )
+            })
+    }
+    fn ensure_boot_directory(&self, dir: BootDirectory<'_>) -> IoResult<()> {
+        self.record(Operation::CreateBootDirectory(dir.path().into()))
+    }
+    fn set_lts_default(&self) -> IoResult<()> {
+        self.record(Operation::SetLtsDefault)
+    }
+    fn rebuild_initramfs(&self, scope: Presets) -> IoResult<()> {
+        self.record(match scope {
+            Presets::All => Operation::RebuildAll,
+            Presets::Lts => Operation::RebuildLts,
+        })?;
+        if let Some((path, text)) = self.edit_during_rebuild.take() {
+            self.fs.borrow_mut().insert(path, text);
+        }
+        Ok(())
+    }
+    fn sign_image(&self, image: BootImage<'_>) -> IoResult<()> {
+        self.record(Operation::Sign(image.path().into()))
+    }
+    fn reserve_backup(&self, image: BootImage<'_>) -> IoResult<String> {
+        let (_, name) = image
+            .path()
+            .rsplit_once('/')
+            .ok_or(ErrorKind::InvalidInput)?;
+        Ok(format!("/var/tmp/genoa-{name}.1234567890"))
+    }
+    fn copy_to_backup(&self, image: BootImage<'_>, _: &ImageBackup) -> IoResult<()> {
+        self.record(Operation::Backup(image.path().into()))
+    }
+    fn restore_image(&self, _: &ImageBackup, image: BootImage<'_>) -> IoResult<()> {
+        self.record(Operation::Restore(image.path().into()))
+    }
+    fn discard_backup(&self, backup: &ImageBackup) -> IoResult<()> {
+        self.record(Operation::DiscardBackup(backup.path().into()))
+    }
+    fn remove_new_image(&self, image: BootImage<'_>) -> IoResult<()> {
+        self.record(Operation::RemoveNewImage(image.path().into()))
     }
 }
 
@@ -380,12 +438,12 @@ mod tests {
             env.install_file_to_root(path, Path::new("/dest"), "755")
                 .is_err()
         );
-        assert!(env.bootctl_probe("is-installed").is_err());
+        assert!(env.bootctl_probe(Discovery::Installed).is_err());
         env.create_dir_all(Path::new("/app")).unwrap();
         env.failing_commands
             .borrow_mut()
-            .insert(("cargo".into(), vec![]));
-        assert!(env.run_cmd_in_dir(Path::new("/app"), "cargo", &[]).is_err());
+            .insert(("git".into(), vec![]));
+        assert!(env.run_cmd_in_dir(Path::new("/app"), "git", &[]).is_err());
         assert_eq!(env.working_dirs.borrow()[0], Path::new("/app"));
     }
     #[test]

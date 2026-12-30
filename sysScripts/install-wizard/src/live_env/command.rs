@@ -6,7 +6,7 @@ use std::process::{Command, Output};
 
 const SYSTEM_PATH: &str = "/usr/bin:/bin";
 
-pub(crate) fn explicit(path: &Path) -> Command {
+pub(super) fn explicit(path: &Path) -> Command {
     assert!(
         path.is_absolute(),
         "an explicit executable must be absolute"
@@ -20,7 +20,7 @@ fn system_path(program: &str) -> PathBuf {
     Path::new("/usr/bin").join(program)
 }
 
-pub(crate) fn system(program: &str) -> Command {
+pub(super) fn system(program: &str) -> Command {
     assert!(valid_name(program), "expected a system command name");
     explicit(&system_path(program))
 }
@@ -49,25 +49,9 @@ pub(super) fn elevated(program: &str) -> Command {
     cmd
 }
 
-pub(crate) fn build(cmd: &str, args: &[&str]) -> Result<Command> {
-    if cmd == "sudo" && args != ["-v"] {
-        let Some((program, rest)) = args.split_first() else {
-            return Err(ErrorKind::InvalidInput.into());
-        };
-        if !valid_name(program) {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "Expected a system command after sudo",
-            ));
-        }
-        let mut child = elevated(program);
-        child.args(rest);
-        return Ok(child);
-    }
+pub(super) fn build(cmd: &str, args: &[&str]) -> Result<Command> {
+    crate::traits::validate_user_command(cmd, args)?;
     let path = executable(cmd).ok_or(ErrorKind::InvalidInput)?;
-    if cmd != "sudo" && path.file_name().is_some_and(|name| name == "sudo") {
-        return Err(ErrorKind::InvalidInput.into());
-    }
     let mut child = explicit(&path);
     child.args(args);
     Ok(child)
@@ -148,7 +132,8 @@ mod tests {
     use std::os::unix::process::ExitStatusExt;
     #[test]
     fn pins_the_program_and_sudo_target_without_rewriting_arguments() {
-        let cmd = build("sudo", &["install", "--", "a b", "-target"]).unwrap();
+        let mut cmd = elevated("install");
+        cmd.args(["--", "a b", "-target"]);
         assert_eq!(cmd.get_program(), "/usr/bin/sudo");
         assert_eq!(
             cmd.get_args().collect::<Vec<_>>(),
@@ -163,7 +148,7 @@ mod tests {
                 .unwrap(),
             SYSTEM_PATH
         );
-        assert!(build("sudo", &["-v"]).is_ok());
+        assert!(build("sudo", &["-v"]).is_err());
         for name in ["", "./tool", "../tool", "/tmp/tool", "-u", ".."] {
             assert!(build("sudo", &[name]).is_err())
         }

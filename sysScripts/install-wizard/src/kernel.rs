@@ -18,8 +18,29 @@ use crate::update::install_pacman_packages;
 
 const POLICY_PATH: &str = "/etc/genoa/kernel-policy";
 const LTS_PRESET_PATH: &str = "/etc/mkinitcpio.d/linux-lts.preset";
-const LTS_PRESET_NAME: &str = "linux-lts";
-const LTS_UKI_FILE_NAME: &str = "genoa-linux-lts.efi";
+// Only kernel policy can authorize mutation of a discovered image or a
+// checked mktemp backup. These paths may be on a private or FAT filesystem.
+pub struct BootImage<'a>(&'a str);
+pub struct BootDirectory<'a>(&'a str);
+pub struct ImageBackup(String);
+impl BootImage<'_> {
+    pub fn path(&self) -> &str {
+        self.0
+    }
+}
+impl BootDirectory<'_> {
+    pub fn path(&self) -> &str {
+        self.0
+    }
+}
+impl ImageBackup {
+    pub fn path(&self) -> &str {
+        &self.0
+    }
+}
+
+pub(crate) const LTS_PRESET_NAME: &str = "linux-lts";
+pub(crate) const LTS_UKI_FILE_NAME: &str = "genoa-linux-lts.efi";
 
 // Keep a fully usable mainline fallback. This matters especially for DKMS
 // drivers, which need headers for every kernel users might select at boot.
@@ -136,7 +157,7 @@ pub fn prepare_lts_uki(
     // bootctl consults the ESP's backing block device.  On a normal system
     // that check can require root even when the ESP is mounted, so an
     // unprivileged probe would mistake an installed systemd-boot for a missing one.
-    let Some(installed) = sys.bootctl_probe("is-installed")? else {
+    let Some(installed) = sys.bootctl_probe(Discovery::Installed)? else {
         println!(
             "   ℹ️  systemd-boot is not installed; installed LTS without changing the boot default."
         );
@@ -169,7 +190,7 @@ pub fn prepare_lts_uki(
     let updated_preset = set_default_uki(&preset, &uki_path)?;
     // The mount controls ownership and permissions on a FAT ESP. Leave
     // existing directory permissions alone on native filesystems too.
-    sys.run_cmd("sudo", &["mkdir", "-p", "--", &directory])?;
+    sys.ensure_boot_directory(BootDirectory(&directory))?;
     boot_paths::check_directory(sys, &directory, false)?;
     sys.install_string_to_root_file(preset_path, &updated_preset, "644")?;
 
@@ -187,14 +208,14 @@ pub fn finalize_lts_uki(
     println!("   🏗️  Building the LTS Unified Kernel Image...");
     rebuild(sys, Rebuild::Lts(uki))?;
 
-    let entries = sys.command_output("sudo", &["bootctl", "list"])?;
+    let entries = sys.boot_query(BootQuery::Entries)?;
     if !entries.contains(&uki.entry_id) {
         return Err(std::io::Error::other(format!(
             "LTS UKI was built but bootctl did not discover entry '{}'",
             uki.entry_id
         )));
     }
-    sys.run_cmd("sudo", &["bootctl", "set-default", &uki.entry_id])?;
+    sys.set_lts_default()?;
     println!(
         "   ✅ LTS is now the default boot entry; mainline remains available in the boot menu."
     );
@@ -246,9 +267,7 @@ impl From<RebuildError> for std::io::Error {
 
 /// Check before writing driver settings. Rebuild checks again in case a
 /// preset changes while the installer is waiting for authentication.
-pub fn check_rebuild_destinations(
-    sys: &(impl SystemProbe + UserCommands + BootManager),
-) -> std::io::Result<()> {
+pub fn check_rebuild_destinations(sys: &(impl SystemProbe + BootManager)) -> std::io::Result<()> {
     secure_boot::targets(sys, &Rebuild::All).map(|_| ())
 }
 
@@ -267,11 +286,12 @@ fn rebuild(
             "Cannot confirm systemd-boot and mkinitcpio. Rebuild boot images manually.",
         )));
     }
-    let args: &[&str] = match scope {
-        Rebuild::All => &["mkinitcpio", "-P"],
-        Rebuild::Lts(_) => &["mkinitcpio", "-p", LTS_PRESET_NAME],
+    let build = || {
+        sys.rebuild_initramfs(match scope {
+            Rebuild::All => Presets::All,
+            Rebuild::Lts(_) => Presets::Lts,
+        })
     };
-    let build = || sys.run_cmd("sudo", args);
     // A driver or hook change can trigger a rebuild without a cmdline edit.
     // Recheck destinations here, even if no signatures are needed.
     let signing = secure_boot::enabled(sys).map_err(RebuildError::preflight)?;
@@ -322,20 +342,27 @@ pub(crate) fn mock_firmware(env: &crate::mock_env::MockEnv, value: u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mock_env::MockEnv;
+    use crate::mock_env::{MockEnv, Operation as Op};
     use std::io::ErrorKind;
 
-    fn mock_boot_path(env: &MockEnv, option: &str, root: &str) {
-        mock_output(env, "sudo", &["bootctl", "is-installed"], "yes\n");
-        mock_output(env, "sudo", &["bootctl", option], root);
-        let directory = format!("{root}/EFI/Linux");
-        env.mock_output("sudo", &["realpath", "-e", "--", root], root);
-        for mode in ["-e", "-m"] {
-            mock_output(
-                env,
-                "sudo",
-                &["realpath", mode, "--", &directory],
-                &directory,
+    fn mock_boot_path(env: &MockEnv, option: Discovery, root: &str) {
+        env.discover(Discovery::Installed, "yes\n");
+        env.discover(option, root);
+        let dir = format!("{root}/EFI/Linux");
+        env.mock_boot(
+            BootQuery::Canonical {
+                dir: root.into(),
+                may_create: false,
+            },
+            root,
+        );
+        for may_create in [false, true] {
+            env.mock_boot(
+                BootQuery::Canonical {
+                    dir: dir.clone(),
+                    may_create,
+                },
+                &dir,
             );
         }
     }
@@ -343,16 +370,11 @@ mod tests {
     fn secure_env() -> MockEnv {
         let mut env = MockEnv::with_systemd_boot();
         mock_firmware(&env, 1);
-        mock_boot_path(&env, "--print-boot-path", "/boot");
-        mock_boot_path(&env, "--print-esp-path", "/efi");
+        mock_boot_path(&env, Discovery::BootPath, "/boot");
+        mock_boot_path(&env, Discovery::EspPath, "/efi");
         env.available_commands
             .extend(["bootctl".into(), "sbctl".into()]);
-        mock_output(
-            &env,
-            "sudo",
-            &["sbctl", "setup", "--print-state", "--json"],
-            r#"{"installed":true}"#,
-        );
+        env.mock_boot(BootQuery::SignerState, r#"{"installed":true}"#);
         env
     }
 
@@ -364,24 +386,15 @@ mod tests {
             ),
         );
         mock_image(env, image, "f");
-        mock_output(env, "sudo", &["bootctl", "kernel-identify", image], "uki\n");
-        mock_output(
-            env,
-            "sudo",
-            &["sbctl", "verify", "--json", image],
+        env.mock_boot(BootQuery::Identify(image.into()), "uki\n");
+        env.mock_boot(
+            BootQuery::Verify(image.into()),
             &serde_json::json!([{"file_name":image, "is_signed":1}]).to_string(),
         );
     }
 
     fn mock_image(env: &MockEnv, image: &str, kind: &str) {
-        let (dir, file) = image.rsplit_once('/').unwrap();
-        mock_output(env, "sudo", &rollback::image_query(dir, file), kind);
-        mock_output(
-            env,
-            "sudo",
-            &["mktemp", &format!("/var/tmp/genoa-{file}.XXXXXXXXXX")],
-            &format!("/var/tmp/genoa-{file}.1234567890\n"),
-        );
+        env.mock_boot(BootQuery::ImageKind(image.into()), kind);
     }
 
     fn mock_output(env: &MockEnv, command: &str, args: &[&str], output: &str) {
@@ -425,20 +438,21 @@ mod tests {
             "ALL_kver=\"/boot/vmlinuz-linux-lts\"\ndefault_image=\"/boot/initramfs-linux-lts.img\"\n"
                 .to_string(),
         );
-        mock_boot_path(&env, "--print-boot-path", "/boot");
+        mock_boot_path(&env, Discovery::BootPath, "/boot");
 
         let uki = prepare_lts_uki(&env).unwrap().expect("BLS UKI expected");
 
+        let dir = "/boot/EFI/Linux";
         assert!(
-            env.cmd_log
+            env.operations
                 .borrow()
-                .iter()
-                .any(|(_, args)| args == &["mkdir", "-p", "--", "/boot/EFI/Linux"])
+                .contains(&Op::CreateBootDirectory(dir.into()))
         );
-        assert!(!env.cmd_log.borrow().iter().any(|(_, args)| {
-            args.iter()
-                .any(|arg| arg.ends_with("chown") || arg.ends_with("chmod"))
-        }));
+        assert!(
+            !env.operations
+                .borrow()
+                .contains(&Op::CreateRootDirectory(dir.into()))
+        );
         assert_eq!(
             uki.path,
             PathBuf::from("/boot/EFI/Linux/genoa-linux-lts.efi")
@@ -460,7 +474,7 @@ mod tests {
     fn new_lts_uki_gets_defaults_alongside_conventional_kernels() {
         let mut env = MockEnv::with_systemd_boot();
         env.available_commands.insert("bootctl".into());
-        mock_boot_path(&env, "--print-boot-path", "/boot");
+        mock_boot_path(&env, Discovery::BootPath, "/boot");
         let mut files = env.fs.borrow_mut();
         files.insert(LTS_PRESET_PATH.into(), concat!(
             "ALL_kver=/boot/vmlinuz-linux-lts\nPRESETS=('default' 'fallback')\n",
@@ -492,22 +506,23 @@ mod tests {
         }
 
         // The machine is still running the conventional kernel.
-        env.cmd_log.borrow_mut().clear();
+        env.operations.borrow_mut().clear();
         crate::session::configure_quiet_boot(&env).unwrap();
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
     fn bios_skips_lts_and_bootctl() {
         let mut env = MockEnv::with_mkinitcpio();
         env.available_commands.insert("bootctl".into());
-        env.failing_commands
-            .borrow_mut()
-            .insert(("sudo".into(), vec!["bootctl".into(), "is-installed".into()]));
+        env.discovery.borrow_mut().insert(
+            Discovery::Installed,
+            Err(ErrorKind::PermissionDenied.into()),
+        );
 
         assert!(prepare_lts_uki(&env).unwrap().is_none());
         assert!(rebuild_all(&env).is_err());
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
@@ -521,12 +536,7 @@ mod tests {
             env.installed_packages
                 .extend(LTS_KERNEL_PACKAGES.iter().copied().map(String::from));
             let reason = if has_sbctl {
-                mock_output(
-                    &env,
-                    "sudo",
-                    &["sbctl", "setup", "--print-state", "--json"],
-                    r#"{"installed":false}"#,
-                );
+                env.mock_boot(BootQuery::SignerState, r#"{"installed":false}"#);
                 "sbctl is not configured"
             } else {
                 env.available_commands.remove("sbctl");
@@ -536,9 +546,9 @@ mod tests {
             let err = prepare_lts_uki(&env).unwrap_err();
             assert!(err.to_string().contains(reason), "{err}");
             assert_eq!(env.fs.borrow()[LTS_PRESET_PATH], original);
-            assert!(env.cmd_log.borrow().is_empty());
+            assert!(env.operations.borrow().is_empty());
             rebuild_all(&env).unwrap();
-            assert_eq!(env.cmd_log.borrow()[0].1, ["mkinitcpio", "-P"]);
+            assert_eq!(env.operations.borrow()[0], Op::RebuildAll);
         }
     }
 
@@ -548,10 +558,10 @@ mod tests {
         mock_uki(&env, "linux-lts", "/boot/EFI/Linux/old.efi");
         let uki = prepare_lts_uki(&env).unwrap().unwrap();
         env.available_commands.remove("sbctl");
-        env.cmd_log.borrow_mut().clear();
+        env.operations.borrow_mut().clear();
         let err = finalize_lts_uki(&env, &uki).unwrap_err();
         assert!(err.to_string().contains("sbctl is unavailable"), "{err}");
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
@@ -578,11 +588,11 @@ mod tests {
             rebuild_all(&env).unwrap_err().error.kind(),
             ErrorKind::PermissionDenied
         );
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
 
         env.unreadable_files.remove(vars);
         rebuild_all(&env).unwrap();
-        assert_eq!(env.cmd_log.borrow()[0].1, ["mkinitcpio", "-P"]);
+        assert_eq!(env.operations.borrow()[0], Op::RebuildAll);
     }
 
     #[test]
@@ -602,7 +612,7 @@ mod tests {
             let err = rebuild_all(&env).unwrap_err();
             assert_eq!(err.recovery, RecoveryState::Unmodified);
             assert_eq!(err.error.kind(), ErrorKind::PermissionDenied);
-            assert!(env.cmd_log.borrow().is_empty());
+            assert!(env.operations.borrow().is_empty());
         }
     }
 
@@ -617,25 +627,25 @@ mod tests {
             assert_eq!(err.error.kind(), ErrorKind::InvalidData);
             assert_eq!(err.recovery, RecoveryState::Unmodified);
         }
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
     fn failed_bootctl_probes_never_silently_skip_lts_setup() {
-        for option in ["is-installed", "--print-boot-path"] {
+        for option in [Discovery::Installed, Discovery::BootPath] {
             let env = secure_env();
-            env.failing_commands
+            env.discovery
                 .borrow_mut()
-                .insert(("sudo".into(), vec!["bootctl".into(), option.into()]));
+                .insert(option, Err(ErrorKind::PermissionDenied.into()));
             assert_eq!(
                 prepare_lts_uki(&env).unwrap_err().kind(),
                 ErrorKind::PermissionDenied
             );
         }
         let env = secure_env();
-        env.command_outputs
+        env.discovery
             .borrow_mut()
-            .retain(|(_, args), _| args != &["bootctl", "--print-boot-path"]);
+            .insert(Discovery::BootPath, Ok(None));
         assert!(prepare_lts_uki(&env).unwrap().is_none());
     }
 
@@ -647,14 +657,14 @@ mod tests {
         let error = rebuild_all(&env).unwrap_err();
         assert!(error.to_string().contains("requires /usr/bin/bootctl"));
         assert_eq!(error.recovery, RecoveryState::Unmodified);
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
     fn separate_and_custom_mounts_are_discovered_without_guessing() {
         let env = secure_env();
-        mock_boot_path(&env, "--print-boot-path", "/xbootldr");
-        mock_boot_path(&env, "--print-esp-path", "/esp");
+        mock_boot_path(&env, Discovery::BootPath, "/xbootldr");
+        mock_boot_path(&env, Discovery::EspPath, "/esp");
         mock_uki(&env, "linux", "/esp/EFI/Linux/main.efi");
         mock_uki(&env, "linux-zen", "/xbootldr/EFI/Linux/zen.efi");
         rebuild_all(&env).unwrap();
@@ -666,13 +676,13 @@ mod tests {
     fn esp_alone_is_sufficient_but_unknown_mounts_are_rejected() {
         let env = secure_env();
         mock_uki(&env, "linux", "/efi/EFI/Linux/direct.efi");
-        env.command_outputs
+        env.discovery
             .borrow_mut()
-            .retain(|(_, args), _| args != &["bootctl", "--print-boot-path"]);
+            .insert(Discovery::BootPath, Ok(None));
         rebuild_all(&env).unwrap();
-        env.command_outputs
+        env.discovery
             .borrow_mut()
-            .retain(|(_, args), _| args != &["bootctl", "--print-esp-path"]);
+            .insert(Discovery::EspPath, Ok(None));
         assert!(rebuild_all(&env).is_err());
     }
 
@@ -681,37 +691,28 @@ mod tests {
         let env = secure_env();
         mock_uki(&env, "linux-lts", "/boot/EFI/Linux/current.efi");
         let original = env.fs.borrow()[LTS_PRESET_PATH].clone();
-        for mode in ["-m", "-e"] {
-            mock_output(
-                &env,
-                "sudo",
-                &["realpath", mode, "--", "/boot/EFI/Linux"],
+        for may_create in [true, false] {
+            env.mock_boot(
+                BootQuery::Canonical {
+                    dir: "/boot/EFI/Linux".into(),
+                    may_create,
+                },
                 "/other/location",
             );
         }
         assert!(prepare_lts_uki(&env).is_err());
         assert_eq!(env.fs.borrow()[LTS_PRESET_PATH], original);
         assert!(rebuild_all(&env).is_err());
-        assert!(
-            !env.cmd_log
-                .borrow()
-                .iter()
-                .any(|(_, args)| args[0] == "mkinitcpio")
-        );
+        assert!(!env.operations.borrow().contains(&Op::RebuildAll));
     }
 
     #[test]
     fn selects_lts_only_after_bootctl_discovers_it() {
         let mut env = MockEnv::with_systemd_boot();
         env.available_commands.insert("bootctl".to_string());
-        mock_boot_path(&env, "--print-boot-path", "/boot");
+        mock_boot_path(&env, Discovery::BootPath, "/boot");
         mock_uki(&env, "linux-lts", "/boot/EFI/Linux/genoa-linux-lts.efi");
-        mock_output(
-            &env,
-            "sudo",
-            &["bootctl", "list"],
-            "type: uki\nid: genoa-linux-lts.efi\n",
-        );
+        env.mock_boot(BootQuery::Entries, "type: uki\nid: genoa-linux-lts.efi\n");
         let uki = LtsUki {
             path: PathBuf::from("/boot/EFI/Linux/genoa-linux-lts.efi"),
             entry_id: "genoa-linux-lts.efi".to_string(),
@@ -719,14 +720,10 @@ mod tests {
 
         finalize_lts_uki(&env, &uki).unwrap();
 
-        assert!(env.cmd_log.borrow().iter().any(|entry| {
-            entry.0 == "sudo"
-                && entry.1
-                    == ["bootctl", "set-default", "genoa-linux-lts.efi"]
-                        .iter()
-                        .map(|arg| arg.to_string())
-                        .collect::<Vec<_>>()
-        }));
+        assert_eq!(
+            *env.operations.borrow(),
+            [Op::RebuildLts, Op::SetLtsDefault]
+        );
     }
 
     #[test]
@@ -734,12 +731,7 @@ mod tests {
         let env = secure_env();
         mock_uki(&env, "linux-lts", "/boot/EFI/Linux/genoa-linux-lts.efi");
         mock_uki(&env, "linux", "/boot/EFI/Linux/arch-linux.efi");
-        mock_output(
-            &env,
-            "sudo",
-            &["bootctl", "list"],
-            "id: genoa-linux-lts.efi\n",
-        );
+        env.mock_boot(BootQuery::Entries, "id: genoa-linux-lts.efi\n");
         let uki = LtsUki {
             path: PathBuf::from("/boot/EFI/Linux/genoa-linux-lts.efi"),
             entry_id: "genoa-linux-lts.efi".to_string(),
@@ -747,24 +739,20 @@ mod tests {
 
         finalize_lts_uki(&env, &uki).unwrap();
 
-        assert!(env.cmd_log.borrow().iter().any(|entry| {
-            entry.0 == "sudo"
-                && entry.1
-                    == [
-                        "sbctl",
-                        "sign",
-                        "--output",
-                        "/boot/EFI/Linux/genoa-linux-lts.efi",
-                        "/boot/EFI/Linux/genoa-linux-lts.efi",
-                    ]
-                    .iter()
-                    .map(|arg| arg.to_string())
-                    .collect::<Vec<_>>()
-        }));
-        assert!(!env.cmd_log.borrow().iter().any(|(_, args)| {
-            args.iter()
-                .any(|arg| arg == "/boot/EFI/Linux/arch-linux.efi")
-        }));
+        let log = env.operations.borrow();
+        let signed: Vec<_> = log
+            .iter()
+            .filter_map(|op| {
+                if let Op::Sign(path) = op {
+                    Some(path.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(signed, ["/boot/EFI/Linux/genoa-linux-lts.efi"]);
+        assert!(!log.contains(&Op::Backup("/boot/EFI/Linux/arch-linux.efi".into())));
+        assert_eq!(log.last(), Some(&Op::SetLtsDefault));
     }
 
     #[test]
@@ -772,25 +760,15 @@ mod tests {
         let env = secure_env();
         let path = "/boot/EFI/Linux/genoa-linux-lts.efi";
         mock_uki(&env, "linux-lts", path);
-        mock_output(&env, "sudo", &["sbctl", "verify", "--json", path], "[]");
-        mock_output(
-            &env,
-            "sudo",
-            &["bootctl", "list"],
-            "id: genoa-linux-lts.efi\n",
-        );
+        env.mock_boot(BootQuery::Verify(path.into()), "[]");
+        env.mock_boot(BootQuery::Entries, "id: genoa-linux-lts.efi\n");
         let uki = LtsUki {
             path: path.into(),
             entry_id: LTS_UKI_FILE_NAME.into(),
         };
         let error = finalize_lts_uki(&env, &uki).unwrap_err();
         assert!(error.to_string().contains("did not verify"));
-        assert!(
-            !env.cmd_log
-                .borrow()
-                .iter()
-                .any(|(_, args)| args.contains(&"set-default".into()))
-        );
+        assert!(!env.operations.borrow().contains(&Op::SetLtsDefault));
     }
 
     #[test]
@@ -818,23 +796,12 @@ mod tests {
         ));
         drop(files);
         rebuild_all(&env).unwrap();
-        let log = env.cmd_log.borrow();
-        assert_eq!(
-            log.iter()
-                .filter(|(_, args)| args.starts_with(&["sbctl".into()]))
-                .count(),
-            4
-        );
+        let log = env.operations.borrow();
+        assert_eq!(log.iter().filter(|op| matches!(op, Op::Sign(_))).count(), 4);
         for path in [main, lts, zen, rescue] {
-            assert!(
-                log.iter()
-                    .any(|(_, args)| args == &["sbctl", "sign", "--output", path, path])
-            );
+            assert!(log.contains(&Op::Sign(path.into())));
         }
-        assert!(
-            !log.iter()
-                .any(|(_, args)| args.contains(&"set-default".into()))
-        );
+        assert!(!log.contains(&Op::SetLtsDefault));
         assert_eq!(read_kernel_flavor(&env), Some(KernelFlavor::Mainline));
     }
 
@@ -846,10 +813,7 @@ mod tests {
             env.fs.borrow_mut().insert("/etc/mkinitcpio.d/linux-zen.preset".into(),
                 "PRESETS=(default)\nALL_kver=/boot/vmlinuz-linux-zen\ndefault_image=/boot/initramfs-linux-zen.img\n#default_uki=/efi/EFI/Linux/unused.efi\n".into());
             rebuild_all(&env).unwrap();
-            assert_eq!(
-                *env.cmd_log.borrow(),
-                [("sudo".into(), vec!["mkinitcpio".into(), "-P".into()])]
-            );
+            assert_eq!(*env.operations.borrow(), [Op::RebuildAll]);
         }
     }
 
@@ -860,14 +824,9 @@ mod tests {
         env.available_commands.remove("sbctl");
         assert!(rebuild_all(&env).is_err());
         env.available_commands.insert("sbctl".into());
-        mock_output(
-            &env,
-            "sudo",
-            &["sbctl", "setup", "--print-state", "--json"],
-            r#"{"installed":false}"#,
-        );
+        env.mock_boot(BootQuery::SignerState, r#"{"installed":false}"#);
         assert!(rebuild_all(&env).is_err());
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
@@ -887,7 +846,7 @@ mod tests {
                 format!("PRESETS=(default)\nALL_kver=/boot/vmlinuz-linux-lts\n{line}\n"),
             );
             assert!(rebuild_all(&env).is_err(), "{line}");
-            assert!(env.cmd_log.borrow().is_empty());
+            assert!(env.operations.borrow().is_empty());
         }
     }
 
@@ -904,16 +863,9 @@ mod tests {
         ] {
             let env = secure_env();
             mock_uki(&env, "linux", path);
-            mock_output(&env, "sudo", &["sbctl", "verify", "--json", path], response);
+            env.mock_boot(BootQuery::Verify(path.into()), response);
             assert!(rebuild_all(&env).is_err(), "{response}");
-            assert!(env.cmd_log.borrow().iter().any(|(_, args)| args
-                == &[
-                    "cp",
-                    "-T",
-                    "--",
-                    "/var/tmp/genoa-arch-linux.efi.1234567890",
-                    path
-                ]));
+            assert!(env.operations.borrow().contains(&Op::Restore(path.into())));
         }
     }
 
@@ -925,24 +877,13 @@ mod tests {
         let zen = "/boot/EFI/Linux/zen.efi";
         mock_uki(&env, "linux", main);
         mock_uki(&env, "linux-zen", zen);
-        env.failing_commands.borrow_mut().insert((
-            "sudo".into(),
-            ["sbctl", "sign", "--output", zen, zen]
-                .map(String::from)
-                .into(),
-        ));
+        env.fail_next(Op::Sign(zen.into()));
         let marker = Path::new("/etc/genoa/migrations/nvidia-initramfs.pending");
         assert!(apply_nvidia_configs(&NvidiaArch::Turing, &env).is_err());
         assert!(env.path_exists(marker));
         for path in [main, zen] {
-            assert!(
-                env.cmd_log
-                    .borrow()
-                    .iter()
-                    .any(|(_, args)| args[0] == "cp" && args.last().unwrap() == path)
-            );
+            assert!(env.operations.borrow().contains(&Op::Restore(path.into())));
         }
-        env.failing_commands.borrow_mut().clear();
         apply_nvidia_configs(&NvidiaArch::Turing, &env).unwrap();
         assert!(!env.path_exists(marker));
     }
@@ -960,11 +901,17 @@ mod tests {
             .get_mut(LTS_PRESET_PATH)
             .unwrap()
             .push_str(&format!("default_image={initramfs}\n"));
-        mock_output(&env, "sudo", &["realpath", "-e", "--", "/boot"], "/boot");
+        env.mock_boot(
+            BootQuery::Canonical {
+                dir: "/boot".into(),
+                may_create: false,
+            },
+            "/boot",
+        );
         mock_image(&env, initramfs, "f");
         mock_image(&env, first, "");
         mock_image(&env, second, "");
-        mock_output(&env, "sudo", &["sbctl", "verify", "--json", second], "[]");
+        env.mock_boot(BootQuery::Verify(second.into()), "[]");
         let outputs = secure_boot::targets(&env, &Rebuild::All).unwrap();
         let error = secure_boot::rebuild_signed(&env, &outputs, || {
             mock_image(&env, first, "f");
@@ -974,20 +921,12 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.recovery, RecoveryState::Restored);
         assert!(error.to_string().contains(second));
-        let log = env.cmd_log.borrow();
+        let log = env.operations.borrow();
         for path in [first, second] {
-            assert!(log.iter().any(|(_, args)| args == &["rm", "--", path]));
+            assert!(log.contains(&Op::RemoveNewImage(path.into())));
         }
-        assert!(log.iter().any(|(_, args)| args
-            == &[
-                "cp",
-                "-T",
-                "--",
-                "/var/tmp/genoa-initramfs-linux-lts.img.1234567890",
-                initramfs
-            ]));
-        assert!(!log.iter().any(|(_, args)| args.contains(&"--save".into())
-            || (args[0] == "sbctl" && args.contains(&initramfs.into()))));
+        assert!(log.contains(&Op::Restore(initramfs.into())));
+        assert!(!log.contains(&Op::Sign(initramfs.into())));
     }
 
     #[test]
@@ -1004,10 +943,9 @@ mod tests {
             })
             .unwrap_err();
             let removed = env
-                .cmd_log
+                .operations
                 .borrow()
-                .iter()
-                .any(|(_, args)| args == &["rm", "--", path]);
+                .contains(&Op::RemoveNewImage(path.into()));
             assert_eq!(removed, kind == "f");
             assert_eq!(error.to_string().contains("Check new output"), kind == "l");
         }
@@ -1022,11 +960,8 @@ mod tests {
         env.fs
             .borrow_mut()
             .insert("/etc/kernel/cmdline".into(), "rw\n".into());
-        mock_output(&env, "sudo", &["sbctl", "verify", "--json", path], "[]");
-        env.failing_commands.borrow_mut().insert((
-            "sudo".into(),
-            ["cp", "-T", "--", backup, path].map(String::from).into(),
-        ));
+        env.mock_boot(BootQuery::Verify(path.into()), "[]");
+        env.fail_next(Op::Restore(path.into()));
         let error = crate::session::configure_quiet_boot(&env).unwrap_err();
         assert!(error.to_string().contains(backup));
         assert_eq!(
@@ -1034,8 +969,8 @@ mod tests {
             "rw quiet loglevel=3\n"
         );
         assert_eq!(
-            env.cmd_log.borrow().last().unwrap().1,
-            ["cp", "-T", "--", backup, path]
+            env.operations.borrow().last(),
+            Some(&Op::Restore(path.into()))
         );
     }
 
@@ -1056,23 +991,18 @@ mod tests {
             if preflight {
                 env.available_commands.remove("sbctl");
             }
-            mock_output(&env, "sudo", &["sbctl", "verify", "--json", path], "[]");
+            env.mock_boot(BootQuery::Verify(path.into()), "[]");
             if restore_fails {
-                env.failing_commands.borrow_mut().insert((
-                    "sudo".into(),
-                    ["cp", "-T", "--", "/var/tmp/genoa-zen.efi.1234567890", path]
-                        .map(String::from)
-                        .into(),
-                ));
+                env.fail_next(Op::Restore(path.into()));
             }
             let error = crate::session::migrate_mkinitcpio_to_systemd_initramfs(&env)
                 .unwrap_err()
                 .to_string();
             let count = env
-                .cmd_log
+                .operations
                 .borrow()
                 .iter()
-                .filter(|(_, args)| args == &["mkinitcpio", "-P"])
+                .filter(|op| **op == Op::RebuildAll)
                 .count();
             assert_eq!(count, usize::from(!preflight), "{error}");
             if restore_fails {
@@ -1105,7 +1035,7 @@ mod tests {
             rebuild_all(&env).unwrap_err().recovery,
             RecoveryState::Unmodified
         );
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
@@ -1113,9 +1043,7 @@ mod tests {
         for firmware in [0, 1] {
             let env = MockEnv::with_conventional_image();
             mock_firmware(&env, firmware);
-            env.failing_commands
-                .borrow_mut()
-                .insert(("sudo".into(), vec!["mkinitcpio".into(), "-P".into()]));
+            env.fail_next(Op::RebuildAll);
             assert_eq!(
                 rebuild_all(&env).unwrap_err().recovery,
                 RecoveryState::RebuildRequired
@@ -1129,14 +1057,11 @@ mod tests {
         let image = "/boot/EFI/Linux/main.efi";
         mock_uki(&env, "linux", image);
         let backup = "/var/tmp/genoa-main.efi.1234567890";
-        env.failing_commands.borrow_mut().insert((
-            "sudo".into(),
-            ["cp", "-T", "--", image, backup].map(String::from).into(),
-        ));
+        env.fail_next(Op::Backup(image.into()));
         assert!(rebuild_all(&env).is_err());
-        let log = env.cmd_log.borrow();
-        assert!(log.iter().any(|(_, args)| args == &["rm", "--", backup]));
-        assert!(!log.iter().any(|(_, args)| args[0] == "mkinitcpio"));
+        let log = env.operations.borrow();
+        assert!(log.contains(&Op::DiscardBackup(backup.into())));
+        assert!(!log.contains(&Op::RebuildAll));
     }
 
     #[test]
@@ -1145,7 +1070,7 @@ mod tests {
             let env = secure_env();
             let image = "/boot/EFI/Linux/main.efi";
             mock_uki(&env, "linux", image);
-            mock_output(&env, "sudo", &["bootctl", "kernel-identify", image], "pe\n");
+            env.mock_boot(BootQuery::Identify(image.into()), "pe\n");
             mock_image(&env, image, kind);
             let error = rebuild_all(&env).unwrap_err().to_string();
             assert!(error.contains(if kind.is_empty() {
@@ -1154,10 +1079,10 @@ mod tests {
                 "Refusing to sign"
             }));
             assert!(
-                !env.cmd_log
+                !env.operations
                     .borrow()
                     .iter()
-                    .any(|(_, args)| args[0] == "sbctl")
+                    .any(|op| matches!(op, Op::Sign(_)))
             );
         }
     }
@@ -1168,15 +1093,14 @@ mod tests {
         let path = "/boot/EFI/Linux/zen.efi";
         let backup = "/var/tmp/genoa-zen.efi.1234567890";
         mock_uki(&env, "linux-zen", path);
-        env.failing_commands.borrow_mut().extend([
-            ("sudo".into(), vec!["mkinitcpio".into(), "-P".into()]),
-            (
-                "sudo".into(),
-                ["cp", "-T", "--", backup, path].map(String::from).into(),
-            ),
-        ]);
+        env.fail_next(Op::RebuildAll);
+        env.fail_next(Op::Restore(path.into()));
         let error = rebuild_all(&env).unwrap_err().to_string();
         assert!(error.contains(backup));
-        assert!(!env.cmd_log.borrow().iter().any(|(_, args)| args[0] == "rm"));
+        assert!(
+            !env.operations
+                .borrow()
+                .contains(&Op::DiscardBackup(backup.into()))
+        );
     }
 }

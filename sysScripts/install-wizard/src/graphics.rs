@@ -393,7 +393,7 @@ fn nvidia_modprobe(turing: bool) -> String {
 /// modern hardware must stop the pass before any of the other files change.
 fn plan_nvidia_boot(
     arch: &NvidiaArch,
-    sys: &(impl SystemProbe + UserCommands + BootManager),
+    sys: &(impl SystemProbe + BootManager),
 ) -> std::io::Result<NvidiaBootPlan> {
     let mut changes = Vec::new();
     let modprobe = nvidia_modprobe(*arch == NvidiaArch::Turing);
@@ -962,8 +962,8 @@ mod tests {
     fn failed_rebuild_retries_once_then_leaves_the_system_alone() {
         for arch in [NvidiaArch::Modern, NvidiaArch::Turing] {
             let env = legacy_nvidia_env();
-            let rebuild = ("sudo".into(), vec!["mkinitcpio".into(), "-P".into()]);
-            env.failing_commands.borrow_mut().insert(rebuild.clone());
+            let rebuild = Op::RebuildAll;
+            env.fail_next(rebuild.clone());
 
             assert!(apply_nvidia_configs(&arch, &env).is_err());
             assert!(!env.path_exists(Path::new(LEGACY_UVM_BLACKLIST_PATH)));
@@ -977,7 +977,7 @@ mod tests {
             env.operations.borrow_mut().clear();
             env.cmd_log.borrow_mut().clear();
             apply_nvidia_configs(&arch, &env).unwrap();
-            assert_eq!(env.cmd_log.borrow().first(), Some(&rebuild));
+            assert_eq!(env.operations.borrow().first(), Some(&rebuild));
             assert!(!env.path_exists(Path::new(NVIDIA_REBUILD_PENDING)));
 
             env.operations.borrow_mut().clear();
@@ -1035,8 +1035,8 @@ mod tests {
             .insert("/etc/kernel/cmdline".into(), "quiet\n".into());
         env.operations.borrow_mut().clear();
         env.cmd_log.borrow_mut().clear();
-        let rebuild = ("sudo".into(), vec!["mkinitcpio".into(), "-P".into()]);
-        env.failing_commands.borrow_mut().insert(rebuild.clone());
+        let rebuild = Op::RebuildAll;
+        env.fail_next(rebuild.clone());
 
         assert!(apply_nvidia_configs(&NvidiaArch::Modern, &env).is_err());
         assert!(nvidia_rebuild_pending(&env).unwrap());
@@ -1163,7 +1163,7 @@ mod tests {
         env.operations.borrow_mut().clear();
         env.cmd_log.borrow_mut().clear();
         apply_nvidia_configs(&NvidiaArch::Turing, &env).unwrap();
-        assert_eq!(env.cmd_log.borrow()[0].1, ["mkinitcpio", "-P"]);
+        assert_eq!(env.operations.borrow()[0], Op::RebuildAll);
         assert!(!nvidia_rebuild_pending(&env).unwrap());
     }
 

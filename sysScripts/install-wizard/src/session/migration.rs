@@ -33,14 +33,13 @@ pub(super) fn pending(sys: &impl SystemProbe) -> Result<bool> {
     Ok(false)
 }
 
-fn backup(sys: &(impl SystemProbe + UserCommands), path: &'static str) -> Result<String> {
+fn backup(sys: &(impl SystemProbe + BootManager), file: BootFile) -> Result<String> {
+    let path = file.path();
     if !sys.is_regular_file(Path::new(path))? {
         return Err(manual_recovery());
     }
     match sys.read_file_to_string(Path::new(path)) {
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-            sys.command_output("sudo", &["cat", "--", path])
-        }
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => sys.boot_query(BootQuery::Read(file)),
         result => result,
     }
 }
@@ -48,7 +47,7 @@ fn backup(sys: &(impl SystemProbe + UserCommands), path: &'static str) -> Result
 pub(super) fn resume(
     sys: &(impl SystemProbe + UserCommands + RootFiles + BootManager),
 ) -> Result<()> {
-    let old = backup(sys, MKINITCPIO_MIGRATION_BACKUP_PATH)?;
+    let old = backup(sys, BootFile::InitramfsBackup)?;
     let SystemdHookMigration::Upgrade {
         config,
         migrates_luks_command_line: true,
@@ -56,7 +55,7 @@ pub(super) fn resume(
     else {
         return Err(manual_recovery());
     };
-    let original = backup(sys, LUKS_CMDLINE_MIGRATION_BACKUP_PATH)?;
+    let original = backup(sys, BootFile::CmdlineBackup)?;
     let migration = plan_luks_migration(sys, original)?.ok_or_else(manual_recovery)?;
     println!("   🔐 Finishing the interrupted LUKS migration...");
     apply(sys, &old, &config, Some(&migration), true)
@@ -283,7 +282,7 @@ mod tests {
 
     #[test]
     fn retry_requires_the_same_managed_boot_path() {
-        use kernel::inputs::{GRUB_LOCATIONS, GRUB_MENU, LOADER_INFO};
+        use kernel::inputs::LOADER_INFO;
 
         let assert_stopped = |env: &MockEnv| {
             let before = env.fs.borrow().clone();
@@ -297,21 +296,14 @@ mod tests {
         assert_stopped(&env);
 
         let env = interrupted(NEW, CMD);
-        env.mock_output("sudo", GRUB_LOCATIONS, "/boot/grub:d");
-        env.mock_output("sudo", GRUB_MENU, "/boot/grub/grub.cfg");
+        env.mock_boot(BootQuery::GrubLocations, "/boot/grub:d");
+        env.mock_boot(BootQuery::GrubMenu, "/boot/grub/grub.cfg");
         assert_stopped(&env);
-        env.failing_commands.borrow_mut().insert((
-            "sudo".into(),
-            GRUB_MENU.iter().map(|arg| (*arg).to_owned()).collect(),
-        ));
+        env.boot_outputs.borrow_mut().remove(&BootQuery::GrubMenu);
         assert_stopped(&env);
 
         let env = interrupted(NEW, CMD);
-        env.mock_output(
-            "sudo",
-            &["bootctl", "--print-stub-path"],
-            "/boot/EFI/Linux/other.efi",
-        );
+        env.mock_boot(BootQuery::StubPath, "/boot/EFI/Linux/other.efi");
         assert_stopped(&env);
 
         let env = interrupted(NEW, CMD);
@@ -349,7 +341,7 @@ mod tests {
             (LUKS_CMDLINE_MIGRATION_BACKUP_PATH, CMD),
         ] {
             env.unreadable_files.insert(path.into());
-            env.mock_output("sudo", &["cat", "--", path], contents);
+
             env.fs.borrow_mut().link(path.into(), "/other".into());
             assert!(migrate(&env).is_err());
             assert!(pending(&env).unwrap());
@@ -455,9 +447,9 @@ mod tests {
     #[test]
     fn failed_rebuild_or_an_edit_during_rollback_keeps_the_marker() {
         let env = fixture();
-        env.failing_commands
-            .borrow_mut()
-            .insert(("sudo".into(), vec!["mkinitcpio".into(), "-P".into()]));
+        // Fail both the new build and the recovery build.
+        env.fail_next(Op::RebuildAll);
+        env.fail_next(Op::RebuildAll);
         let error = migrate(&env).unwrap_err().to_string();
         assert!(error.contains("rebuilding the original initramfs failed"));
         assert!(pending(&env).unwrap());
@@ -539,10 +531,10 @@ mod tests {
             assert!(!pending(&env).unwrap());
             migrate(&env).unwrap();
             assert_eq!(
-                env.cmd_log
+                env.operations
                     .borrow()
                     .iter()
-                    .filter(|(_, args)| args == &["mkinitcpio", "-P"])
+                    .filter(|op| **op == Op::RebuildAll)
                     .count(),
                 1
             );
@@ -632,13 +624,9 @@ mod tests {
             assert!(env.operations.borrow().is_empty());
         }
         let env = fixture();
-        env.mock_output(
-            "sudo",
-            kernel::inputs::GRUB_LOCATIONS,
-            "/etc/default/grub:f",
-        );
+        env.mock_boot(BootQuery::GrubLocations, "/etc/default/grub:f");
         assert!(plan_luks_migration(&env, CMD.into()).unwrap().is_none());
-        env.command_outputs.borrow_mut().clear();
+        env.boot_outputs.borrow_mut().clear();
         assert!(plan_luks_migration(&env, CMD.into()).unwrap().is_none());
     }
 }

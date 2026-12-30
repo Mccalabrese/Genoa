@@ -54,12 +54,47 @@ pub trait UserConfig {
     ) -> Result<(), std::io::Error>;
 }
 
-/// Use bare system tool names, including the first argument to sudo.
-/// LiveEnv resolves both under /usr/bin. Only unprivileged custom scripts
-/// and probes outside that directory use explicit absolute paths.
+/// Only installer user tools belong here. This guards the API against accidental
+/// elevation. It does not sandbox code running under the installer user's UID.
+pub(crate) fn validate_user_command(cmd: &str, args: &[&str]) -> IoResult<()> {
+    let allowed = match cmd {
+        "git"
+        | "rustup"
+        | "xdg-mime"
+        | "xdg-settings"
+        | "xdg-user-dirs-update"
+        | "nvim"
+        | "gsettings"
+        | "curl"
+        | "sha256sum"
+        | "rm"
+        | "pacman-conf"
+        | "findmnt" => true,
+        "systemctl" => matches!(args, ["--user", ..] | ["is-enabled", "--quiet", _]),
+        "mkinitcpio" => matches!(args, ["-H", _]),
+        _ => {
+            let path = Path::new(cmd);
+            path.is_absolute()
+                && match args {
+                    ["--initialize-release-trust"] => path.ends_with(".cargo/bin/updater"),
+                    ["--render-managed-config"] => path.ends_with(".cargo/bin/genoa-settings"),
+                    [] => path.ends_with(".tmux/plugins/tpm/bin/install_plugins"),
+                    _ => false,
+                }
+        }
+    };
+    if !allowed || cmd.contains('\0') || args.iter().any(|arg| arg.contains('\0')) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Unsupported installer user command",
+        ));
+    }
+    Ok(())
+}
+
 pub trait UserCommands {
     fn command_output_in_dir(&self, dir: &Path, cmd: &str, args: &[&str]) -> IoResult<String>;
-    fn inhibit_sleep(&self, executable: &Path, args: &[String]) -> IoResult<i32>;
+    fn inhibit_sleep(&self, args: &[String]) -> IoResult<i32>;
     fn run_cmd(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error>;
     fn command_output(&self, cmd: &str, args: &[&str]) -> Result<String, std::io::Error>;
     fn run_cmd_ignore_err(&self, cmd: &str, args: &[&str]) -> Result<(), std::io::Error>;
@@ -111,9 +146,68 @@ pub trait SystemServices {
     fn reboot(&self) -> std::io::Result<()>;
 }
 
+use crate::kernel::{BootDirectory, BootImage, ImageBackup};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum Discovery {
+    Installed,
+    BootPath,
+    EspPath,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum BootFile {
+    Crypttab,
+    InitramfsBackup,
+    CmdlineBackup,
+}
+impl BootFile {
+    pub fn path(self) -> &'static str {
+        use crate::session::*;
+        match self {
+            Self::Crypttab => CRYPTTAB_PATH,
+            Self::InitramfsBackup => MKINITCPIO_MIGRATION_BACKUP_PATH,
+            Self::CmdlineBackup => LUKS_CMDLINE_MIGRATION_BACKUP_PATH,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub enum BootQuery {
+    GrubLocations,
+    GrubMenu,
+    StubPath,
+    Entries,
+    SignerState,
+    Mount(String),
+    SameFile(String, String),
+    Canonical { dir: String, may_create: bool },
+    ImageKind(String),
+    Identify(String),
+    Verify(String),
+    DeviceUuid(String),
+    Read(BootFile),
+}
+
+#[derive(Clone, Copy)]
+pub enum Presets {
+    All,
+    Lts,
+}
+
 pub trait BootManager {
     /// A negative bootctl discovery result is distinct from a failed probe.
-    fn bootctl_probe(&self, option: &str) -> std::io::Result<Option<String>>;
+    fn bootctl_probe(&self, probe: Discovery) -> IoResult<Option<String>>;
+    fn boot_query(&self, query: BootQuery) -> IoResult<String>;
+    fn ensure_boot_directory(&self, dir: BootDirectory<'_>) -> IoResult<()>;
+    fn set_lts_default(&self) -> IoResult<()>;
+    fn rebuild_initramfs(&self, scope: Presets) -> IoResult<()>;
+    fn sign_image(&self, image: BootImage<'_>) -> IoResult<()>;
+    fn reserve_backup(&self, image: BootImage<'_>) -> IoResult<String>;
+    fn copy_to_backup(&self, image: BootImage<'_>, backup: &ImageBackup) -> IoResult<()>;
+    fn restore_image(&self, backup: &ImageBackup, image: BootImage<'_>) -> IoResult<()>;
+    fn discard_backup(&self, backup: &ImageBackup) -> IoResult<()>;
+    fn remove_new_image(&self, image: BootImage<'_>) -> IoResult<()>;
 }
 
 /// Root operations never accept a relative path, a parent traversal or the root itself.

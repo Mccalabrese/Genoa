@@ -81,7 +81,7 @@ pub(super) enum Image {
 pub(super) type Outputs = BTreeMap<String, Image>;
 
 pub(super) fn targets(
-    sys: &(impl SystemProbe + UserCommands + BootManager),
+    sys: &(impl SystemProbe + BootManager),
     scope: &Rebuild<'_>,
 ) -> Result<Outputs> {
     let paths = match scope {
@@ -145,7 +145,7 @@ pub(super) fn add_outputs(images: &mut Outputs, outputs: Vec<(&str, Image)>) -> 
 }
 
 pub(super) fn validate_outputs(
-    sys: &(impl SystemProbe + UserCommands + BootManager),
+    sys: &(impl SystemProbe + BootManager),
     images: &Outputs,
 ) -> Result<()> {
     // With no UKIs we use the conventional mkinitcpio recovery path.
@@ -327,13 +327,13 @@ fn identifier(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-pub(super) fn check_signer(sys: &(impl SystemProbe + UserCommands)) -> Result<()> {
+pub(super) fn check_signer(sys: &(impl SystemProbe + BootManager)) -> Result<()> {
     if !sys.command_exists("sbctl") {
         return Err(Error::other(
             "Secure Boot is enabled but sbctl is unavailable. No UKIs rebuilt.",
         ));
     }
-    let state = sys.command_output("sudo", &["sbctl", "setup", "--print-state", "--json"])?;
+    let state = sys.boot_query(BootQuery::SignerState)?;
     if serde_json::from_str::<Value>(&state)?["installed"] != true {
         return Err(Error::other(
             "Secure Boot is enabled but sbctl is not configured. No UKIs rebuilt.",
@@ -342,8 +342,8 @@ pub(super) fn check_signer(sys: &(impl SystemProbe + UserCommands)) -> Result<()
     Ok(())
 }
 
-fn sign_and_verify(sys: &impl UserCommands, image: &str) -> Result<()> {
-    let kind = sys.command_output("sudo", &["bootctl", "kernel-identify", image])?;
+fn sign_and_verify(sys: &impl BootManager, image: &str) -> Result<()> {
+    let kind = sys.boot_query(BootQuery::Identify(image.into()))?;
     if kind.trim() != "uki" {
         return Err(Error::other(format!(
             "Refusing to sign {image}: expected a unified kernel image."
@@ -351,9 +351,9 @@ fn sign_and_verify(sys: &impl UserCommands, image: &str) -> Result<()> {
     }
     // An existing sbctl database entry can redirect signing to a different
     // file. Keep the destination inside the set we backed up and will verify.
-    sys.run_cmd("sudo", &["sbctl", "sign", "--output", image, image])?;
+    sys.sign_image(super::BootImage(image))?;
     // sbctl 0.18 can exit successfully even for unsigned or missing images.
-    let report = sys.command_output("sudo", &["sbctl", "verify", "--json", image])?;
+    let report = sys.boot_query(BootQuery::Verify(image.into()))?;
     let files: Vec<Value> = serde_json::from_str(&report).map_err(|e| {
         Error::other(format!(
             "Invalid sbctl verification report for {image}: {e}"
@@ -368,7 +368,7 @@ fn sign_and_verify(sys: &impl UserCommands, image: &str) -> Result<()> {
 }
 
 pub(super) fn rebuild_signed(
-    sys: &(impl SystemProbe + UserCommands),
+    sys: &(impl SystemProbe + BootManager),
     images: &Outputs,
     build: impl FnOnce() -> Result<()>,
 ) -> std::result::Result<(), RebuildError> {

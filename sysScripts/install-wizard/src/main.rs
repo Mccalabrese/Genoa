@@ -157,16 +157,9 @@ fn run_with_suspend_protection(
     {
         return None;
     }
-    let executable = match std::env::current_exe() {
-        Ok(executable) => executable,
-        Err(error) => {
-            eprintln!("   ⚠️  Could not enable suspend protection: {error}");
-            return None;
-        }
-    };
     let mut args = arguments.iter().skip(1).cloned().collect::<Vec<_>>();
     args.push(IDLE_INHIBITED_ARGUMENT.into());
-    match sys.inhibit_sleep(&executable, &args) {
+    match sys.inhibit_sleep(&args) {
         Ok(code) => Some(code),
         Err(error) => {
             eprintln!("   ⚠️  Could not enable suspend protection: {error}");

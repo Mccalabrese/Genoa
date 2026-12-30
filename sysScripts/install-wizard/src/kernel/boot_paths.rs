@@ -4,17 +4,17 @@ use crate::traits::*;
 use std::io::{Error, Result};
 
 pub(super) fn preferred(sys: &impl BootManager) -> Result<Option<String>> {
-    discover(sys, "--print-boot-path")
+    discover(sys, Discovery::BootPath)
 }
 
-fn discover(sys: &impl BootManager, option: &str) -> Result<Option<String>> {
+fn discover(sys: &impl BootManager, option: Discovery) -> Result<Option<String>> {
     let Some(output) = sys.bootctl_probe(option)? else {
         return Ok(None);
     };
     let root = output.trim_end_matches('\n');
     // This value also goes into a quoted shell assignment in the LTS preset.
     if !root.starts_with('/') || !root[1..].split('/').all(safe_name) {
-        return Err(Error::other(format!("Invalid bootctl {option} result")));
+        return Err(Error::other(format!("Invalid bootctl {option:?} result")));
     }
     Ok(Some(root.to_owned()))
 }
@@ -24,7 +24,7 @@ pub(super) fn roots(sys: &(impl SystemProbe + BootManager)) -> Result<Vec<String
         return Err(Error::other("UKI discovery requires /usr/bin/bootctl."));
     }
     let boot = preferred(sys)?;
-    let esp = discover(sys, "--print-esp-path")?;
+    let esp = discover(sys, Discovery::EspPath)?;
     let roots: Vec<_> = boot.into_iter().chain(esp).collect();
     if roots.is_empty() {
         return Err(Error::other(
@@ -58,9 +58,11 @@ pub(super) fn validate_uki(path: &str, roots: &[String]) -> Result<()> {
 
 // Resolve as root to catch symlinked ancestors even on a private ESP.
 // Only initial LTS setup may need to create the EFI/Linux directory.
-pub(super) fn check_directory(sys: &impl UserCommands, dir: &str, may_create: bool) -> Result<()> {
-    let mode = if may_create { "-m" } else { "-e" };
-    let canonical = sys.command_output("sudo", &["realpath", mode, "--", dir])?;
+pub(super) fn check_directory(sys: &impl BootManager, dir: &str, may_create: bool) -> Result<()> {
+    let canonical = sys.boot_query(BootQuery::Canonical {
+        dir: dir.into(),
+        may_create,
+    })?;
     if canonical.trim_end_matches('\n') != dir {
         return Err(Error::other(format!(
             "Refusing redirected boot directory: {dir}"
