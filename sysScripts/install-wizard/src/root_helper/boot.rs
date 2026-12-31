@@ -4,39 +4,8 @@ use super::*;
 use crate::kernel::boot_paths::{backup_name, validate_image};
 
 impl Root {
-    fn boot_dir(&self, path: &Path) -> Result<File> {
-        let mut dir = self.dir.try_clone()?;
-        self.check_dir(&dir)?;
-        for part in path
-            .strip_prefix("/")
-            .map_err(|_| ErrorKind::InvalidInput)?
-        {
-            dir = File::from(fs::openat(
-                &dir,
-                part,
-                SAFE | OFlags::DIRECTORY | OFlags::RDONLY,
-                Mode::empty(),
-            )?);
-            self.check_dir(&dir)?;
-        }
-        Ok(dir)
-    }
-
-    fn backup_dir(&self) -> Result<File> {
-        let var = self.boot_dir(Path::new("/var"))?;
-        let dir = File::from(fs::openat(
-            &var,
-            "tmp",
-            SAFE | OFlags::DIRECTORY | OFlags::RDONLY,
-            Mode::empty(),
-        )?);
-        // Only this fixed leaf may be writable by other users. Sticky mode
-        // protects the root-owned, exclusively created files from replacement.
-        let m = dir.metadata()?;
-        if m.uid() != self.uid.as_raw() || (m.mode() & 0o022 != 0 && m.mode() & 0o1000 == 0) {
-            return Err(ErrorKind::PermissionDenied.into());
-        }
-        Ok(dir)
+    fn backup_dir(&self, create: bool) -> Result<File> {
+        self.private_storage(Path::new(crate::kernel::boot_paths::BACKUP_DIR), create)
     }
 
     fn boot_entry(&self, dir: &File, name: &OsStr, backup: bool) -> Result<Option<Metadata>> {
@@ -61,7 +30,7 @@ impl Root {
     ) -> Outcome {
         if op == "boot-discard" && image.is_empty() {
             let name = OsStr::new(backup_name(backup, None)?);
-            let dir = self.backup_dir()?;
+            let dir = self.backup_dir(false)?;
             self.boot_entry(&dir, name, true)?
                 .ok_or_else(|| Error::from(ErrorKind::NotFound))?;
             fs::unlinkat(&dir, name, AtFlags::empty()).map_err(Error::from)?;
@@ -72,7 +41,7 @@ impl Root {
         let (folder, leaf) = image
             .rsplit_once('/')
             .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
-        let dir = self.boot_dir(Path::new(folder))?;
+        let dir = self.trusted_dir(Path::new(folder))?;
         let name = OsStr::new(leaf);
         let previous = self.boot_entry(&dir, name, false)?;
         if op == "boot-remove" && backup.is_empty() {
@@ -84,12 +53,12 @@ impl Root {
             return Ok(true);
         }
         let saved = OsStr::new(backup_name(backup, Some(image))?);
-        let tmp = self.backup_dir()?;
         let restoring = match op {
             "boot-backup" => false,
             "boot-restore" => true,
             _ => return Err(Error::from(ErrorKind::InvalidInput).into()),
         };
+        let tmp = self.backup_dir(!restoring)?;
         let (src_dir, src, dst_dir, dst, old, source) = if restoring {
             (
                 &tmp,
@@ -129,7 +98,24 @@ impl Root {
             }
             Ok(())
         })?;
-        sync_dir(dst_dir).map_err(Failure::Committed)?;
+        if let Err(error) = sync_dir(dst_dir) {
+            // Recovery still needs the snapshot if restoring a boot image
+            // failed. A new snapshot, however, precedes the entire build.
+            if restoring {
+                return Err(Failure::Committed(error));
+            }
+            if let Err(cleanup) = fs::unlinkat(dst_dir, dst, AtFlags::empty()) {
+                return Err(Failure::Committed(Error::other(format!(
+                    "Backup sync failed: {error}. Retained {backup}: {cleanup}"
+                ))));
+            }
+            if let Err(cleanup) = dst_dir.sync_all() {
+                return Err(Failure::Unconfirmed(Error::other(format!(
+                    "Backup sync failed: {error}. Could not confirm removal of {backup}: {cleanup}"
+                ))));
+            }
+            return Err(error.into());
+        }
         Ok(true)
     }
 }

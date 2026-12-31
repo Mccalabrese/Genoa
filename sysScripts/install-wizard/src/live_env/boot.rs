@@ -123,7 +123,11 @@ impl BootManager for LiveEnv {
             .ok_or(ErrorKind::InvalidInput)?;
         let mut nonce = [0; 16];
         std::fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
-        let path = format!("/var/tmp/genoa-{name}.{:032x}", u128::from_ne_bytes(nonce));
+        let path = format!(
+            "{}/genoa-{name}.{:032x}",
+            crate::kernel::boot_paths::BACKUP_DIR,
+            u128::from_ne_bytes(nonce)
+        );
         boot_operation("boot-backup", image.path(), &path)?;
         Ok(path)
     }

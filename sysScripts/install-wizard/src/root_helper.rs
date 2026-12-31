@@ -94,6 +94,56 @@ impl Root {
         m.uid() == self.uid.as_raw() && m.gid() == self.gid.as_raw() && m.mode() & 0o7777 == mode
     }
 
+    fn trusted_dir(&self, path: &Path) -> Result<File> {
+        let mut dir = self.dir.try_clone()?;
+        self.check_dir(&dir)?;
+        for part in path
+            .strip_prefix("/")
+            .map_err(|_| ErrorKind::InvalidInput)?
+        {
+            dir = File::from(fs::openat(
+                &dir,
+                part,
+                SAFE | OFlags::DIRECTORY | OFlags::RDONLY,
+                Mode::empty(),
+            )?);
+            self.check_dir(&dir)?;
+        }
+        Ok(dir)
+    }
+
+    // Only fixed worker paths reach this function. Never adopt or repair
+    // an existing private directory with unexpected ownership or permissions.
+    fn private_storage(&self, path: &Path, create: bool) -> Result<File> {
+        let parent = self.trusted_dir(path.parent().ok_or(ErrorKind::InvalidInput)?)?;
+        let name = path.file_name().ok_or(ErrorKind::InvalidInput)?;
+        let open = || {
+            fs::openat(
+                &parent,
+                name,
+                SAFE | OFlags::DIRECTORY | OFlags::RDONLY,
+                Mode::empty(),
+            )
+            .map(File::from)
+        };
+        let dir = match open() {
+            Ok(dir) => dir,
+            Err(Errno::NOENT) if create => {
+                fs::mkdirat(&parent, name, Mode::from_raw_mode(0o700))?;
+                let dir = open()?;
+                self.set_metadata(&dir, 0o700)?;
+                dir.sync_all()?;
+                parent.sync_all()?;
+                dir
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if !self.matches(&dir.metadata()?, 0o700) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        Ok(dir)
+    }
+
     fn walk(
         &self,
         req: &Request<'_>,

@@ -97,8 +97,12 @@ pub(crate) fn validate_image(path: &str, roots: &[String]) -> Result<()> {
     }
 }
 
+pub(crate) const BACKUP_DIR: &str = "/var/lib/genoa-boot-backups";
+
 pub(crate) fn backup_name<'a>(path: &'a str, image: Option<&str>) -> Result<&'a str> {
-    if let Some(name) = path.strip_prefix("/var/tmp/")
+    if let Some(name) = path
+        .strip_prefix(BACKUP_DIR)
+        .and_then(|s| s.strip_prefix('/'))
         && let Some((base, suffix)) = name.strip_prefix("genoa-").and_then(|n| n.rsplit_once('.'))
         && safe_name(base)
         && (base.ends_with(".efi") || base.ends_with(".img"))

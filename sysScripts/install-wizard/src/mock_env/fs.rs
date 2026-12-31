@@ -139,8 +139,11 @@ impl FileSystem {
         self.seed(path, Kind::Symlink(target.into()), 0o777)
     }
     pub(super) fn reserve_image_backup(&mut self, name: &str) -> String {
+        let base = crate::kernel::boot_paths::BACKUP_DIR;
+        self.mkdir(Path::new("/var/lib"), 0, 0o755).unwrap();
+        self.mkdir(Path::new(base), 0, 0o700).unwrap();
         for suffix in 1_234_567_890_u64.. {
-            let path = format!("/var/tmp/genoa-{name}.{suffix:032}");
+            let path = format!("{base}/genoa-{name}.{suffix:032}");
             if let std::collections::hash_map::Entry::Vacant(entry) =
                 self.nodes.entry(PathBuf::from(&path))
             {
