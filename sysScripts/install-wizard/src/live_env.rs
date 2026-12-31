@@ -17,6 +17,8 @@ use tempfile::Builder as TempFileBuilder;
 mod boot;
 pub(crate) use boot::worker_boot_roots;
 mod command;
+mod package;
+pub(crate) use package::install_clepsydre_from_stdin;
 mod root;
 mod user_files;
 

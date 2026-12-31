@@ -47,6 +47,13 @@ fn run(args: &[String]) -> root_protocol::channel::Outcome {
         uid: Uid::ROOT,
         gid: Gid::ROOT,
     };
+    if let [version, op] = args
+        && version == VERSION
+        && op == "install-clepsydre"
+    {
+        let dir = root.private_storage(Path::new("/var/lib/genoa-packages"), true)?;
+        return crate::live_env::install_clepsydre_from_stdin(&dir).map(Reply::Changed);
+    }
     if let [version, op, path] = args
         && version == VERSION
         && op == "migration-read"

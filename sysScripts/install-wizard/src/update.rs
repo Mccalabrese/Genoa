@@ -2,11 +2,10 @@ use crate::traits::*;
 use colored::*;
 use std::path::Path;
 
-const CLEPSYDRE_PACKAGE_NAME: &str = "clepsydre-git-r.head-2-x86_64.pkg.tar.zst";
 const CLEPSYDRE_PACKAGE_ID: &str = "clepsydre-git";
 const CLEPSYDRE_PACKAGE_VERSION: &str = "r.head-2";
-const CLEPSYDRE_PACKAGE_URL: &str = "https://github.com/genoa-linux/Genoa/releases/download/v0.2.0/clepsydre-git-r.head-2-x86_64.pkg.tar.zst";
-const CLEPSYDRE_PACKAGE_SHA256: &str =
+pub(crate) const CLEPSYDRE_PACKAGE_URL: &str = "https://github.com/genoa-linux/Genoa/releases/download/v0.2.0/clepsydre-git-r.head-2-x86_64.pkg.tar.zst";
+pub(crate) const CLEPSYDRE_PACKAGE_SHA256: &str =
     "3676fbf63c049f0989486ac586c803907682d2cd5f7141c93ce5a81e2d4fec4f";
 const JACK2_PACKAGE: &str = "jack2";
 const PIPEWIRE_JACK_PACKAGE: &str = "pipewire-jack";
@@ -83,61 +82,15 @@ fn transition_jack2_to_pipewire_if_needed(
 ///
 /// The package is kept outside the repository because it is a locally built, WIP
 /// dependency rather than a package currently available in the configured repos.
-pub fn install_clepsydre_package(
-    sys: &(impl UserConfig + UserCommands + PackageManager),
-    home: &Path,
-) -> Result<(), std::io::Error> {
+pub fn install_clepsydre_package(sys: &impl PackageManager) -> std::io::Result<()> {
     let required_package = format!("{CLEPSYDRE_PACKAGE_ID}>={CLEPSYDRE_PACKAGE_VERSION}");
     if sys.dependency_satisfied(&required_package)? {
         return Ok(());
     }
-
-    let cache_dir = home.join(".cache/genoa");
-    sys.create_dir_all(&cache_dir)?;
-
-    let package_path = cache_dir.join(CLEPSYDRE_PACKAGE_NAME);
-    let checksum_path = cache_dir.join("clepsydre-git-r.head-2-x86_64.pkg.tar.zst.sha256");
-    let package_path_str = package_path
-        .to_str()
-        .ok_or_else(|| std::io::Error::other("Invalid clepsydre package path"))?;
-    let checksum_path_str = checksum_path
-        .to_str()
-        .ok_or_else(|| std::io::Error::other("Invalid clepsydre checksum path"))?;
-
-    println!("   ⬇️  Downloading clepsydre dependency...");
-    sys.run_cmd(
-        "curl",
-        &[
-            "--fail",
-            "--location",
-            "--retry",
-            "3",
-            "--retry-delay",
-            "2",
-            "--proto",
-            "=https",
-            "--tlsv1.2",
-            "--output",
-            package_path_str,
-            CLEPSYDRE_PACKAGE_URL,
-        ],
-    )?;
-
-    sys.publish_user_file(
-        &checksum_path,
-        &format!("{}  {}\n", CLEPSYDRE_PACKAGE_SHA256, package_path_str),
-    )?;
-    sys.run_cmd("sha256sum", &["--check", checksum_path_str])?;
-
-    println!("   📦 Installing clepsydre dependency...");
-    let install_result = sys.install_local_package(&package_path);
-    if install_result.is_ok() {
-        let _ = sys.remove_user_file(&package_path);
-        let _ = sys.remove_user_file(&checksum_path);
-        println!("   ✅ Installed clepsydre dependency.");
-    }
-
-    install_result
+    println!("   Downloading and verifying clepsydre...");
+    sys.install_pinned_clepsydre()?;
+    println!("   ✅ Installed clepsydre dependency.");
+    Ok(())
 }
 
 /// Gleans pacman.conf to remove unwanted sessions and prevent future installs.
@@ -211,7 +164,6 @@ mod tests {
     use super::*;
     use crate::mock_env::MockEnv;
     use crate::mock_env::Operation as Op;
-    use std::path::Path;
 
     #[test]
     fn package_query_errors_stop_before_installing() {
@@ -266,32 +218,15 @@ mod tests {
     }
 
     #[test]
-    fn test_install_clepsydre_package_downloads_verifies_and_installs() {
+    fn pinned_install_is_required_and_errors_propagate() {
         let env = MockEnv::default();
-        let home = Path::new("/home/testuser");
-
-        // The mock command runner does not perform the download.
-        let archive = home.join(".cache/genoa").join(CLEPSYDRE_PACKAGE_NAME);
-        env.fs
-            .borrow_mut()
-            .binary(archive.to_str().unwrap().into(), vec![1, 2, 3]);
-        let result = install_clepsydre_package(&env, home);
-        assert!(!env.path_exists(&archive));
-
-        assert!(result.is_ok());
-        let log = env.user_commands();
-        assert_eq!(log.len(), 2);
-        assert_eq!(log[0].0, "curl");
-        assert!(log[0].1.contains(&CLEPSYDRE_PACKAGE_URL.to_string()));
-        assert_eq!(log[1].0, "sha256sum");
-        assert_eq!(log[1].1[0], "--check");
+        env.fail_next(Op::InstallPinnedClepsydre);
+        assert!(install_clepsydre_package(&env).is_err());
+        install_clepsydre_package(&env).unwrap();
         assert_eq!(
-            env.operations.borrow().last(),
-            Some(&Op::LocalPackage(archive))
+            *env.operations.borrow(),
+            [Op::InstallPinnedClepsydre, Op::InstallPinnedClepsydre]
         );
-        assert!(!env.path_exists(
-            &home.join(".cache/genoa/clepsydre-git-r.head-2-x86_64.pkg.tar.zst.sha256")
-        ));
     }
 
     #[test]
@@ -300,7 +235,7 @@ mod tests {
         env.installed_packages.insert(format!(
             "{CLEPSYDRE_PACKAGE_ID}>={CLEPSYDRE_PACKAGE_VERSION}"
         ));
-        let result = install_clepsydre_package(&env, Path::new("/home/testuser"));
+        let result = install_clepsydre_package(&env);
 
         assert!(result.is_ok());
         assert!(env.operations.borrow().is_empty());

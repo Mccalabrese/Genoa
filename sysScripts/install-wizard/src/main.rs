@@ -718,7 +718,7 @@ fn main() {
     let _ = live_sys.run_cmd_silently_ignore_err("rustup", &["default", "stable"]);
 
     // Install the sidebar's packaged EDS dependency before compiling the app.
-    if let Err(e) = install_clepsydre_package(&live_sys, &home) {
+    if let Err(e) = install_clepsydre_package(&live_sys) {
         eprintln!(
             "   ❌ Failed to install the clepsydre dependency required by sidebar: {}",
             e

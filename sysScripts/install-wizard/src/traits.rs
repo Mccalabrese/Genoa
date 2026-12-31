@@ -192,7 +192,6 @@ pub(crate) fn validate_user_command(cmd: &str, args: &[&str]) -> IoResult<()> {
         | "xdg-settings"
         | "xdg-user-dirs-update"
         | "gsettings"
-        | "curl"
         | "sha256sum"
         | "pacman-conf"
         | "findmnt" => true,
@@ -253,18 +252,12 @@ pub(crate) fn validate_service(action: ServiceAction, units: &[&str]) -> IoResul
     }
     Ok(())
 }
-pub(crate) fn validate_local_package(sys: &impl SystemProbe, path: &Path) -> IoResult<()> {
-    if !path.is_absolute() || !sys.is_regular_file(path)? {
-        return Err(std::io::ErrorKind::InvalidInput.into());
-    }
-    Ok(())
-}
-
 pub trait PackageManager {
     fn packages(&self, action: PackageAction, names: &[&str]) -> IoResult<()>;
     fn refresh_package_databases(&self) -> IoResult<()>;
     fn replace_jack2(&self) -> IoResult<()>;
-    fn install_local_package(&self, path: &Path) -> IoResult<()>;
+    /// The archive URL and digest are compiled in, never supplied by the caller.
+    fn install_pinned_clepsydre(&self) -> IoResult<()>;
     fn prepare_legacy_nvidia(&self) -> IoResult<()>;
     fn install_legacy_nvidia(&self) -> IoResult<()>;
     /// Return false only for a confirmed miss. Propagate database and command errors.

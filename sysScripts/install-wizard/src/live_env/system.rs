@@ -2,8 +2,8 @@ use super::{LiveEnv, command};
 use crate::traits::*;
 use genoa_package_manager::{LEGACY_NVIDIA_AUR_PACKAGES, ensure_pinned_yay, install_aur_packages};
 use std::{
+    io::Seek,
     io::{ErrorKind, Result},
-    path::Path,
     process::Stdio,
 };
 impl PackageManager for LiveEnv {
@@ -39,13 +39,37 @@ impl PackageManager for LiveEnv {
             "pipewire-jack",
         ]))
     }
-    fn install_local_package(&self, path: &Path) -> Result<()> {
-        validate_local_package(self, path)?;
+    fn install_pinned_clepsydre(&self) -> Result<()> {
+        // Keep the download unprivileged and anonymous, including across sudo.
+        let mut archive = tempfile::tempfile()?;
         command::run(
-            command::elevated("pacman")
-                .args(["-U", "--needed", "--noconfirm", "--"])
-                .arg(path),
+            command::system("curl")
+                .args([
+                    "-q",
+                    "--fail",
+                    "--location",
+                    "--retry",
+                    "3",
+                    "--retry-delay",
+                    "2",
+                    "--proto",
+                    "=https",
+                    "--tlsv1.2",
+                    "--max-filesize",
+                    &super::package::MAX_SIZE.to_string(),
+                    crate::update::CLEPSYDRE_PACKAGE_URL,
+                ])
+                .stdout(archive.try_clone()?),
+        )?;
+        archive.rewind()?;
+        super::root::transact(
+            &[
+                crate::root_protocol::VERSION.into(),
+                "install-clepsydre".into(),
+            ],
+            Some(archive),
         )
+        .map(drop)
     }
     fn prepare_legacy_nvidia(&self) -> Result<()> {
         ensure_pinned_yay("legacy NVIDIA support")

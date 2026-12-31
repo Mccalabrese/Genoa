@@ -37,7 +37,7 @@ pub enum Operation {
     Packages(PackageAction, Vec<String>),
     RefreshPackages,
     ReplaceJack2,
-    LocalPackage(std::path::PathBuf),
+    InstallPinnedClepsydre,
     PrepareNvidia,
     InstallNvidia,
     LoginShell,
@@ -284,9 +284,8 @@ impl PackageManager for MockEnv {
     fn replace_jack2(&self) -> std::io::Result<()> {
         self.record(Operation::ReplaceJack2)
     }
-    fn install_local_package(&self, path: &Path) -> std::io::Result<()> {
-        validate_local_package(self, path)?;
-        self.record(Operation::LocalPackage(path.into()))
+    fn install_pinned_clepsydre(&self) -> IoResult<()> {
+        self.record(Operation::InstallPinnedClepsydre)
     }
     fn prepare_legacy_nvidia(&self) -> std::io::Result<()> {
         self.record(Operation::PrepareNvidia)

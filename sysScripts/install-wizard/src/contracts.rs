@@ -203,7 +203,7 @@ fn no_user_command_entry_point_accepts_privileged_programs() {
 fn invalid_transactions(sys: &(impl PackageManager + SystemServices)) {
     assert!(sys.packages(PackageAction::Install, &[]).is_err());
     assert!(sys.packages(PackageAction::Remove, &["--help"]).is_err());
-    assert!(sys.install_local_package(Path::new("relative")).is_err());
+
     assert!(sys.service(ServiceAction::Reload, &["unexpected"]).is_err());
     assert!(sys.service(ServiceAction::Enable, &["--help"]).is_err());
     assert!(sys.service(ServiceAction::Disable, &[]).is_err());
