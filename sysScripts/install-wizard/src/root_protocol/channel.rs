@@ -1,7 +1,7 @@
 //! One private Unix socket per invocation. sudo owns stdin forwarding and
 //! may write arbitrary diagnostics to the terminal. Only the authenticated
 //! socket carries the start authorization and the bounded final response.
-use super::{Failure, Outcome, VERSION};
+use super::{Failure, VERSION};
 use rustix::net::sockopt::socket_peercred;
 use serde_json::{Value, json};
 use std::io::{Error, ErrorKind, Read, Result, Write};
@@ -11,7 +11,14 @@ use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::time::Duration;
 
-const LIMIT: u64 = 16384;
+// JSON can expand a single input byte to a six-byte escape.
+const LIMIT: u64 = 6 * 1024 * 1024 + 256;
+#[derive(Debug, PartialEq)]
+pub enum Reply {
+    Changed(bool),
+    Contents(Option<String>),
+}
+pub type Outcome = std::result::Result<Reply, Failure>;
 const START: u8 = 1;
 
 // Keep the pathname short and independent of TMPDIR. The worker accepts
@@ -138,7 +145,12 @@ fn respond(mut socket: UnixStream, run: impl FnOnce() -> Outcome) -> Result<i32>
 
 fn encode(result: &Outcome) -> Vec<u8> {
     let (phase, e) = match result {
-        Ok(changed) => return json!({"v":2,"changed":changed}).to_string().into_bytes(),
+        Ok(Reply::Contents(contents)) => {
+            return json!({"v":2,"contents":contents}).to_string().into_bytes();
+        }
+        Ok(Reply::Changed(changed)) => {
+            return json!({"v":2,"changed":changed}).to_string().into_bytes();
+        }
         Err(Failure::Rejected(e)) => ("rejected", e),
         Err(Failure::Committed(e)) => ("committed", e),
         Err(Failure::Unconfirmed(e)) => ("unconfirmed", e),
@@ -180,7 +192,17 @@ fn decode(bytes: &[u8]) -> Result<Outcome> {
     if fields == 2
         && let Some(changed) = v["changed"].as_bool()
     {
-        return Ok(Ok(changed));
+        return Ok(Ok(Reply::Changed(changed)));
+    }
+    if fields == 2
+        && let Some(contents) = v.get("contents")
+    {
+        let text = if contents.is_null() {
+            None
+        } else {
+            Some(contents.as_str().ok_or(invalid)?.to_owned())
+        };
+        return Ok(Ok(Reply::Contents(text)));
     }
     if fields != 5 || v.get("errno").is_none() {
         return Err(invalid.into());
@@ -252,7 +274,23 @@ mod tests {
         assert!(matches!(e, Failure::Committed(_)));
         assert_eq!(e.into_io().kind(), ErrorKind::StorageFull);
         for changed in [true, false] {
-            assert_eq!(decode(&encode(&Ok(changed))).unwrap().unwrap(), changed);
+            assert_eq!(
+                decode(&encode(&Ok(Reply::Changed(changed))))
+                    .unwrap()
+                    .unwrap(),
+                Reply::Changed(changed)
+            );
+        }
+    }
+
+    #[test]
+    fn migration_replies_distinguish_missing_from_empty() {
+        for contents in [None, Some(String::new()), Some("abc\n".into())] {
+            let reply = Ok(Reply::Contents(contents.clone()));
+            assert_eq!(
+                decode(&encode(&reply)).unwrap().unwrap(),
+                Reply::Contents(contents)
+            );
         }
     }
 
@@ -337,8 +375,8 @@ mod tests {
         assert!(connect(pid, nonce, uid.wrapping_add(1)).is_err());
         let worker = connect(pid, nonce, uid).unwrap();
         let (caller, _) = listener.accept().unwrap();
-        let task = std::thread::spawn(move || respond(worker, || Ok(true)));
-        assert!(authorize(caller).unwrap());
+        let task = std::thread::spawn(move || respond(worker, || Ok(Reply::Changed(true))));
+        assert_eq!(authorize(caller).unwrap(), Reply::Changed(true));
         assert_eq!(task.join().unwrap().unwrap(), 0);
     }
 }

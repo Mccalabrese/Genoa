@@ -9,7 +9,7 @@ use crate::{kernel, traits::*};
 use std::io::{Error, ErrorKind, Result};
 use std::path::Path;
 
-const PENDING: &str = "/etc/genoa/migrations/luks-initramfs.pending";
+const PENDING: &str = MigrationFile::LuksPending.path();
 const VERSION: &str = "systemd-initramfs-v1\n";
 
 pub(super) fn manual_recovery() -> Error {
@@ -18,36 +18,23 @@ pub(super) fn manual_recovery() -> Error {
     ))
 }
 
-pub(super) fn pending(sys: &impl SystemProbe) -> Result<bool> {
-    let path = Path::new(PENDING);
-    if sys.is_regular_file(path)? {
-        return match sys.read_small_file(path, VERSION.len()) {
-            Ok(text) if text == VERSION => Ok(true),
-            Err(error) if error.kind() != ErrorKind::InvalidData => Err(error),
-            _ => Err(manual_recovery()),
-        };
+pub(super) fn pending(sys: &impl BootManager) -> Result<bool> {
+    match sys.read_migration(MigrationFile::LuksPending) {
+        Ok(None) => Ok(false),
+        Ok(Some(text)) if text == VERSION => Ok(true),
+        Err(e) if !matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::InvalidInput) => Err(e),
+        _ => Err(manual_recovery()),
     }
-    if sys.path_exists(path) || sys.is_symlink(path) {
-        return Err(manual_recovery());
-    }
-    Ok(false)
 }
 
-fn backup(sys: &(impl SystemProbe + BootManager), file: BootFile) -> Result<String> {
-    let path = file.path();
-    if !sys.is_regular_file(Path::new(path))? {
-        return Err(manual_recovery());
-    }
-    match sys.read_file_to_string(Path::new(path)) {
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => sys.boot_query(BootQuery::Read(file)),
-        result => result,
-    }
+fn backup(sys: &impl BootManager, file: MigrationFile) -> Result<String> {
+    sys.read_migration(file)?.ok_or_else(manual_recovery)
 }
 
 pub(super) fn resume(
     sys: &(impl SystemProbe + UserCommands + RootFiles + BootManager),
 ) -> Result<()> {
-    let old = backup(sys, BootFile::InitramfsBackup)?;
+    let old = backup(sys, MigrationFile::InitramfsBackup)?;
     let SystemdHookMigration::Upgrade {
         config,
         migrates_luks_command_line: true,
@@ -55,7 +42,7 @@ pub(super) fn resume(
     else {
         return Err(manual_recovery());
     };
-    let original = backup(sys, BootFile::CmdlineBackup)?;
+    let original = backup(sys, MigrationFile::CmdlineBackup)?;
     let migration = plan_luks_migration(sys, original)?.ok_or_else(manual_recovery)?;
     println!("   🔐 Finishing the interrupted LUKS migration...");
     apply(sys, &old, &config, Some(&migration), true)
@@ -80,18 +67,6 @@ fn check_source(
     )))
 }
 
-fn save_backup(sys: &(impl SystemProbe + RootFiles), path: &str, contents: &str) -> Result<()> {
-    let path = Path::new(path);
-    if sys.is_symlink(path) || (sys.path_exists(path) && !sys.is_regular_file(path)?) {
-        return Err(Error::other(format!(
-            "Unexpected backup at {}",
-            path.display()
-        )));
-    }
-    sys.install_string_to_root_file(path, contents, "600")?;
-    Ok(())
-}
-
 pub(super) fn apply(
     sys: &(impl SystemProbe + UserCommands + RootFiles + BootManager),
     old: &str,
@@ -109,9 +84,13 @@ pub(super) fn apply(
 
     if !retry {
         sys.create_root_dir_all(Path::new("/etc/genoa/migrations"))?;
-        save_backup(sys, MKINITCPIO_MIGRATION_BACKUP_PATH, old)?;
+        sys.install_string_to_root_file(Path::new(MKINITCPIO_MIGRATION_BACKUP_PATH), old, "600")?;
         if let Some(plan) = luks {
-            save_backup(sys, LUKS_CMDLINE_MIGRATION_BACKUP_PATH, &plan.original)?;
+            sys.install_string_to_root_file(
+                Path::new(LUKS_CMDLINE_MIGRATION_BACKUP_PATH),
+                &plan.original,
+                "600",
+            )?;
         }
     }
     check_source(sys, MKINITCPIO_CONFIG_PATH, old, retry.then_some(new))?;
@@ -230,7 +209,7 @@ fn recover_hook_migration(
 // A successful build does not tell us whether the inputs changed while
 // mkinitcpio was running. Keep the backups and marker for manual recovery.
 fn finish_luks_migration(
-    sys: &(impl SystemProbe + RootFiles),
+    sys: &(impl SystemProbe + RootFiles + BootManager),
     hooks: &str,
     cmdline: &str,
 ) -> Result<()> {
@@ -657,5 +636,32 @@ mod tests {
         assert!(plan_luks_migration(&env, CMD.into()).unwrap().is_none());
         env.boot_outputs.borrow_mut().clear();
         assert!(plan_luks_migration(&env, CMD.into()).unwrap().is_none());
+    }
+
+    #[test]
+    fn interrupted_migration_resumes_with_a_private_parent_and_backups() {
+        let env = interrupted(NEW, CMD);
+        let dir = Path::new("/etc/genoa/migrations");
+        env.fs.borrow_mut().nodes.get_mut(dir).unwrap().mode = 0o700;
+        for path in [
+            MKINITCPIO_MIGRATION_BACKUP_PATH,
+            LUKS_CMDLINE_MIGRATION_BACKUP_PATH,
+        ] {
+            env.fs
+                .borrow_mut()
+                .nodes
+                .get_mut(Path::new(path))
+                .unwrap()
+                .mode = 0o600;
+            assert_eq!(
+                env.read_file_bytes(Path::new(path)).unwrap_err().kind(),
+                ErrorKind::PermissionDenied
+            );
+        }
+        assert!(pending(&env).unwrap());
+        migrate(&env).unwrap();
+        assert!(!pending(&env).unwrap());
+        assert_eq!(env.fs.borrow().nodes[dir].mode, 0o700);
+        assert_eq!(env.fs.borrow()[KERNEL_CMDLINE_PATH], UPDATED);
     }
 }

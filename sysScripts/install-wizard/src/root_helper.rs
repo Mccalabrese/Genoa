@@ -40,12 +40,20 @@ pub fn dispatch() -> Option<i32> {
     }
 }
 
-fn run(args: &[String]) -> Outcome {
+fn run(args: &[String]) -> root_protocol::channel::Outcome {
+    use root_protocol::channel::Reply;
     let root = Root {
         dir: File::open("/")?,
         uid: Uid::ROOT,
         gid: Gid::ROOT,
     };
+    if let [version, op, path] = args
+        && version == VERSION
+        && op == "migration-read"
+    {
+        let file = crate::traits::MigrationFile::parse(path)?;
+        return Ok(Reply::Contents(root.read_migration(file)?));
+    }
     if let [version, op, image, backup] = args
         && version == VERSION
         && op.starts_with("boot-")
@@ -55,10 +63,13 @@ fn run(args: &[String]) -> Outcome {
         } else {
             crate::live_env::worker_boot_roots()?
         };
-        return root.boot(op, image, backup, &roots, File::sync_all);
+        return root
+            .boot(op, image, backup, &roots, File::sync_all)
+            .map(Reply::Changed);
     }
     let request = Request::parse(args)?;
     root.execute(&request, std::io::stdin().lock(), File::sync_all)
+        .map(Reply::Changed)
 }
 
 struct Root {
@@ -142,6 +153,38 @@ impl Root {
             return Err(ErrorKind::PermissionDenied.into());
         }
         Ok(dir)
+    }
+
+    fn read_migration(&self, file: crate::traits::MigrationFile) -> Result<Option<String>> {
+        let path = Path::new(file.path());
+        let dir = match self.trusted_dir(path.parent().ok_or(ErrorKind::InvalidInput)?) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let name = path.file_name().ok_or(ErrorKind::InvalidInput)?;
+        let Some(meta) = regular_entry(&dir, name)? else {
+            return Ok(None);
+        };
+        if meta.uid() != self.uid.as_raw() || meta.mode() & 0o7022 != 0 {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let input = File::from(fs::openat(
+            &dir,
+            name,
+            SAFE | OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY,
+            Mode::empty(),
+        )?);
+        check_snapshot(Some(&meta), Some(&input.metadata()?))?;
+        let mut text = String::new();
+        (&input)
+            .take(file.limit() as u64 + 1)
+            .read_to_string(&mut text)?;
+        if text.len() > file.limit() {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        check_snapshot(Some(&meta), regular_entry(&dir, name)?.as_ref())?;
+        Ok(Some(text))
     }
 
     fn walk(

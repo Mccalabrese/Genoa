@@ -13,7 +13,7 @@ const TURING_IDS: &[&str] = &[
 
 const LEGACY_UVM_BLACKLIST_PATH: &str = "/etc/modprobe.d/99-nvidia-uvm-blacklist.conf";
 const LEGACY_UVM_BLACKLIST_CONTENT: &str = "blacklist nvidia_uvm\n";
-const NVIDIA_REBUILD_PENDING: &str = "/etc/genoa/migrations/nvidia-initramfs.pending";
+const NVIDIA_REBUILD_PENDING: &str = MigrationFile::NvidiaPending.path();
 
 // Rose-Hulman's Dell Pro Max 16 fleet: RTX PRO 1000 Blackwell paired with the
 // Radeon 840M / 860M iGPU. This is deliberately a pair match, rather than a
@@ -485,24 +485,22 @@ fn plan_nvidia_boot(
 }
 
 /// Only an empty regular file is a Genoa retry marker.
-fn nvidia_rebuild_pending(sys: &impl SystemProbe) -> std::io::Result<bool> {
-    check_rebuild_marker(sys, Path::new(NVIDIA_REBUILD_PENDING))
-}
-
-fn check_rebuild_marker(sys: &impl SystemProbe, path: &Path) -> std::io::Result<bool> {
-    if sys.is_regular_file(path)? {
-        match sys.read_file_to_string(path) {
-            Ok(contents) if contents.is_empty() => return Ok(true),
-            Err(error) if error.kind() != std::io::ErrorKind::InvalidData => return Err(error),
-            _ => {}
+fn nvidia_rebuild_pending(sys: &impl BootManager) -> std::io::Result<bool> {
+    match sys.read_migration(MigrationFile::NvidiaPending) {
+        Ok(None) => Ok(false),
+        Ok(Some(text)) if text.is_empty() => Ok(true),
+        Err(e)
+            if !matches!(
+                e.kind(),
+                std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput
+            ) =>
+        {
+            Err(e)
         }
-    } else if !sys.is_symlink(path) && !sys.path_exists(path) {
-        return Ok(false);
+        _ => Err(std::io::Error::other(format!(
+            "Unexpected NVIDIA rebuild marker at {NVIDIA_REBUILD_PENDING}. Leaving it untouched."
+        ))),
     }
-    Err(std::io::Error::other(format!(
-        "Unexpected NVIDIA rebuild marker at {}. Leaving it untouched.",
-        path.display()
-    )))
 }
 
 fn rebuild_nvidia_initramfs(
@@ -1155,20 +1153,26 @@ mod tests {
 
     #[test]
     fn invalid_utf8_marker_has_the_same_diagnostic_as_other_unexpected_content() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nvidia-initramfs.pending");
-        let sys = crate::live_env::LiveEnv;
-        std::fs::write(&path, "custom").unwrap();
-        let expected = check_rebuild_marker(&sys, &path).unwrap_err();
-        std::fs::write(&path, [0xff]).unwrap();
-        let error = check_rebuild_marker(&sys, &path).unwrap_err();
+        let sys = MockEnv::default();
+        sys.fs
+            .borrow_mut()
+            .insert(NVIDIA_REBUILD_PENDING.into(), "custom".into());
+        let expected = nvidia_rebuild_pending(&sys).unwrap_err();
+        sys.fs
+            .borrow_mut()
+            .binary(NVIDIA_REBUILD_PENDING.into(), vec![0xff]);
+        let error = nvidia_rebuild_pending(&sys).unwrap_err();
         assert_eq!(error.to_string(), expected.to_string());
         assert!(
             error
                 .to_string()
                 .contains("Unexpected NVIDIA rebuild marker")
         );
-        assert_eq!(std::fs::read(&path).unwrap(), [0xff]);
+        assert_eq!(
+            sys.read_file_bytes(Path::new(NVIDIA_REBUILD_PENDING))
+                .unwrap(),
+            [0xff]
+        );
     }
 
     #[test]

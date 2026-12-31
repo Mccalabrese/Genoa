@@ -309,18 +309,38 @@ pub enum Discovery {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum BootFile {
-    Crypttab,
+pub enum MigrationFile {
+    LuksPending,
+    NvidiaPending,
     InitramfsBackup,
     CmdlineBackup,
 }
-impl BootFile {
-    pub fn path(self) -> &'static str {
+impl MigrationFile {
+    pub const fn path(self) -> &'static str {
         use crate::session::*;
         match self {
-            Self::Crypttab => CRYPTTAB_PATH,
+            Self::LuksPending => "/etc/genoa/migrations/luks-initramfs.pending",
+            Self::NvidiaPending => "/etc/genoa/migrations/nvidia-initramfs.pending",
             Self::InitramfsBackup => MKINITCPIO_MIGRATION_BACKUP_PATH,
             Self::CmdlineBackup => LUKS_CMDLINE_MIGRATION_BACKUP_PATH,
+        }
+    }
+    pub fn parse(path: &str) -> IoResult<Self> {
+        [
+            Self::LuksPending,
+            Self::NvidiaPending,
+            Self::InitramfsBackup,
+            Self::CmdlineBackup,
+        ]
+        .into_iter()
+        .find(|file| file.path() == path)
+        .ok_or_else(|| std::io::ErrorKind::InvalidInput.into())
+    }
+    pub const fn limit(self) -> usize {
+        match self {
+            Self::NvidiaPending => 0,
+            Self::LuksPending => 64,
+            _ => 1024 * 1024,
         }
     }
 }
@@ -339,7 +359,7 @@ pub enum BootQuery {
     Identify(String),
     Verify(String),
     DeviceUuid(String),
-    Read(BootFile),
+    Crypttab,
 }
 
 impl BootQuery {
@@ -368,7 +388,7 @@ impl BootQuery {
                 Ok(())
             }
             DeviceUuid(id) if !crate::session::is_canonical_uuid(id) => Err(InvalidInput.into()),
-            DeviceUuid(_) | Read(_) | GrubLocations | GrubMenu | StubPath | Entries
+            DeviceUuid(_) | Crypttab | GrubLocations | GrubMenu | StubPath | Entries
             | SignerState => Ok(()),
         }
     }
@@ -381,6 +401,8 @@ pub enum Presets {
 }
 
 pub trait BootManager {
+    /// None means the worker confirmed absence under trusted ancestors.
+    fn read_migration(&self, file: MigrationFile) -> IoResult<Option<String>>;
     /// A negative bootctl discovery result is distinct from a failed probe.
     fn bootctl_probe(&self, probe: Discovery) -> IoResult<Option<String>>;
     fn boot_query(&self, query: BootQuery) -> IoResult<String>;

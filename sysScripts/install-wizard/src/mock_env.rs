@@ -320,6 +320,9 @@ impl SystemServices for MockEnv {
 }
 
 impl BootManager for MockEnv {
+    fn read_migration(&self, file: MigrationFile) -> IoResult<Option<String>> {
+        self.fs.borrow().migration(file)
+    }
     fn bootctl_probe(&self, probe: Discovery) -> IoResult<Option<String>> {
         match self.discovery.borrow().get(&probe) {
             Some(Ok(value)) => Ok(value.clone()),
@@ -332,11 +335,11 @@ impl BootManager for MockEnv {
     }
     fn boot_query(&self, query: BootQuery) -> IoResult<String> {
         query.validate()?;
-        if let BootQuery::Read(file) = query {
+        if let BootQuery::Crypttab = query {
             return self
                 .fs
                 .borrow()
-                .get(file.path())
+                .get(crate::session::CRYPTTAB_PATH)
                 .cloned()
                 .ok_or_else(|| ErrorKind::NotFound.into());
         }

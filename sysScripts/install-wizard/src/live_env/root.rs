@@ -2,6 +2,7 @@
 //! worker per operation. No sudoers exception: the worker installs executable
 //! code, so authorization to invoke it is equivalent to full root access.
 use super::command;
+use crate::root_protocol::channel::Reply;
 use crate::root_protocol::{self, Action, Failure, HELPER, Request};
 use std::fs::{File, symlink_metadata};
 use std::io::{Error, ErrorKind, Read, Result};
@@ -19,6 +20,29 @@ pub(super) fn request(action: Action, path: &Path, source: Option<File>) -> Resu
 }
 
 pub(super) fn transact(args: &[String], source: Option<File>) -> Result<bool> {
+    match exchange(args, source)? {
+        Reply::Changed(changed) => Ok(changed),
+        Reply::Contents(_) => Err(Failure::Unconfirmed(ErrorKind::InvalidData.into()).into_io()),
+    }
+}
+
+pub(super) fn migration(file: crate::traits::MigrationFile) -> Result<Option<String>> {
+    match exchange(
+        &[
+            root_protocol::VERSION.into(),
+            "migration-read".into(),
+            file.path().into(),
+        ],
+        None,
+    )? {
+        Reply::Contents(contents) if contents.as_ref().is_none_or(|s| s.len() <= file.limit()) => {
+            Ok(contents)
+        }
+        _ => Err(ErrorKind::InvalidData.into()),
+    }
+}
+
+fn exchange(args: &[String], source: Option<File>) -> Result<Reply> {
     let mut cmd = command::system("sudo");
     cmd.args(["--", HELPER])
         .args(args)

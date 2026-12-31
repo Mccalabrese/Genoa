@@ -37,6 +37,9 @@ fn image_query<'a>(directory: &'a str, name: &'a str) -> Vec<&'a str> {
 }
 
 impl BootManager for LiveEnv {
+    fn read_migration(&self, file: MigrationFile) -> Result<Option<String>> {
+        root::migration(file)
+    }
     fn bootctl_probe(&self, probe: Discovery) -> Result<Option<String>> {
         let option = match probe {
             Discovery::Installed => "is-installed",
@@ -92,7 +95,7 @@ impl BootManager for LiveEnv {
                     &format!("/dev/disk/by-partuuid/{id}"),
                 ],
             ),
-            Read(file) => read("cat", &["--", file.path()]),
+            Crypttab => read("cat", &["--", crate::session::CRYPTTAB_PATH]),
         }
     }
     fn ensure_boot_directory(&self, dir: BootDirectory<'_>) -> Result<()> {

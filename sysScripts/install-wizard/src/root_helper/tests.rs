@@ -372,3 +372,37 @@ fn failed_snapshot_sync_cleans_only_the_new_backup_before_build() {
     assert!(run().is_err());
     assert_eq!(fs::read(saved).unwrap(), b"original");
 }
+
+#[test]
+fn migration_reads_are_bounded_regular_files_under_trusted_paths() {
+    use crate::traits::MigrationFile::*;
+    let (tmp, root) = fixture();
+    assert_eq!(root.read_migration(LuksPending).unwrap(), None);
+    let dir = tmp.path().join("etc/genoa/migrations");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+    let backup = tmp.path().join(&InitramfsBackup.path()[1..]);
+    fs::write(&backup, "old hooks").unwrap();
+    fs::set_permissions(&backup, Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        root.read_migration(InitramfsBackup).unwrap().as_deref(),
+        Some("old hooks")
+    );
+    let marker = tmp.path().join(&NvidiaPending.path()[1..]);
+    fs::write(&marker, [0xff]).unwrap();
+    assert_eq!(
+        root.read_migration(NvidiaPending).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    fs::write(&marker, "").unwrap();
+    assert_eq!(
+        root.read_migration(NvidiaPending).unwrap().as_deref(),
+        Some("")
+    );
+    fs::remove_file(&marker).unwrap();
+    symlink(&backup, &marker).unwrap();
+    assert!(root.read_migration(NvidiaPending).is_err());
+    fs::set_permissions(&dir, Permissions::from_mode(0o777)).unwrap();
+    assert!(root.read_migration(LuksPending).is_err());
+    assert!(crate::traits::MigrationFile::parse("/etc/genoa/migrations/other").is_err());
+}

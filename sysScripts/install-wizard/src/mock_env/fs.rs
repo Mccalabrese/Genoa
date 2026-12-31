@@ -108,6 +108,32 @@ fn owner(path: &Path) -> u32 {
     }
 }
 impl FileSystem {
+    pub(super) fn migration(&self, file: MigrationFile) -> Result<Option<String>> {
+        let path = Path::new(file.path());
+        match self.parents(path, false) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        }
+        let Some(node) = self.nodes.get(path) else {
+            return Ok(None);
+        };
+        if !node.file() || node.nlink != 1 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if node.uid != 0 || node.mode & 0o7022 != 0 {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let bytes = node.bytes()?;
+        if bytes.len() > file.limit() {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(Some(
+            std::str::from_utf8(bytes)
+                .map_err(|_| ErrorKind::InvalidData)?
+                .into(),
+        ))
+    }
+
     fn mkdir(&mut self, path: &Path, uid: u32, mode: u32) -> Result<()> {
         let parents: Vec<_> = path
             .ancestors()

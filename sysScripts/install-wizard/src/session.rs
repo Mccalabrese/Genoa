@@ -526,13 +526,11 @@ fn has_active_crypttab_entries(
     // Archinstall correctly creates /etc/crypttab as root-only (0600). We
     // still need to inspect it before deciding that a LUKS migration is safe,
     // so use the fixed root-owned path instead of weakening its permissions.
-    let contents = sys
-        .boot_query(BootQuery::Read(BootFile::Crypttab))
-        .map_err(|error| {
-            std::io::Error::other(format!(
-                "could not inspect the root-only {CRYPTTAB_PATH} before the LUKS migration: {error}"
-            ))
-        })?;
+    let contents = sys.boot_query(BootQuery::Crypttab).map_err(|error| {
+        std::io::Error::other(format!(
+            "could not inspect the root-only {CRYPTTAB_PATH} before the LUKS migration: {error}"
+        ))
+    })?;
     Ok(contents.lines().any(|line| {
         let trimmed = line.trim();
         !trimmed.is_empty() && !trimmed.starts_with('#')
