@@ -1034,18 +1034,23 @@ fn configure_upower(
 
     for line in &mut lines {
         let normalized = line.trim_start().trim_start_matches('#').trim_start();
-        if normalized.starts_with("PercentageAction=") {
-            found_percentage = true;
-            if !line.starts_with("PercentageAction=5.0") {
-                needs_update = true;
-                *line = "PercentageAction=5.0".to_string();
+        let Some((key, _)) = normalized.split_once('=') else {
+            continue;
+        };
+        let desired = match key.trim() {
+            "PercentageAction" => {
+                found_percentage = true;
+                "PercentageAction=5.0"
             }
-        } else if normalized.starts_with("CriticalPowerAction=") {
-            found_critical = true;
-            if !line.starts_with("CriticalPowerAction=PowerOff") {
-                needs_update = true;
-                *line = "CriticalPowerAction=PowerOff".to_string();
+            "CriticalPowerAction" => {
+                found_critical = true;
+                "CriticalPowerAction=PowerOff"
             }
+            _ => continue,
+        };
+        if line.trim() != desired {
+            needs_update = true;
+            *line = desired.to_string();
         }
     }
     if !found_critical {
@@ -1460,14 +1465,36 @@ mod tests {
         );
         configure_upower(&env).unwrap();
         assert_eq!(
-            env.operations.borrow()[0],
-            Op::publish("/etc/UPower/UPower.conf", 0o644)
+            env.fs.borrow()["/etc/UPower/UPower.conf"],
+            "\nPercentageAction=5.0\nCriticalPowerAction=PowerOff"
         );
         assert_eq!(
-            env.operations.borrow()[1],
-            Op::service(ServiceAction::Restart, &["upower.service"])
+            *env.operations.borrow(),
+            [
+                Op::publish("/etc/UPower/UPower.conf", 0o644),
+                Op::service(ServiceAction::Restart, &["upower.service"]),
+            ]
         );
     }
+
+    #[test]
+    fn upower_matches_complete_keys_and_values() {
+        let env = MockEnv::default();
+        let path = "/etc/UPower/UPower.conf";
+        env.fs.borrow_mut().insert(
+            path.into(),
+            "PercentageAction=5.05\nCriticalPowerAction=PowerOffLater\nPercentageActionOther=7\n# PercentageAction = 10".into(),
+        );
+        configure_upower(&env).unwrap();
+        assert_eq!(
+            env.fs.borrow()[path],
+            "PercentageAction=5.0\nCriticalPowerAction=PowerOff\nPercentageActionOther=7\nPercentageAction=5.0"
+        );
+        env.operations.borrow_mut().clear();
+        configure_upower(&env).unwrap();
+        assert!(env.operations.borrow().is_empty());
+    }
+
     #[test]
     fn test_configure_upower_without_update() {
         let env = MockEnv::default();
