@@ -1,31 +1,53 @@
-//! One abstract Unix socket per invocation. sudo owns stdin forwarding and
+//! One private Unix socket per invocation. sudo owns stdin forwarding and
 //! may write arbitrary diagnostics to the terminal. Only the authenticated
 //! socket carries the start authorization and the bounded final response.
 use super::{Failure, Outcome, VERSION};
 use rustix::net::sockopt::socket_peercred;
 use serde_json::{Value, json};
 use std::io::{Error, ErrorKind, Read, Result, Write};
-use std::os::linux::net::SocketAddrExt;
-use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::time::Duration;
 
 const LIMIT: u64 = 16384;
 const START: u8 = 1;
 
-fn address(pid: u32, nonce: &str) -> Result<SocketAddr> {
-    if nonce.len() != 32 || !nonce.bytes().all(|c| c.is_ascii_hexdigit()) {
+// Keep the pathname short and independent of TMPDIR. The worker accepts
+// only a random leaf under /tmp, never a caller-selected socket path.
+fn private_dir() -> Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix("genoa-root-")
+        .rand_bytes(32)
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+}
+
+fn address(leaf: &str, uid: u32) -> Result<PathBuf> {
+    if !leaf
+        .strip_prefix("genoa-root-")
+        .is_some_and(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_alphanumeric()))
+    {
         return Err(ErrorKind::InvalidInput.into());
     }
-    SocketAddr::from_abstract_name(format!("genoa-root-{pid}-{nonce}"))
+    let dir = std::path::Path::new("/tmp").join(leaf);
+    let meta = dir.symlink_metadata()?;
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o7777 != 0o700 {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    Ok(dir.join("reply"))
 }
 
 pub fn invoke(cmd: &mut Command) -> Outcome {
-    let mut random = [0; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
-    let nonce = format!("{:032x}", u128::from_ne_bytes(random));
+    let dir = private_dir()?;
+    let nonce = dir
+        .path()
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| Error::from(ErrorKind::InvalidData))?;
     let pid = std::process::id();
-    let listener = UnixListener::bind_addr(&address(pid, &nonce)?)?;
+    let listener = UnixListener::bind(address(nonce, rustix::process::geteuid().as_raw())?)?;
     listener.set_nonblocking(true)?;
     let mut child = cmd.arg(pid.to_string()).arg(nonce).spawn()?;
     let result = accept(&listener, &mut child).and_then(authorize);
@@ -89,7 +111,7 @@ pub fn serve(args: &[String], run: impl FnOnce(&[String]) -> Outcome) -> Result<
 }
 
 fn connect(pid: u32, nonce: &str, uid: u32) -> Result<UnixStream> {
-    let socket = UnixStream::connect_addr(&address(pid, nonce)?)?;
+    let socket = UnixStream::connect(address(nonce, uid)?)?;
     check_caller(&socket, pid, uid)?;
     Ok(socket)
 }
@@ -122,7 +144,27 @@ fn encode(result: &Outcome) -> Vec<u8> {
         Err(Failure::Unconfirmed(e)) => ("unconfirmed", e),
     };
     let message: String = e.to_string().chars().take(2048).collect();
-    json!({"v":2,"phase":phase,"errno":e.raw_os_error(),"kind":format!("{:?}",e.kind()),"message":message}).to_string().into_bytes()
+    use ErrorKind::*;
+    let kind = match e.kind() {
+        InvalidInput => "InvalidInput",
+        InvalidData => "InvalidData",
+        NotFound => "NotFound",
+        PermissionDenied => "PermissionDenied",
+        AlreadyExists => "AlreadyExists",
+        NotADirectory => "NotADirectory",
+        IsADirectory => "IsADirectory",
+        UnexpectedEof => "UnexpectedEof",
+        WriteZero => "WriteZero",
+        Interrupted => "Interrupted",
+        StorageFull => "StorageFull",
+        ReadOnlyFilesystem => "ReadOnlyFilesystem",
+        BrokenPipe => "BrokenPipe",
+        TimedOut => "TimedOut",
+        _ => "Other",
+    };
+    json!({"v":2,"phase":phase,"errno":e.raw_os_error(),"kind":kind,"message":message})
+        .to_string()
+        .into_bytes()
 }
 
 fn decode(bytes: &[u8]) -> Result<Outcome> {
@@ -157,8 +199,12 @@ fn decode(bytes: &[u8]) -> Result<Outcome> {
             "UnexpectedEof" => UnexpectedEof,
             "WriteZero" => WriteZero,
             "Interrupted" => Interrupted,
-            "Other" => Other,
-            _ => return Err(invalid.into()),
+            "StorageFull" => StorageFull,
+            "ReadOnlyFilesystem" => ReadOnlyFilesystem,
+            "BrokenPipe" => BrokenPipe,
+            "TimedOut" => TimedOut,
+            // Unknown kinds degrade the category, never the commit phase.
+            _ => Other,
         }
     } else {
         let errno = i32::try_from(v["errno"].as_i64().ok_or(invalid)?).map_err(|_| invalid)?;
@@ -183,6 +229,10 @@ mod tests {
             ErrorKind::PermissionDenied,
             ErrorKind::InvalidInput,
             ErrorKind::NotFound,
+            ErrorKind::StorageFull,
+            ErrorKind::TimedOut,
+            ErrorKind::ReadOnlyFilesystem,
+            ErrorKind::BrokenPipe,
         ] {
             let (caller, worker) = UnixStream::pair().unwrap();
             let task = std::thread::spawn(move || {
@@ -241,18 +291,50 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires permission to bind an abstract AF_UNIX listener"]
-    fn abstract_socket_authenticates_the_listener_before_start() {
+    fn private_address_checks_ownership_permissions_and_spelling() {
+        let dir = private_dir().unwrap();
+        let leaf = dir.path().file_name().unwrap().to_str().unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        assert_eq!(address(leaf, uid).unwrap(), dir.path().join("reply"));
+        assert!(address(leaf, uid.wrapping_add(1)).is_err());
+        assert!(address("../other", uid).is_err());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(address(leaf, uid).is_err());
+    }
+
+    #[test]
+    fn unknown_kinds_preserve_the_phase_but_unknown_phases_are_ambiguous() {
+        for phase in ["rejected", "committed", "unknown"] {
+            let frame =
+                json!({"v":2,"phase":phase,"errno":null,"kind":"FutureKind","message":"test"})
+                    .to_string();
+            let decoded = decode(frame.as_bytes());
+            if phase == "unknown" {
+                assert!(decoded.is_err());
+                continue;
+            }
+            let failure = decoded.unwrap().unwrap_err();
+            assert_eq!(
+                matches!(failure, Failure::Committed(_)),
+                phase == "committed"
+            );
+            assert_eq!(failure.into_io().kind(), ErrorKind::Other);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires permission to create an AF_UNIX listener"]
+    fn private_socket_authenticates_the_listener_before_start() {
         let pid = std::process::id();
         let uid = rustix::process::geteuid().as_raw();
         assert!(matches!(
             invoke(&mut Command::new("/usr/bin/false")),
             Err(Failure::Rejected(_))
         ));
-        let nonce = "1234567890abcdef1234567890abcdef";
-        let listener = UnixListener::bind_addr(&address(pid, nonce).unwrap()).unwrap();
+        let dir = private_dir().unwrap();
+        let nonce = dir.path().file_name().unwrap().to_str().unwrap();
+        let listener = UnixListener::bind(address(nonce, uid).unwrap()).unwrap();
         assert!(connect(pid, nonce, uid.wrapping_add(1)).is_err());
-        drop(listener.accept().unwrap());
         let worker = connect(pid, nonce, uid).unwrap();
         let (caller, _) = listener.accept().unwrap();
         let task = std::thread::spawn(move || respond(worker, || Ok(true)));
