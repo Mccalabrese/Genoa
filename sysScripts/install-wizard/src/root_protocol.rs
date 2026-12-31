@@ -15,7 +15,7 @@ const MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub enum Action {
     Ensure,
     Remove,
-    Unlink,
+    Tlp,
     Publish(u32),
 }
 
@@ -41,12 +41,13 @@ impl Action {
                     | "/etc/genoa/migrations/luks-initramfs.pending"
             ) | (
                 Remove,
-                "/etc/modprobe.d/99-nvidia-uvm-blacklist.conf"
+                crate::traits::TLP_PENDING
+                    | "/etc/modprobe.d/99-nvidia-uvm-blacklist.conf"
                     | "/etc/pacman.d/hooks/99-genoa-sign-uki.hook"
                     | "/etc/systemd/system/cloudflared-dns.service"
                     | "/usr/share/wayland-sessions/gnome-classic.desktop"
                     | "/usr/share/wayland-sessions/gnome-classic-wayland.desktop"
-            ) | (Unlink, "/etc/tlp.conf")
+            ) | (Tlp, "/etc/tlp.conf")
                 | (
                     Publish(0o755),
                     "/usr/libexec/genoa/cf-toggle-helper"
@@ -106,7 +107,7 @@ pub struct Request<'a> {
 impl<'a> Request<'a> {
     pub fn new(action: Action, path: &'a Path, len: u64) -> Result<Self> {
         action.authorize(path)?;
-        if len > MAX_BYTES || (len != 0 && !matches!(action, Action::Publish(_))) {
+        if len > MAX_BYTES || (len != 0 && !matches!(action, Action::Publish(_) | Action::Tlp)) {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
                 "Invalid root payload size",
@@ -118,7 +119,7 @@ impl<'a> Request<'a> {
         let op = match self.action {
             Action::Ensure => "ensure".into(),
             Action::Remove => "remove".into(),
-            Action::Unlink => "unlink".into(),
+            Action::Tlp => "tlp".into(),
             Action::Publish(bits) => format!("{bits:o}"),
         };
         [
@@ -138,7 +139,7 @@ impl<'a> Request<'a> {
         let action = match op.as_str() {
             "ensure" => Action::Ensure,
             "remove" => Action::Remove,
-            "unlink" => Action::Unlink,
+            "tlp" => Action::Tlp,
             mode => Action::Publish(root_mode(mode)?),
         };
         Self::new(
@@ -255,7 +256,7 @@ mod tests {
         args.push("/tmp/input".into());
         assert!(Request::parse(&args).is_err());
         assert!(Request::parse(&args[..3]).is_err());
-        assert!(Request::new(Action::Unlink, Path::new("/etc/tlp.conf"), 1).is_err());
+        assert!(Request::new(Action::Tlp, Path::new("/etc/pacman.conf"), 1).is_err());
     }
 
     #[test]

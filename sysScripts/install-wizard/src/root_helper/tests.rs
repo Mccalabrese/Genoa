@@ -69,7 +69,7 @@ fn reject_untrusted_ancestors_even_when_leaf_is_absent() {
 }
 
 #[test]
-fn link_retirement_cannot_remove_a_file_and_regular_removal_cannot_follow_links() {
+fn only_tlp_can_replace_a_legacy_link_and_retries_until_activation() {
     let (tmp, root) = fixture();
     let service = "etc/systemd/system/cloudflared-dns.service";
     let path = tmp.path().join(service);
@@ -80,18 +80,28 @@ fn link_retirement_cannot_remove_a_file_and_regular_removal_cannot_follow_links(
         0,
     )
     .unwrap();
-    let unlink = Request::new(Action::Unlink, Path::new("/etc/tlp.conf"), 0).unwrap();
+    let config = Path::new("/etc/tlp.conf");
+    let stage = Request::new(Action::Tlp, config, 3).unwrap();
+    let publish = Request::new(Action::Publish(0o644), config, 3).unwrap();
     let tlp = tmp.path().join("etc/tlp.conf");
     fs::write(&tlp, "untouched").unwrap();
     symlink(&tlp, &path).unwrap();
     let run = |req| root.execute(req, std::io::empty(), File::sync_all);
     assert!(run(&remove).is_err());
-    assert!(run(&unlink).is_err());
     assert_eq!(fs::read(&tlp).unwrap(), b"untouched");
     fs::remove_file(&path).unwrap();
     fs::rename(&tlp, &path).unwrap();
     symlink(&path, &tlp).unwrap();
-    assert!(run(&unlink).unwrap());
+    let write = |req| root.execute(req, &b"new"[..], File::sync_all);
+    assert!(write(&publish).is_err());
+    assert!(run(&stage).is_err());
+    assert!(tlp.is_symlink());
+    assert!(write(&stage).unwrap());
+    assert_eq!(fs::read(&tlp).unwrap(), b"new");
+    assert!(write(&stage).unwrap());
+    let clear = Request::new(Action::Remove, Path::new(crate::traits::TLP_PENDING), 0).unwrap();
+    assert!(run(&clear).unwrap());
+    assert!(!write(&stage).unwrap());
     assert_eq!(fs::read(&path).unwrap(), b"untouched");
     assert!(run(&remove).unwrap());
     assert!(!run(&remove).unwrap());

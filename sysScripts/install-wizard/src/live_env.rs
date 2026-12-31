@@ -272,12 +272,7 @@ impl RootFiles for LiveEnv {
         content: &str,
         mode: &str,
     ) -> std::io::Result<bool> {
-        let action = Action::Publish(root_mode(mode)?);
-        action.authorize(dest)?;
-        let mut temp = tempfile::tempfile()?;
-        temp.write_all(content.as_bytes())?;
-        temp.rewind()?;
-        root::request(action, dest, Some(temp))
+        publish_text(Action::Publish(root_mode(mode)?), dest, content)
     }
     fn install_file_to_root(&self, source: &Path, dest: &Path, mode: &str) -> std::io::Result<()> {
         let action = Action::Publish(root_mode(mode)?);
@@ -290,9 +285,17 @@ impl RootFiles for LiveEnv {
     fn remove_root_regular_file(&self, path: &Path) -> std::io::Result<bool> {
         root::request(Action::Remove, path, None)
     }
-    fn remove_root_symlink(&self, path: &Path) -> std::io::Result<bool> {
-        root::request(Action::Unlink, path, None)
+    fn stage_tlp_config(&self, content: &str) -> std::io::Result<bool> {
+        publish_text(Action::Tlp, Path::new("/etc/tlp.conf"), content)
     }
+}
+
+fn publish_text(action: Action, dest: &Path, content: &str) -> std::io::Result<bool> {
+    action.authorize(dest)?;
+    let mut temp = tempfile::tempfile()?;
+    temp.write_all(content.as_bytes())?;
+    temp.rewind()?;
+    root::request(action, dest, Some(temp))
 }
 
 fn private_dir(path: &Path) -> std::io::Result<File> {

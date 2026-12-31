@@ -755,28 +755,17 @@ fn configure_logind(sys: &(impl SystemProbe + RootFiles)) -> Result<(), std::io:
     Ok(())
 }
 
-/// First, we check if TLP is currently a depreciated symlink on the users system. If so, we delete the symlink.
-/// Next, on all computers we copy tlp.conf from ~/genoa/tlp.conf to /etc/tlp.conf and start/restart the tlp service.
-/// This is needed to enable battery optimizations on laptops.
+/// Leave the previous config intact until the replacement is ready.
 pub fn configure_tlp(
     sys: &(impl SystemProbe + RootFiles + SystemServices),
     repo_root: &Path,
 ) -> Result<(), std::io::Error> {
     println!("    🔧 Configuring TLP (Power Management)...");
-    let tlp_conf_src = repo_root.join("tlp.conf");
-    let tlp_conf_dest = Path::new("/etc/tlp.conf");
-    if sys.is_symlink(tlp_conf_dest) {
-        println!("   ⚠️  Detected deprecated TLP symlink. Removing...");
-        sys.remove_root_symlink(tlp_conf_dest)?;
-    }
-    let modified = sys.install_string_to_root_file(
-        tlp_conf_dest,
-        &sys.read_file_to_string(&tlp_conf_src)?,
-        "644",
-    )?;
-    if modified {
-        let _ = sys.service(ServiceAction::Enable, &["tlp.service"]);
+    let content = sys.read_file_to_string(&repo_root.join("tlp.conf"))?;
+    if sys.stage_tlp_config(&content)? {
+        sys.service(ServiceAction::Enable, &["tlp.service"])?;
         sys.service(ServiceAction::Restart, &["tlp.service"])?;
+        sys.remove_root_regular_file(Path::new(TLP_PENDING))?;
     }
     Ok(())
 }
@@ -2030,52 +2019,68 @@ server_names = ['cloudflare']
             .borrow_mut()
             .insert("/etc/tlp.conf".to_string(), "old config".to_string());
         configure_tlp(&env, std::path::Path::new("/repo-root")).unwrap();
-        assert!(
-            env.operations
-                .borrow()
-                .contains(&Op::publish("/etc/tlp.conf", 0o644))
-        );
         assert_eq!(
-            *env.operations.borrow().last().unwrap(),
-            Op::service(ServiceAction::Restart, &["tlp.service"])
+            *env.operations.borrow(),
+            [
+                Op::publish("/etc/tlp.conf", 0o644),
+                Op::service(ServiceAction::Enable, &["tlp.service"]),
+                Op::service(ServiceAction::Restart, &["tlp.service"]),
+                Op::RemoveRootFile(TLP_PENDING.into()),
+            ]
         );
-        let binding = env.fs.borrow();
-        let updated = binding.get("/etc/tlp.conf").unwrap();
-        assert_eq!(updated, "new config");
+        assert_eq!(env.fs.borrow()["/etc/tlp.conf"], "new config");
     }
 
     #[test]
-    fn test_configure_tlp_symlink_cleanup() {
+    fn tlp_failures_preserve_legacy_link_and_target() {
         let env = MockEnv::default();
+        let run = || configure_tlp(&env, Path::new("/repo-root"));
+        let path = Path::new("/etc/tlp.conf");
         env.fs
             .borrow_mut()
-            .insert("/repo-root/tlp.conf".to_string(), "new config".to_string());
-        env.fs.borrow_mut().insert(
-            "mock_symlink_target".to_string(),
-            "legacy link target contents".to_string(),
-        );
-        env.fs.borrow_mut().link(
-            "/etc/tlp.conf".to_string(),
-            "mock_symlink_target".to_string(),
-        );
+            .insert("/repo-root/legacy".into(), "old".into());
+        env.fs
+            .borrow_mut()
+            .link("/etc/tlp.conf".into(), "/repo-root/legacy".into());
+        assert!(run().is_err());
+        assert!(env.is_symlink(path));
+        env.fs
+            .borrow_mut()
+            .insert("/repo-root/tlp.conf".into(), "new".into());
+        env.fail_next(Op::publish(path, 0o644));
+        assert!(run().is_err());
+        assert!(env.is_symlink(path));
+        run().unwrap();
+        assert!(!env.is_symlink(path));
+        assert_eq!(env.fs.borrow()["/etc/tlp.conf"], "new");
+        assert_eq!(env.fs.borrow()["/repo-root/legacy"], "old");
+    }
 
-        configure_tlp(&env, std::path::Path::new("/repo-root")).unwrap();
-        assert!(
-            env.operations
-                .borrow()
-                .contains(&Op::publish("/etc/tlp.conf", 0o644))
-        );
-        assert_eq!(
-            env.operations.borrow()[0],
-            Op::RemoveRootSymlink("/etc/tlp.conf".into())
-        );
-        assert_eq!(
-            *env.operations.borrow().last().unwrap(),
-            Op::service(ServiceAction::Restart, &["tlp.service"])
-        );
-        let binding = env.fs.borrow();
-        let updated = binding.get("/etc/tlp.conf").unwrap();
-        assert_eq!(updated, "new config");
+    #[test]
+    fn tlp_retries_failed_activation_without_rewriting_the_config() {
+        for action in [ServiceAction::Enable, ServiceAction::Restart] {
+            let env = MockEnv::default();
+            let run = || configure_tlp(&env, Path::new("/repo-root"));
+            env.fs
+                .borrow_mut()
+                .insert("/repo-root/tlp.conf".into(), "new".into());
+            env.fail_next(Op::service(action, &["tlp.service"]));
+            assert!(run().is_err());
+            assert!(env.fs.borrow().get(TLP_PENDING).is_some());
+            env.operations.borrow_mut().clear();
+            run().unwrap();
+            assert_eq!(
+                *env.operations.borrow(),
+                [
+                    Op::service(ServiceAction::Enable, &["tlp.service"]),
+                    Op::service(ServiceAction::Restart, &["tlp.service"]),
+                    Op::RemoveRootFile(TLP_PENDING.into()),
+                ]
+            );
+            env.operations.borrow_mut().clear();
+            run().unwrap();
+            assert!(env.operations.borrow().is_empty());
+        }
     }
 
     #[test]

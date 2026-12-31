@@ -130,10 +130,6 @@ fn invalid_root_requests(sys: &impl RootFiles) {
             sys.remove_root_regular_file(path).unwrap_err().kind(),
             ErrorKind::InvalidInput
         );
-        assert_eq!(
-            sys.remove_root_symlink(path).unwrap_err().kind(),
-            ErrorKind::InvalidInput
-        );
     }
     for mode in ["777", "4755", "0644", ""] {
         let dest = Path::new("/missing/mode-test");
@@ -555,9 +551,7 @@ fn root_removal_checks_ancestors_before_reporting_absence() {
         ErrorKind::PermissionDenied
     );
     assert_eq!(
-        env.remove_root_symlink(Path::new("/etc/tlp.conf"))
-            .unwrap_err()
-            .kind(),
+        env.stage_tlp_config("new").unwrap_err().kind(),
         ErrorKind::PermissionDenied
     );
     env.fs

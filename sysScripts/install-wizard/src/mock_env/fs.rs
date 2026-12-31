@@ -662,10 +662,10 @@ impl MockEnv {
         fs.nodes.insert(dest, node);
         Ok(Some(parent.into()))
     }
-    fn publish(&self, dest: &Path, kind: Kind, mode: u32) -> Result<bool> {
+    fn publish(&self, dest: &Path, kind: Kind, action: Action) -> Result<bool> {
         let mut fs = self.fs.borrow_mut();
         Request::new(
-            Action::Publish(mode),
+            action,
             dest,
             match &kind {
                 Kind::Binary(b) => b.len(),
@@ -674,20 +674,46 @@ impl MockEnv {
             } as u64,
         )?;
         fs.parents(dest, false)?;
-        let wanted = Node::new(kind, 0, mode);
-        if let Some(node) = fs.nodes.get(dest) {
-            if !node.file() || node.nlink != 1 {
+        let mode = match action {
+            Action::Publish(mode) => mode,
+            Action::Tlp => 0o644,
+            _ => return Err(ErrorKind::InvalidInput.into()),
+        };
+        let mut pending = false;
+        if action == Action::Tlp
+            && let Some(marker) = fs.nodes.get(Path::new(TLP_PENDING))
+        {
+            if !marker.file() || marker.nlink != 1 {
                 return Err(ErrorKind::InvalidInput.into());
             }
-            if node.uid == 0
+            if marker.uid != 0
+                || marker.gid != 0
+                || marker.mode != 0o600
+                || !marker.bytes()?.is_empty()
+            {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            pending = true;
+        }
+        let wanted = Node::new(kind, 0, mode);
+        if let Some(node) = fs.nodes.get(dest) {
+            let legacy = action == Action::Tlp && matches!(node.kind, Kind::Symlink(_));
+            if !(legacy || node.file()) || node.nlink != 1 {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            if !legacy
+                && node.uid == 0
                 && node.gid == 0
                 && node.mode == mode
                 && node.bytes()? == wanted.bytes()?
             {
-                return Ok(false);
+                return Ok(pending);
             }
         }
         self.record(Operation::publish(dest, mode))?;
+        if action == Action::Tlp && !pending {
+            fs.private_text(TLP_PENDING, "");
+        }
         fs.nodes.insert(dest.into(), wanted);
         if let Some((_, failure)) = self
             .after_publish
@@ -700,26 +726,20 @@ impl MockEnv {
     }
 }
 impl RootFiles for MockEnv {
-    fn remove_root_symlink(&self, path: &Path) -> Result<bool> {
-        Action::Unlink.authorize(path)?;
-        let mut fs = self.fs.borrow_mut();
-        match fs.parents(path, false) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-            result => result?,
-        }
-        let Some(n) = fs.nodes.get(path) else {
-            return Ok(false);
-        };
-        if !matches!(n.kind, Kind::Symlink(_)) {
-            return Err(ErrorKind::InvalidInput.into());
-        }
-        self.record(Operation::RemoveRootSymlink(path.into()))?;
-        fs.nodes.remove(path);
-        Ok(true)
+    fn stage_tlp_config(&self, content: &str) -> Result<bool> {
+        self.publish(
+            Path::new("/etc/tlp.conf"),
+            Kind::Text(content.into()),
+            Action::Tlp,
+        )
     }
 
     fn install_string_to_root_file(&self, dest: &Path, content: &str, mode: &str) -> Result<bool> {
-        self.publish(dest, Kind::Text(content.into()), root_mode(mode)?)
+        self.publish(
+            dest,
+            Kind::Text(content.into()),
+            Action::Publish(root_mode(mode)?),
+        )
     }
     fn install_file_to_root(&self, source: &Path, dest: &Path, mode: &str) -> Result<()> {
         Action::Publish(root_mode(mode)?).authorize(dest)?;
@@ -730,7 +750,8 @@ impl RootFiles for MockEnv {
             Ok(s) => Kind::Text(s),
             Err(e) => Kind::Binary(e.into_bytes()),
         };
-        self.publish(dest, kind, root_mode(mode)?).map(drop)
+        self.publish(dest, kind, Action::Publish(root_mode(mode)?))
+            .map(drop)
     }
     fn create_root_dir_all(&self, path: &Path) -> Result<()> {
         Action::Ensure.authorize(path)?;

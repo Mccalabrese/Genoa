@@ -265,10 +265,14 @@ pub trait PackageManager {
     fn dependency_satisfied(&self, dependency: &str) -> IoResult<bool>;
 }
 
+pub const TLP_PENDING: &str = "/etc/.genoa-tlp-restart.pending";
+
 /// Root-controlled parents and checked entry types. Boot partitions have
 /// separate ownership and mount rules handled by BootManager.
 pub trait RootFiles {
-    fn remove_root_symlink(&self, path: &Path) -> IoResult<bool>;
+    /// Atomically retire a legacy link or publish a regular config. True
+    /// means activation is still pending, even after a previous failed run.
+    fn stage_tlp_config(&self, content: &str) -> IoResult<bool>;
     fn install_string_to_root_file(
         &self,
         dest_path: &Path,

@@ -23,7 +23,6 @@ pub enum Operation {
     },
     CreateRootDirectory(std::path::PathBuf),
     RemoveRootFile(std::path::PathBuf),
-    RemoveRootSymlink(std::path::PathBuf),
     RebuildAll,
     RebuildLts,
     SetLtsDefault,

@@ -233,7 +233,7 @@ impl Root {
                     sync_dir(&dir)?;
                     child
                 }
-                Err(Errno::NOENT) if matches!(req.action, Action::Remove | Action::Unlink) => {
+                Err(Errno::NOENT) if req.action == Action::Remove => {
                     return Ok(None);
                 }
                 Err(e) => return Err(e.into()),
@@ -270,13 +270,19 @@ impl Root {
             .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
         let old = inspect(&dir, name, req.action)?;
         match req.action {
-            Action::Publish(mode) => {
+            Action::Publish(_) | Action::Tlp => {
+                let mode = if let Action::Publish(mode) = req.action {
+                    mode
+                } else {
+                    0o644
+                };
                 let mut bytes = Vec::new();
                 source.take(req.len + 1).read_to_end(&mut bytes)?;
                 if bytes.len() as u64 != req.len {
                     return Err(Error::other("Root payload length mismatch").into());
                 }
                 if let Some(m) = &old
+                    && m.is_file()
                     && self.matches(m, mode)
                     && m.len() == req.len
                 {
@@ -293,12 +299,20 @@ impl Root {
                     if root_protocol::same_bytes(bytes.as_slice(), &file)? {
                         check_snapshot(Some(m), Some(&file.metadata()?))?;
                         check_snapshot(Some(m), inspect(&dir, name, req.action)?.as_ref())?;
-                        return Ok(false);
+                        return if req.action == Action::Tlp {
+                            Ok(self.tlp_pending(&dir, false)?)
+                        } else {
+                            Ok(false)
+                        };
                     }
+                }
+                if req.action == Action::Tlp {
+                    // Record the need to activate before replacing the old entry.
+                    self.tlp_pending(&dir, true)?;
                 }
                 self.publish(&dir, name, mode, &bytes, old.as_ref())?;
             }
-            Action::Remove | Action::Unlink => {
+            Action::Remove => {
                 if old.is_none() {
                     return Ok(false);
                 }
@@ -308,6 +322,23 @@ impl Root {
         }
         sync_dir(&dir).map_err(Failure::Committed)?;
         Ok(true)
+    }
+
+    fn tlp_pending(&self, etc: &File, create: bool) -> Result<bool> {
+        let name = Path::new(crate::traits::TLP_PENDING)
+            .file_name()
+            .ok_or(ErrorKind::InvalidInput)?;
+        if let Some(meta) = regular_entry(etc, name)? {
+            if !self.matches(&meta, 0o600) || meta.len() != 0 {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            return Ok(true);
+        }
+        if create {
+            self.publish(etc, name, 0o600, &[], None)?;
+            etc.sync_all()?;
+        }
+        Ok(create)
     }
 
     fn publish(
@@ -350,7 +381,12 @@ fn staged_replace(
         if !m.is_file() || m.nlink() != 1 || m.len() != len {
             return Err(Error::other("Incomplete root stage"));
         }
-        let current = regular_entry(dir, name)?;
+        let current = if old.is_some_and(Metadata::is_symlink) {
+            // Only the fixed TLP destination admits a legacy symlink snapshot.
+            inspect(dir, name, Action::Tlp)?
+        } else {
+            regular_entry(dir, name)?
+        };
         check_snapshot(Some(&m), regular_entry(dir, OsStr::new(&stage))?.as_ref())?;
         check_snapshot(old, current.as_ref())?;
         if old.is_some() {
@@ -409,7 +445,7 @@ fn inspect(dir: &File, name: &OsStr, action: Action) -> Result<Option<Metadata>>
     };
     let m = file.metadata()?;
     let accepted = match action {
-        Action::Unlink => m.is_symlink(),
+        Action::Tlp => (m.is_symlink() || m.is_file()) && m.nlink() == 1,
         Action::Remove => m.is_file(),
         Action::Publish(_) => m.is_file() && m.nlink() == 1,
         Action::Ensure => false,
