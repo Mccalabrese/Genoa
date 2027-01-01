@@ -799,9 +799,8 @@ fn main() {
         }
     }
 
-    match configure_tlp(&live_sys, &repo_root) {
-        Ok(()) => println!("   ✅ TLP power management ready."),
-        Err(e) => eprintln!("   ❌ Failed to configure TLP power management: {}", e),
+    if let Err(e) = configure_tlp(&live_sys, &repo_root) {
+        eprintln!("   ❌ Failed to configure TLP power management: {e}");
     }
 
     let update_only_mode = has_existing_install && !refresh_mode;

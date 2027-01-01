@@ -755,18 +755,39 @@ fn configure_logind(sys: &(impl SystemProbe + RootFiles)) -> Result<(), std::io:
     Ok(())
 }
 
+const TLP_LOAD_STATE: &[&str] = &["show", "--property=LoadState", "--value", "tlp.service"];
+
 /// Leave the previous config intact until the replacement is ready.
 pub fn configure_tlp(
-    sys: &(impl SystemProbe + RootFiles + SystemServices),
+    sys: &(impl SystemProbe + PackageManager + UserCommands + RootFiles + SystemServices),
     repo_root: &Path,
 ) -> Result<(), std::io::Error> {
-    println!("    🔧 Configuring TLP (Power Management)...");
+    if !sys.is_package_installed("tlp")? {
+        println!("   Skipping TLP because the package is not installed.");
+        return Ok(());
+    }
+    // A disabled unit can be enabled. Respect masks and leave any pending
+    // activation untouched until the unit is available again.
+    let state = sys.command_output("systemctl", TLP_LOAD_STATE)?;
+    match state.trim() {
+        "loaded" => {}
+        "masked" | "not-found" => {
+            println!("   Skipping TLP because tlp.service is {}.", state.trim());
+            return Ok(());
+        }
+        other => {
+            return Err(std::io::Error::other(format!(
+                "Unexpected tlp.service load state: {other}"
+            )));
+        }
+    }
     let content = sys.read_file_to_string(&repo_root.join("tlp.conf"))?;
     if sys.stage_tlp_config(&content)? {
         sys.service(ServiceAction::Enable, &["tlp.service"])?;
         sys.service(ServiceAction::Restart, &["tlp.service"])?;
         sys.remove_root_regular_file(Path::new(TLP_PENDING))?;
     }
+    println!("   ✅ TLP power management ready.");
     Ok(())
 }
 
@@ -2009,9 +2030,43 @@ server_names = ['cloudflare']
             "/etc/greetd/genoa-sessions".into()
         )));
     }
+
+    fn tlp_env(state: &str) -> MockEnv {
+        let mut env = MockEnv::default();
+        env.installed_packages.insert("tlp".into());
+        env.mock_output("systemctl", TLP_LOAD_STATE, state);
+        env
+    }
+
+    #[test]
+    fn tlp_skips_absent_package_and_unavailable_units_before_staging() {
+        for env in [MockEnv::default(), tlp_env("masked"), tlp_env("not-found")] {
+            env.fs
+                .borrow_mut()
+                .insert("/etc/tlp.conf".into(), "custom".into());
+            configure_tlp(&env, Path::new("/repo-root")).unwrap();
+            assert!(env.operations.borrow().is_empty());
+            assert_eq!(env.fs.borrow()["/etc/tlp.conf"], "custom");
+            assert!(env.fs.borrow().get(TLP_PENDING).is_none());
+        }
+    }
+
+    #[test]
+    fn tlp_probe_errors_are_reported_before_staging() {
+        let mut failed = MockEnv::default();
+        failed.failed_package_queries.insert("tlp".into());
+        for env in [failed, tlp_env("error")] {
+            env.fs
+                .borrow_mut()
+                .insert("/repo-root/tlp.conf".into(), "new".into());
+            assert!(configure_tlp(&env, Path::new("/repo-root")).is_err());
+            assert!(env.operations.borrow().is_empty());
+        }
+    }
+
     #[test]
     fn test_configure_tlp() {
-        let env = MockEnv::default();
+        let env = tlp_env("loaded");
         env.fs
             .borrow_mut()
             .insert("/repo-root/tlp.conf".to_string(), "new config".to_string());
@@ -2033,7 +2088,7 @@ server_names = ['cloudflare']
 
     #[test]
     fn tlp_failures_preserve_legacy_link_and_target() {
-        let env = MockEnv::default();
+        let env = tlp_env("loaded");
         let run = || configure_tlp(&env, Path::new("/repo-root"));
         let path = Path::new("/etc/tlp.conf");
         env.fs
@@ -2059,7 +2114,7 @@ server_names = ['cloudflare']
     #[test]
     fn tlp_retries_failed_activation_without_rewriting_the_config() {
         for action in [ServiceAction::Enable, ServiceAction::Restart] {
-            let env = MockEnv::default();
+            let env = tlp_env("loaded");
             let run = || configure_tlp(&env, Path::new("/repo-root"));
             env.fs
                 .borrow_mut()
@@ -2068,6 +2123,11 @@ server_names = ['cloudflare']
             assert!(run().is_err());
             assert!(env.fs.borrow().get(TLP_PENDING).is_some());
             env.operations.borrow_mut().clear();
+            env.mock_output("systemctl", TLP_LOAD_STATE, "masked");
+            run().unwrap();
+            assert!(env.operations.borrow().is_empty());
+            assert!(env.fs.borrow().get(TLP_PENDING).is_some());
+            env.mock_output("systemctl", TLP_LOAD_STATE, "loaded");
             run().unwrap();
             assert_eq!(
                 *env.operations.borrow(),

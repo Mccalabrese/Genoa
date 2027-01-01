@@ -200,6 +200,7 @@ pub(crate) fn validate_user_command(cmd: &str, args: &[&str]) -> IoResult<()> {
             ["--user", "daemon-reload"]
                 | ["--user", "enable", "--now", "battery-daemon.service"]
                 | ["is-enabled", "--quiet", _]
+                | ["show", "--property=LoadState", "--value", "tlp.service"]
         ),
         "mkinitcpio" => matches!(args, ["-H", _]),
         _ => {
