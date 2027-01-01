@@ -891,7 +891,7 @@ pub fn enforce_session_order(
         let _ = sys.install_string_to_root_file(custom_path, &new_content, "644")?;
     }
     if found_session {
-        configure_greetd(sys)?;
+        configure_greetd(sys, repo_root)?;
     } else {
         println!("   ⚠️  No supported session files were found. Skipping Greetd configuration.");
     }
@@ -899,20 +899,45 @@ pub fn enforce_session_order(
 }
 
 /// Configures Greetd with a custom tuigreet session and disables other DMs.
-fn configure_greetd(sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
+fn configure_greetd(sys: &impl CmdExecutor, repo_root: &Path) -> Result<(), std::io::Error> {
     println!("    🔧 Configuring Greetd...");
     let greetd_path = Path::new("/etc/greetd/config.toml");
     let greetd_config = r#"
 [terminal]
 vt = 1
 [default_session]
-command = "tuigreet --time --remember --sessions /etc/greetd/genoa-sessions"
+command = "tuigreet --time --remember --remember-user-session --asterisks --asterisks-char '•' --greeting 'Welcome to Genoa' --theme 'container=blue;border=yellow;title=yellow;text=gray;greet=gray;prompt=cyan;time=cyan;action=cyan;button=yellow;input=white' --sessions /etc/greetd/genoa-sessions"
 user = "greeter"
 "#;
     let existing_content = sys.read_file_to_string(greetd_path).unwrap_or_default();
     if existing_content.trim() != greetd_config.trim() {
         sys.install_string_to_root_file(greetd_path, greetd_config, "644")?;
     }
+    //Install console palette (root-owned 0644)
+    let palette_body = sys.read_file_to_string(&repo_root.join("console-palette"))?;
+    let etc_dir = Path::new("/etc/genoa");
+    if !sys.path_is_dir(etc_dir) {
+        sys.create_root_dir_all(etc_dir)?;
+    }
+    let palette_dest = etc_dir.join("console-palette");
+    sys.install_string_to_root_file(&palette_dest, &palette_body, "644")?;
+
+    //install the systemd drop-in for greetd
+    let dropin_dir = Path::new("/etc/systemd/system/greetd.service.d");
+    if !sys.path_is_dir(dropin_dir) {
+        sys.create_root_dir_all(dropin_dir)?;
+    }
+    let dropin_path = dropin_dir.join("50-genoa-palette.conf");
+    let dropin_content = r#"[Unit]
+After=systemd-vconsole-setup.service
+
+[Service]
+ExecStartPre=-/usr/bin/setvtrgb -C /dev/tty0 /etc/genoa/console-palette
+"#;
+    if sys.install_string_to_root_file(&dropin_path, dropin_content, "644")? {
+        sys.run_cmd("sudo", &["systemctl", "daemon-reload"])?;
+    }
+
     // These display managers are mutually exclusive with Greetd and are commonly not installed.
     // Suppress their expected "unit not found" output while retaining the cleanup attempt.
     println!("   🧹 Checking for legacy display managers...");
@@ -1937,10 +1962,22 @@ server_names = ['cloudflare']
     #[test]
     fn test_config_greetd_happy_path() {
         let env = MockEnv::default();
+        let repo_root = Path::new("/repo");
+        env.mock_files
+            .borrow_mut()
+            .insert("/repo/console-palette".to_string(), "0,0,0\n".to_string());
+        env.mock_files.borrow_mut().insert(
+            "/etc/genoa/console-palette".to_string(),
+            "0,0,0\n".to_string(),
+        );
+        env.mock_files.borrow_mut().insert(
+            "/etc/systemd/system/greetd.service.d/50-genoa-palette.conf".to_string(),
+            "[Unit]\nAfter=systemd-vconsole-setup.service\n\n[Service]\nExecStartPre=-/usr/bin/setvtrgb -C /dev/tty0 /etc/genoa/console-palette\n".to_string(),
+        );
         env.mock_files.borrow_mut().insert(
             "/etc/greetd/config.toml".to_string(),
-            "[terminal]\nvt = 1\n[default_session]\ncommand = \"tuigreet --time --remember --sessions /etc/greetd/genoa-sessions\"\nuser = \"greeter\"".to_string());
-        let result = configure_greetd(&env);
+            "[terminal]\nvt = 1\n[default_session]\ncommand = \"tuigreet --time --remember --remember-user-session --asterisks --asterisks-char '•' --greeting 'Welcome to Genoa' --theme 'container=blue;border=yellow;title=yellow;text=gray;greet=gray;prompt=cyan;time=cyan;action=cyan;button=yellow;input=white' --sessions /etc/greetd/genoa-sessions\"\nuser = \"greeter\"".to_string());
+        let result = configure_greetd(&env, repo_root);
         let log = env.cmd_log.borrow();
         assert!(result.is_ok());
         assert_eq!(
@@ -1971,17 +2008,21 @@ server_names = ['cloudflare']
     #[test]
     fn test_config_greetd_update_path() {
         let env = MockEnv::default();
+        let repo_root = Path::new("/repo");
+        env.mock_files
+            .borrow_mut()
+            .insert("/repo/console-palette".to_string(), "0,0,0\n".to_string());
         env.mock_files.borrow_mut().insert(
             "/etc/greetd/config.toml".to_string(),
             "other data".to_string(),
         );
-        let result = configure_greetd(&env);
+        let result = configure_greetd(&env, repo_root);
         let log = env.cmd_log.borrow();
         assert!(result.is_ok());
         assert_eq!(
             log.len(),
-            3,
-            "Expected 3 commands to execute and modifications to be performed"
+            6,
+            "Expected 6 commands to execute and modifications to be performed"
         );
         assert!(
             log[0].0 == "sudo"
@@ -1993,7 +2034,26 @@ server_names = ['cloudflare']
         );
         assert!(
             log[1].0 == "sudo"
-                && log[1].1.starts_with(&[
+                && log[1]
+                    .1
+                    .ends_with(&["/etc/genoa/console-palette".to_string()])
+        );
+        assert!(
+            log[2].0 == "sudo"
+                && log[2].1.ends_with(&[
+                    "/etc/systemd/system/greetd.service.d/50-genoa-palette.conf".to_string()
+                ])
+        );
+        assert_eq!(
+            log[3],
+            (
+                "sudo".to_string(),
+                vec!["systemctl".to_string(), "daemon-reload".to_string()]
+            )
+        );
+        assert!(
+            log[4].0 == "sudo"
+                && log[4].1.starts_with(&[
                     "systemctl".to_string(),
                     "disable".to_string(),
                     "gdm".to_string(),
@@ -2002,8 +2062,8 @@ server_names = ['cloudflare']
                 ])
         );
         assert!(
-            log[2].0 == "sudo"
-                && log[2].1.starts_with(&[
+            log[5].0 == "sudo"
+                && log[5].1.starts_with(&[
                     "systemctl".to_string(),
                     "enable".to_string(),
                     "--force".to_string(),
@@ -2012,7 +2072,18 @@ server_names = ['cloudflare']
         );
         let binding = env.mock_files.borrow();
         let updated = binding.get("/etc/greetd/config.toml").unwrap();
+        assert!(updated.contains("--theme"));
         assert!(updated.contains("/etc/greetd/genoa-sessions"));
+        assert_eq!(
+            binding.get("/etc/genoa/console-palette").unwrap(),
+            "0,0,0\n"
+        );
+        assert!(
+            binding
+                .get("/etc/systemd/system/greetd.service.d/50-genoa-palette.conf")
+                .unwrap()
+                .contains("setvtrgb")
+        );
     }
     #[test]
     fn test_config_system_env_setup() {
@@ -2386,6 +2457,19 @@ server_names = ['cloudflare']
     fn test_enforce_session_order() {
         let env = MockEnv::default();
         env.mock_files.borrow_mut().insert(
+            "/repo-root/console-palette".to_string(),
+            "0,0,0\n".to_string(),
+        );
+        env.mock_files.borrow_mut().insert(
+            "/etc/systemd/system/greetd.service.d/50-genoa-palette.conf".to_string(),
+            "[Unit]\nAfter=systemd-vconsole-setup.service\n\n[Service]\nExecStartPre=-/usr/bin/setvtrgb -C /dev/tty0 /etc/genoa/console-palette\n".to_string(),
+        );
+        env.mock_files.borrow_mut().insert(
+            "/etc/greetd/config.toml".to_string(),
+            "[terminal]\nvt = 1\n[default_session]\ncommand = \"tuigreet --time --remember --remember-user-session --asterisks --asterisks-char '•' --greeting 'Welcome to Genoa' --theme 'container=blue;border=yellow;title=yellow;text=gray;greet=gray;prompt=cyan;time=cyan;action=cyan;button=yellow;input=white' --sessions /etc/greetd/genoa-sessions\"\nuser = \"greeter\""
+                .to_string(),
+        );
+        env.mock_files.borrow_mut().insert(
             "/usr/share/wayland-sessions/10-niri.desktop".to_string(),
             "Name=Niri\nExec=/usr/bin/niri\n".to_string(),
         );
@@ -2449,6 +2533,23 @@ server_names = ['cloudflare']
     fn test_enforce_session_order_no_changes_still_configures_greetd() {
         let env = MockEnv::default();
         env.mock_files.borrow_mut().insert(
+            "/repo-root/console-palette".to_string(),
+            "0,0,0\n".to_string(),
+        );
+        env.mock_files.borrow_mut().insert(
+            "/etc/genoa/console-palette".to_string(),
+            "0,0,0\n".to_string(),
+        );
+        env.mock_files.borrow_mut().insert(
+            "/etc/systemd/system/greetd.service.d/50-genoa-palette.conf".to_string(),
+            "[Unit]\nAfter=systemd-vconsole-setup.service\n\n[Service]\nExecStartPre=-/usr/bin/setvtrgb -C /dev/tty0 /etc/genoa/console-palette\n".to_string(),
+        );
+        env.mock_files.borrow_mut().insert(
+            "/etc/greetd/config.toml".to_string(),
+            "[terminal]\nvt = 1\n[default_session]\ncommand = \"tuigreet --time --remember --remember-user-session --asterisks --asterisks-char '•' --greeting 'Welcome to Genoa' --theme 'container=blue;border=yellow;title=yellow;text=gray;greet=gray;prompt=cyan;time=cyan;action=cyan;button=yellow;input=white' --sessions /etc/greetd/genoa-sessions\"\nuser = \"greeter\""
+                .to_string(),
+        );
+        env.mock_files.borrow_mut().insert(
             "/usr/share/wayland-sessions/10-niri.desktop".to_string(),
             "Name=Niri\nExec=/usr/bin/niri\n".to_string(),
         );
@@ -2464,11 +2565,6 @@ server_names = ['cloudflare']
         env.mock_files.borrow_mut().insert(
             "/etc/greetd/genoa-sessions/20-sway.desktop".to_string(),
             "Name=2. Sway (Battery)\nExec=/usr/local/bin/sway-hybrid".to_string(),
-        );
-        env.mock_files.borrow_mut().insert(
-            "/etc/greetd/config.toml".to_string(),
-            "[terminal]\nvt = 1\n[default_session]\ncommand = \"tuigreet --time --remember --sessions /etc/greetd/genoa-sessions\"\nuser = \"greeter\""
-                .to_string(),
         );
 
         let result = enforce_session_order(&env, true, std::path::Path::new("/repo-root"));
@@ -2622,6 +2718,11 @@ server_names = ['cloudflare']
     #[test]
     fn test_enforce_session_order_missing_sessions_skips_greetd() {
         let env = MockEnv::default();
+        env.mock_files.borrow_mut().insert(
+            "/repo-root/console-palette".to_string(),
+            "0,0,0\n".to_string(),
+        );
+
         let result = enforce_session_order(&env, false, std::path::Path::new("/repo-root"));
         assert!(result.is_ok());
 
@@ -2646,6 +2747,11 @@ server_names = ['cloudflare']
     #[test]
     fn test_enforce_session_order_non_nvidia_exec_lines() {
         let env = MockEnv::default();
+        env.mock_files.borrow_mut().insert(
+            "/repo-root/console-palette".to_string(),
+            "0,0,0\n".to_string(),
+        );
+
         env.mock_files.borrow_mut().insert(
             "/usr/share/wayland-sessions/10-niri.desktop".to_string(),
             "Name=Niri\nExec=/usr/bin/niri\n".to_string(),
