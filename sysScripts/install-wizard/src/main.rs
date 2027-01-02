@@ -15,11 +15,11 @@
 //! 5. **Safety:** Implements "Fail Fast" logic—if a critical step fails, the installer halts immediately.
 
 use colored::*;
-use std::fs;
-use std::io::Write;
-use std::path::Path;
-use std::process::{Command, Stdio};
 
+use std::path::Path;
+
+#[cfg(test)]
+mod contracts;
 mod graphics;
 mod helpers;
 mod kernel;
@@ -27,6 +27,8 @@ mod kernel_cmdline;
 mod live_env;
 #[cfg(test)]
 mod mock_env;
+mod root_helper;
+mod root_protocol;
 mod session;
 mod traits;
 mod update;
@@ -49,7 +51,7 @@ use crate::session::{
     configure_dns, configure_printing_services, configure_quiet_boot, configure_system,
     configure_tlp, enforce_session_order, migrate_mkinitcpio_to_systemd_initramfs,
 };
-use crate::traits::CmdExecutor;
+use crate::traits::*;
 use crate::update::{
     get_ignored_packages, install_clepsydre_package, install_pacman_packages,
     optimize_pacman_config,
@@ -65,12 +67,6 @@ use crate::user::{
 // Hardware Specific: AMD
 const AMD_PACKAGES: &[&str] = &["vulkan-radeon", "libva-mesa-driver", "xf86-video-amdgpu"];
 
-// The installer reaches sudo after running several helpers. Restrict command
-// lookup at process entry so none of those helpers—or sudo itself—can be
-// shadowed by an executable in a user-writable PATH directory.
-const TRUSTED_SYSTEM_PATH: &str = "/usr/bin:/bin";
-const SYSTEM_RUSTUP: &str = "/usr/bin/rustup";
-const SYSTEMD_INHIBIT: &str = "/usr/bin/systemd-inhibit";
 const IDLE_INHIBITED_ARGUMENT: &str = "--genoa-idle-inhibited";
 const CF_TOGGLE_HELPER_SOURCE: &str =
     "sysScripts/cloudflare-toggle/target/release/cf-toggle-helper";
@@ -115,23 +111,18 @@ const IDLE_SERVICE_UNITS: &[(&str, &str)] = &[
         include_str!("../../idle-manager/genoa-sway-idle.service"),
     ),
 ];
-fn restrict_command_path() {
-    // SAFETY: called by main before any threads or child processes exist; see
-    // Rust 2024's environment-mutation safety requirement.
-    unsafe { std::env::set_var("PATH", TRUSTED_SYSTEM_PATH) };
-}
 
-fn update_suspend_protection_enabled(home: &Path) -> bool {
+fn update_suspend_protection_enabled(sys: &impl SystemProbe, home: &Path) -> bool {
     let path = home.join(".config/genoa/idle.toml");
-    let Ok(contents) = fs::read_to_string(path) else {
+    let Ok(contents) = sys.read_file_to_string(&path) else {
         return true;
     };
     let Ok(document) = contents.parse::<toml_edit::DocumentMut>() else {
         return true;
     };
-    let profile = if std::env::var_os("SWAYSOCK").is_some() {
+    let profile = if sys.get_env_var("SWAYSOCK").is_some() {
         Some("sway")
-    } else if std::env::var_os("NIRI_SOCKET").is_some() {
+    } else if sys.get_env_var("NIRI_SOCKET").is_some() {
         Some("niri")
     } else {
         None
@@ -157,35 +148,22 @@ fn suspend_protection_enabled(document: &toml_edit::DocumentMut, profile: Option
         .unwrap_or(legacy_value)
 }
 
-fn run_with_suspend_protection(home: &Path, arguments: &[String]) -> Option<i32> {
+fn run_with_suspend_protection(
+    sys: &(impl SystemProbe + UserCommands),
+    home: &Path,
+    arguments: &[String],
+) -> Option<i32> {
     if arguments
         .iter()
         .any(|argument| argument == IDLE_INHIBITED_ARGUMENT)
-        || !update_suspend_protection_enabled(home)
+        || !update_suspend_protection_enabled(sys, home)
     {
         return None;
     }
-    let executable = match std::env::current_exe() {
-        Ok(executable) => executable,
-        Err(error) => {
-            eprintln!("   ⚠️  Could not enable suspend protection: {error}");
-            return None;
-        }
-    };
-    let mut command = Command::new(SYSTEMD_INHIBIT);
-    command.args([
-        "--what=sleep",
-        "--mode=block",
-        "--who=Genoa",
-        "--why=Genoa is updating the system",
-        "--",
-    ]);
-    command
-        .arg(executable)
-        .args(arguments.iter().skip(1))
-        .arg(IDLE_INHIBITED_ARGUMENT);
-    match command.status() {
-        Ok(status) => Some(status.code().unwrap_or(1)),
+    let mut args = arguments.iter().skip(1).cloned().collect::<Vec<_>>();
+    args.push(IDLE_INHIBITED_ARGUMENT.into());
+    match sys.inhibit_sleep(&args) {
+        Ok(code) => Some(code),
         Err(error) => {
             eprintln!("   ⚠️  Could not enable suspend protection: {error}");
             None
@@ -197,7 +175,7 @@ fn run_with_suspend_protection(home: &Path, arguments: &[String]) -> Option<i32>
 /// user-writable Cargo bin directory, then ties pkexec to that path and its
 /// single permitted argument.
 fn install_cloudflare_toggle_helper(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + RootFiles),
     repo_root: &Path,
 ) -> Result<(), std::io::Error> {
     let source = repo_root.join(CF_TOGGLE_HELPER_SOURCE);
@@ -221,7 +199,10 @@ fn install_cloudflare_toggle_helper(
 /// Installs the experimental locker at a fixed, root-owned path.  Every
 /// desktop integration invokes this exact path so a user-writable Cargo bin
 /// directory can never decide what locks the session.
-fn install_genoa_lock(sys: &impl CmdExecutor, repo_root: &Path) -> Result<(), std::io::Error> {
+fn install_genoa_lock(
+    sys: &(impl SystemProbe + RootFiles),
+    repo_root: &Path,
+) -> Result<(), std::io::Error> {
     let source = repo_root.join(GENOA_LOCK_SOURCE);
     let idle_suspend_source = repo_root.join(GENOA_IDLE_SUSPEND_SOURCE);
     let helper_source = repo_root.join(GENOA_LOCK_PAM_HELPER_SOURCE);
@@ -266,54 +247,59 @@ fn install_genoa_lock(sys: &impl CmdExecutor, repo_root: &Path) -> Result<(), st
 
 /// Deploys the compositor-specific idle units. Startup configuration selects
 /// exactly one unit and imports that compositor's Wayland socket first.
-fn setup_idle_services(home: &Path, sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
+fn setup_idle_services(
+    home: &Path,
+    sys: &(impl SystemProbe + UserConfig + UserCommands),
+) -> Result<(), std::io::Error> {
     let systemd_user_dir = home.join(".config/systemd/user");
     sys.create_dir_all(&systemd_user_dir)?;
 
-    let mut changed = false;
-    for (name, contents) in IDLE_SERVICE_UNITS {
+    let mut updates = Vec::new();
+    for &(name, contents) in IDLE_SERVICE_UNITS {
         let destination = systemd_user_dir.join(name);
         match sys.read_file_to_string(&destination) {
-            Ok(existing) if existing == *contents => {}
+            Ok(existing) if existing == contents => continue,
             Ok(existing) if is_recognized_legacy_idle_service(name, &existing) => {
                 println!(
                     "   🔄 Adopting Genoa's previous {} service definition.",
                     name
                 );
-                let destination = destination
-                    .to_str()
-                    .ok_or_else(|| std::io::Error::other("idle service path is not valid UTF-8"))?;
-                sys.write_string_to_file(destination, contents)?;
-                changed = true;
             }
             Ok(existing) if !existing.contains(MANAGED_IDLE_SERVICE_MARKER) => {
                 eprintln!(
                     "   ⚠️  {} was changed outside Genoa; leaving it untouched.",
                     destination.display()
                 );
+                continue;
             }
-            Ok(_) => {
-                let destination = destination
-                    .to_str()
-                    .ok_or_else(|| std::io::Error::other("idle service path is not valid UTF-8"))?;
-                sys.write_string_to_file(destination, contents)?;
-                changed = true;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let destination = destination
-                    .to_str()
-                    .ok_or_else(|| std::io::Error::other("idle service path is not valid UTF-8"))?;
-                sys.write_string_to_file(destination, contents)?;
-                changed = true;
-            }
-            Err(error) => return Err(error),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
+        updates.push((destination, contents));
     }
+    publish_user_units(sys, updates)
+}
 
-    if changed {
-        sys.run_cmd("systemctl", &["--user", "daemon-reload"])?;
+// A committed unit needs a reload even if its directory sync or a later
+// publication fails. A retry may see identical contents and skip the write.
+fn publish_user_units<'a>(
+    sys: &(impl UserConfig + UserCommands),
+    updates: impl IntoIterator<Item = (std::path::PathBuf, &'a str)>,
+) -> std::io::Result<()> {
+    let mut changed = false;
+    let result = updates.into_iter().try_for_each(|(path, contents)| {
+        let result = sys.publish_user_file(&path, contents);
+        changed |= !matches!(result, Err(PublishError::BeforeCommit(_)));
+        result
+    });
+    if changed && let Err(error) = sys.run_cmd("systemctl", &["--user", "daemon-reload"]) {
+        if result.is_ok() {
+            return Err(error);
+        }
+        eprintln!("Could not reload updated user services: {error}");
     }
-    Ok(())
+    result.map_err(Into::into)
 }
 
 fn is_recognized_legacy_idle_service(name: &str, contents: &str) -> bool {
@@ -335,7 +321,10 @@ fn is_recognized_legacy_idle_service(name: &str, contents: &str) -> bool {
 /// and every managed active configuration has been migrated.  A custom config
 /// that still invokes gtklock leaves the old package in place rather than
 /// risking a machine without a working screen lock.
-fn retire_gtklock(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::io::Error> {
+fn retire_gtklock(
+    sys: &(impl SystemProbe + UserConfig + PackageManager),
+    home: &Path,
+) -> Result<(), std::io::Error> {
     if !migrate_gtklock_lock_commands(sys, home)? {
         eprintln!(
             "   ⚠️  Gtklock is still referenced by a custom active config; leaving it installed."
@@ -343,15 +332,14 @@ fn retire_gtklock(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::io::Er
         return Ok(());
     }
 
-    let installed: Vec<&str> = RETIRED_GTKLOCK_PACKAGES
-        .iter()
-        .copied()
-        .filter(|package| sys.is_package_installed(package))
-        .collect();
+    let mut installed = Vec::new();
+    for &package in RETIRED_GTKLOCK_PACKAGES {
+        if sys.is_package_installed(package)? {
+            installed.push(package)
+        }
+    }
     if !installed.is_empty() {
-        let mut args = vec!["pacman", "-R", "--noconfirm"];
-        args.extend(installed);
-        sys.run_cmd("sudo", &args)?;
+        sys.packages(PackageAction::Remove, &installed)?;
     }
 
     remove_retired_gtklock_config(sys, home)?;
@@ -368,54 +356,46 @@ struct RunOptions {
 /// On the first legacy refresh, the just-built updater can create its isolated
 /// signed-release keyring in the same terminal. Release-owned refreshes and
 /// ordinary installs intentionally never invoke this compatibility handoff.
-fn offer_signed_release_migration(home: &Path, repo_root: &Path, options: &RunOptions) {
+fn offer_signed_release_migration(
+    sys: &(impl SystemProbe + UserCommands),
+    home: &Path,
+    repo_root: &Path,
+    options: &RunOptions,
+) {
     if !options.refresh_mode || options.release_root {
         return;
     }
-    if !repo_root
-        .join("sysScripts/updater/assets/genoa-pubkey.asc")
-        .is_file()
-    {
-        return;
-    }
-
+    let key = repo_root.join("sysScripts/updater/assets/genoa-pubkey.asc");
     let updater = home.join(".cargo/bin/updater");
-    if !updater.is_file() {
+    if !sys.is_regular_file(&key).unwrap_or(false)
+        || !sys.is_regular_file(&updater).unwrap_or(false)
+    {
         return;
     }
-
     println!("\n🔐 Completing the signed-release updater migration...");
-    match Command::new(&updater)
-        .arg("--initialize-release-trust")
-        .status()
+    if let Some(program) = updater.to_str()
+        && let Err(error) = sys.run_cmd(program, &["--initialize-release-trust"])
     {
-        Ok(status) if status.success() => {}
-        Ok(status) => eprintln!(
-            "   ⚠️  Signed-release verification was not initialized ({status}). You can retry from the next system update."
-        ),
-        Err(error) => eprintln!(
-            "   ⚠️  Could not start the rebuilt updater: {error}. You can retry from the next system update."
-        ),
+        eprintln!("   ⚠️  Signed-release verification was not initialized: {error}");
     }
 }
 
 /// Generates the user-owned compositor fragments before any config starts
 /// including them. This is intentionally unprivileged: a modified settings
 /// binary can only affect the invoking user's configuration, never root state.
-fn render_managed_compositor_config(home: &Path) -> Result<(), String> {
+fn render_managed_compositor_config(
+    sys: &(impl SystemProbe + UserCommands),
+    home: &Path,
+) -> Result<(), String> {
     let settings = home.join(".cargo/bin/genoa-settings");
-    if !settings.is_file() {
+    if !sys.is_regular_file(&settings).map_err(|e| e.to_string())? {
         return Err(format!("{} is not installed", settings.display()));
     }
-    let status = Command::new(&settings)
-        .arg("--render-managed-config")
-        .status()
-        .map_err(|error| format!("could not start {}: {error}", settings.display()))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("genoa-settings exited with {status}"))
-    }
+    sys.run_cmd(
+        settings.to_str().ok_or("Invalid settings path")?,
+        &["--render-managed-config"],
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn parse_run_options(args: &[String]) -> RunOptions {
@@ -436,18 +416,12 @@ fn parse_run_options(args: &[String]) -> RunOptions {
 // ---------- Main Execution ------_-------
 
 fn main() {
-    restrict_command_path();
-    let home = dirs::home_dir().unwrap_or_else(|| {
-        eprintln!(
-            "{}",
-            "❌ Critical Error: Could not determine home directory.".red()
-        );
-        std::process::exit(1);
-    });
-    let live_sys = LiveEnv;
-    // 🚨 PREVENT FATAL ROOT EXECUTION 🚨
-    // If run with sudo, home_dir() points to /root, which breaks dotfiles and cargo paths.
-    if std::env::var("USER").unwrap_or_default() == "root" || std::env::var("SUDO_USER").is_ok() {
+    if let Some(code) = root_helper::dispatch() {
+        std::process::exit(code);
+    }
+    // Check process credentials before resolving per-user paths. Keep the
+    // sudo-session guard even when sudo selected a non-root account.
+    if rustix::process::geteuid().is_root() || std::env::var_os("SUDO_USER").is_some() {
         eprintln!(
             "{}",
             "❌ CRITICAL ERROR: Do not run this script as root or with sudo!"
@@ -458,9 +432,20 @@ fn main() {
         eprintln!("The script is designed to safely elevate privileges internally when needed.");
         std::process::exit(1);
     }
+
+    let home = dirs::home_dir()
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| {
+            eprintln!(
+                "{}",
+                "❌ Critical Error: Could not determine home directory.".red()
+            );
+            std::process::exit(1);
+        });
+    let live_sys = LiveEnv;
     // 0. Parse Arguments
     let args: Vec<String> = std::env::args().collect();
-    if let Some(exit_code) = run_with_suspend_protection(&home, &args) {
+    if let Some(exit_code) = run_with_suspend_protection(&live_sys, &home, &args) {
         std::process::exit(exit_code);
     }
     let run_options = parse_run_options(&args);
@@ -470,13 +455,14 @@ fn main() {
         std::process::exit(1);
     }
 
-    let previous_repo_root = read_repo_root_from_config(&home);
-    let has_existing_install = home.join(".config/rust-dotfiles/config.toml").exists();
+    let previous_repo_root = read_repo_root_from_config(&live_sys, &home);
+    let has_existing_install =
+        live_sys.path_exists(&home.join(".config/rust-dotfiles/config.toml"));
     if !run_options.release_root {
-        migrate_legacy_users(&home);
+        migrate_legacy_users(&live_sys, &home);
     }
 
-    let repo_root = resolve_repo_root(&home).unwrap_or_else(|e| {
+    let repo_root = resolve_repo_root(&live_sys, &home).unwrap_or_else(|e| {
         eprintln!("❌ Error determining repository root: {}", e);
         std::process::exit(1);
     });
@@ -485,13 +471,16 @@ fn main() {
     // sudo is available to write that policy safely.
     let mut kernel_flavor = read_kernel_flavor(&live_sys).unwrap_or(KernelFlavor::Mainline);
 
+    if let Err(e) = live_sys.authenticate() {
+        eprintln!("❌ Sudo required: {e}");
+        std::process::exit(1);
+    }
+    if let Err(e) = live_sys.prepare_root_helper() {
+        eprintln!("❌ Cannot prepare the root file helper: {e}");
+        std::process::exit(1);
+    }
     if refresh_mode {
         println!("{}", "🔄 Running in CONFIG REFRESH MODE".magenta().bold());
-        let status = Command::new("sudo").arg("-v").status().unwrap();
-        if !status.success() {
-            eprintln!("{}", "❌ Sudo required.".red());
-            std::process::exit(1);
-        }
         if let Err(e) = migrate_mkinitcpio_to_systemd_initramfs(&live_sys) {
             eprintln!("   ❌ Failed to migrate the initramfs configuration: {}", e);
             std::process::exit(1);
@@ -506,14 +495,6 @@ fn main() {
                 .green()
                 .bold()
         );
-
-        let status = Command::new("sudo")
-            .arg("-v")
-            .status()
-            .expect("Failed to sudo");
-        if !status.success() {
-            std::process::exit(1);
-        }
 
         if let Err(e) = migrate_mkinitcpio_to_systemd_initramfs(&live_sys) {
             eprintln!("   ❌ Failed to migrate the initramfs configuration: {}", e);
@@ -547,7 +528,7 @@ fn main() {
         // GPU Drivers Checkpoint & Exit Logic
         let state_file = home.join(".cache/rust_installer_drivers_done");
 
-        if state_file.exists() {
+        if live_sys.path_exists(&state_file) {
             println!(
                 "\n{}",
                 "✅ Drivers already installed (Checkpoint found). Skipping to prevent crash."
@@ -615,15 +596,23 @@ fn main() {
                 std::process::exit(1);
             }
 
-            let is_gui =
-                std::env::var("WAYLAND_DISPLAY").is_ok() || std::env::var("DISPLAY").is_ok();
+            let is_gui = live_sys.get_env_var("WAYLAND_DISPLAY").is_some()
+                || live_sys.get_env_var("DISPLAY").is_some();
 
             if is_gui && manage_boot {
                 println!("\n{}", "⚠️  GRAPHICS DRIVERS INSTALLED".yellow().bold());
                 println!("We must reboot to load the new kernel modules safely.");
 
-                if let Ok(mut file) = fs::File::create(&state_file) {
-                    writeln!(file, "Drivers installed successfully.").unwrap();
+                if let Err(error) = live_sys
+                    .create_dir_all(&home.join(".cache"))
+                    .and_then(|()| {
+                        live_sys
+                            .create_user_file(&state_file, "Drivers installed successfully.\n")
+                            .map_err(Into::into)
+                    })
+                {
+                    eprintln!("Could not save the graphics checkpoint: {error}");
+                    std::process::exit(1);
                 }
 
                 println!(
@@ -637,7 +626,7 @@ fn main() {
                     .prompt()
                     .unwrap_or(true);
                 if should_reboot {
-                    let _ = Command::new("sudo").arg("reboot").status();
+                    let _ = live_sys.reboot();
                 }
                 std::process::exit(0);
             }
@@ -645,7 +634,7 @@ fn main() {
 
         // A second installer pass skips the graphics checkpoint, but it still
         // needs to rebuild and select the LTS image prepared above.
-        if state_file.exists()
+        if live_sys.path_exists(&state_file)
             && let Some(uki) = &lts_uki
             && let Err(e) = finalize_lts_uki(&live_sys, uki)
         {
@@ -657,9 +646,7 @@ fn main() {
         }
 
         println!("\n{}", "🦀 Setting up Rust (rustup)...".blue().bold());
-        let _ = Command::new(SYSTEM_RUSTUP)
-            .args(["default", "stable"])
-            .status();
+        let _ = live_sys.run_cmd_ignore_err("rustup", &["default", "stable"]);
     }
 
     // ==========================================
@@ -671,7 +658,7 @@ fn main() {
     // depend on Yay.
     if run_options.sync_packages {
         println!("\n{}", "📦 Syncing Standard Packages...".blue().bold());
-        let mut common_pkgs = match load_effective_packages(&repo_root, &home) {
+        let mut common_pkgs = match load_effective_packages(&live_sys, &repo_root, &home) {
             Ok(pkgs) => pkgs,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 println!("   ⚠️  Release package list not found. Skipping package installation.");
@@ -728,14 +715,10 @@ fn main() {
     // 2. Re-compile Rust Apps (Ensures updates to your tools are applied)
     println!("\n{}", "🦀 Syncing Custom Rust Apps...".blue().bold());
     // GUARANTEE Rust toolchain is loaded and set to stable (fixes GUI launcher bug)
-    let _ = Command::new(SYSTEM_RUSTUP)
-        .args(["default", "stable"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let _ = live_sys.run_cmd_silently_ignore_err("rustup", &["default", "stable"]);
 
     // Install the sidebar's packaged EDS dependency before compiling the app.
-    if let Err(e) = install_clepsydre_package(&live_sys, &home) {
+    if let Err(e) = install_clepsydre_package(&live_sys) {
         eprintln!(
             "   ❌ Failed to install the clepsydre dependency required by sidebar: {}",
             e
@@ -743,7 +726,7 @@ fn main() {
         std::process::exit(1);
     }
 
-    if let Err(e) = remove_retired_tool_sources(&repo_root) {
+    if let Err(e) = remove_retired_tool_sources(&live_sys, &repo_root) {
         eprintln!("   ❌ Failed to remove retired tool sources: {}", e);
         std::process::exit(1);
     }
@@ -767,13 +750,14 @@ fn main() {
     };
     if custom_apps_built {
         let mut helpers_installed = helper_installed;
-        let managed_compositor_config_ready = match render_managed_compositor_config(&home) {
-            Ok(()) => true,
-            Err(error) => {
-                eprintln!("   ⚠️  Failed to render managed compositor config: {error}");
-                false
-            }
-        };
+        let managed_compositor_config_ready =
+            match render_managed_compositor_config(&live_sys, &home) {
+                Ok(()) => true,
+                Err(error) => {
+                    eprintln!("   ⚠️  Failed to render managed compositor config: {error}");
+                    false
+                }
+            };
         let mut idle_protection_ready = false;
         match install_genoa_lock(&live_sys, &repo_root) {
             Ok(()) => {
@@ -809,15 +793,14 @@ fn main() {
                 );
             }
         }
-        offer_signed_release_migration(&home, &repo_root, &run_options);
+        offer_signed_release_migration(&live_sys, &home, &repo_root, &run_options);
         if helpers_installed {
             println!("   ✅ Custom Rust apps ready.");
         }
     }
 
-    match configure_tlp(&live_sys, &repo_root) {
-        Ok(()) => println!("   ✅ TLP power management ready."),
-        Err(e) => eprintln!("   ❌ Failed to configure TLP power management: {}", e),
+    if let Err(e) = configure_tlp(&live_sys, &repo_root) {
+        eprintln!("   ❌ Failed to configure TLP power management: {e}");
     }
 
     let update_only_mode = has_existing_install && !refresh_mode;
@@ -888,8 +871,13 @@ fn main() {
                     "\n{}",
                     "🔧 Repairing managed symlink targets...".blue().bold()
                 );
-                repair_repo_symlink_targets(&home, previous_repo_root.as_deref(), &repo_root);
-                if let Err(e) = write_repo_root(&repo_root) {
+                repair_repo_symlink_targets(
+                    &live_sys,
+                    &home,
+                    previous_repo_root.as_deref(),
+                    &repo_root,
+                );
+                if let Err(e) = write_repo_root(&live_sys, &home, &repo_root) {
                     eprintln!("   ⚠️ Failed to write repository root to config: {}", e);
                 }
             }
@@ -924,7 +912,7 @@ fn main() {
             if let Err(e) = setup_secrets_and_geoclue(&live_sys, &home) {
                 eprintln!("   ⚠️ Failed to set up secrets and geoclue: {}", e);
             }
-            if let Err(e) = write_repo_root(&repo_root) {
+            if let Err(e) = write_repo_root(&live_sys, &home, &repo_root) {
                 eprintln!("   ⚠️ Failed to write repository root to config: {}", e);
             }
             finalize_setup(&live_sys, &home); // Neovim/Tmux plugins
@@ -949,8 +937,13 @@ fn main() {
                 "\n{}",
                 "🔧 Repairing managed symlink targets...".blue().bold()
             );
-            repair_repo_symlink_targets(&home, previous_repo_root.as_deref(), &repo_root);
-            if let Err(e) = write_repo_root(&repo_root) {
+            repair_repo_symlink_targets(
+                &live_sys,
+                &home,
+                previous_repo_root.as_deref(),
+                &repo_root,
+            );
+            if let Err(e) = write_repo_root(&live_sys, &home, &repo_root) {
                 eprintln!("   ⚠️ Failed to write repository root to config: {}", e);
             }
         }
@@ -974,7 +967,7 @@ fn main() {
 /// the driver checkpoint safely.
 fn configure_detected_nvidia(
     kernel_flavor: KernelFlavor,
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserCommands + PackageManager + RootFiles + SystemServices + BootManager),
 ) -> Result<bool, std::io::Error> {
     let GpuVendor::Nvidia(arch) = detect_gpu(sys) else {
         return Ok(false);
@@ -994,33 +987,27 @@ fn configure_detected_nvidia(
     Ok(true)
 }
 
-// Installs the battery life warning and exectes systemctl poweroff to protect battery
-/// Installs the battery life warning and exectes systemctl poweroff to protect battery
-fn setup_battery_daemon(home: &Path, sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
-    println!("   🔋 Configuring Battery Safety Daemon...");
-
+/// Install the user battery warning service and configure UPower shutdown.
+fn setup_battery_daemon(
+    home: &Path,
+    sys: &(impl SystemProbe + UserConfig + UserCommands + RootFiles + SystemServices),
+) -> Result<(), std::io::Error> {
     configure_upower(sys)?;
 
     let systemd_user_dir = home.join(".config/systemd/user");
     let service_dest = systemd_user_dir.join("battery-daemon.service");
-    let service_path = Path::new(&service_dest);
-
     println!("   🔋 Setting up Battery Safety Daemon...");
 
     // Make sure the ~/.config/systemd/user/ folder actually exists
     sys.create_dir_all(&systemd_user_dir)?;
     let service_content = include_str!("../../battery-daemon/battery-daemon.service");
-    let existing_content = sys.read_file_to_string(service_path).unwrap_or_default();
-
-    if existing_content != service_content {
-        println!("   📝 Updating battery daemon configuration.");
-        sys.write_string_to_file(
-            service_dest
-                .to_str()
-                .ok_or_else(|| std::io::Error::other("invalid"))?,
-            service_content,
-        )?;
-        sys.run_cmd("systemctl", &["--user", "daemon-reload"])?;
+    match sys.read_file_to_string(&service_dest) {
+        Ok(existing) if existing == service_content => {}
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {
+            println!("   📝 Updating battery daemon configuration.");
+            publish_user_units(sys, [(service_dest, service_content)])?;
+        }
     }
 
     sys.run_cmd(
@@ -1032,50 +1019,61 @@ fn setup_battery_daemon(home: &Path, sys: &impl CmdExecutor) -> Result<(), std::
     Ok(())
 }
 
-fn configure_upower(sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
+fn configure_upower(
+    sys: &(impl SystemProbe + RootFiles + SystemServices),
+) -> Result<(), std::io::Error> {
     println!("🔋 Enforcing UPower Critical Shutdown at 5%...");
 
     let upower_conf = Path::new("/etc/UPower/UPower.conf");
     let file_content = sys.read_file_to_string(upower_conf)?;
     let mut needs_update = false;
-    let mut found_percentage = false;
-    let mut found_critical = false;
-    let mut lines: Vec<String> = file_content.lines().map(|s| s.to_string()).collect();
+    let mut lines: Vec<String> = file_content.lines().map(str::to_owned).collect();
 
-    for line in &mut lines {
-        let normalized = line.trim_start().trim_start_matches('#').trim_start();
-        if normalized.starts_with("PercentageAction=") {
-            found_percentage = true;
-            if !line.starts_with("PercentageAction=5.0") {
-                needs_update = true;
-                *line = "PercentageAction=5.0".to_string();
+    for (key, desired) in [
+        ("CriticalPowerAction", "CriticalPowerAction=PowerOff"),
+        ("PercentageAction", "PercentageAction=5.0"),
+    ] {
+        let matches_key = |line: &str| {
+            line.split_once('=')
+                .is_some_and(|(name, _)| name.trim() == key)
+        };
+        // Prefer an active assignment even if a commented default comes first.
+        let mut found = false;
+        lines.retain_mut(|line| {
+            if !matches_key(line) {
+                return true;
             }
-        } else if normalized.starts_with("CriticalPowerAction=") {
-            found_critical = true;
-            if !line.starts_with("CriticalPowerAction=PowerOff") {
+            if found {
                 needs_update = true;
-                *line = "CriticalPowerAction=PowerOff".to_string();
+                return false;
+            }
+            found = true;
+            if line.trim() != desired {
+                *line = desired.to_owned();
+                needs_update = true;
+            }
+            true
+        });
+        if !found {
+            needs_update = true;
+            if let Some(default) = lines
+                .iter_mut()
+                .find(|line| line.trim_start().strip_prefix('#').is_some_and(matches_key))
+            {
+                *default = desired.to_owned();
+            } else {
+                lines.push(desired.to_owned());
             }
         }
-    }
-    if !found_critical {
-        needs_update = true;
-        lines.push("CriticalPowerAction=PowerOff".to_string());
-    }
-    if !found_percentage {
-        needs_update = true;
-        lines.push("PercentageAction=5.0".to_string());
     }
     if !needs_update {
         return Ok(());
     }
 
-    // sys.write_string_to_file(upower_conf.to_str().unwrap(), &lines.join("\n"))?;
-
     sys.install_string_to_root_file(upower_conf, &lines.join("\n"), "644")?;
 
     // restarting to apply changes
-    sys.run_cmd("sudo", &["systemctl", "restart", "upower.service"])?;
+    sys.service(ServiceAction::Restart, &["upower.service"])?;
 
     Ok(())
 }
@@ -1139,6 +1137,7 @@ fn print_logo() {
 mod tests {
     use super::*;
     use crate::mock_env::MockEnv;
+    use crate::mock_env::Operation as Op;
 
     fn options(args: &[&str]) -> RunOptions {
         parse_run_options(
@@ -1233,30 +1232,20 @@ mod tests {
         let env = MockEnv::default();
         let repo = Path::new("/repo");
         let source = repo.join(CF_TOGGLE_HELPER_SOURCE);
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             source.to_string_lossy().to_string(),
             "compiled helper".to_string(),
         );
 
         install_cloudflare_toggle_helper(&env, repo).unwrap();
 
-        let log = env.cmd_log.borrow();
-        assert!(log.iter().any(|(command, args)| {
-            command == "sudo"
-                && args
-                    == &vec![
-                        "install".to_string(),
-                        "-m".to_string(),
-                        "755".to_string(),
-                        "-o".to_string(),
-                        "root".to_string(),
-                        "-g".to_string(),
-                        "root".to_string(),
-                        source.to_string_lossy().to_string(),
-                        CF_TOGGLE_HELPER_PATH.to_string(),
-                    ]
-        }));
-        let policy = env.mock_files.borrow();
+        assert!(
+            env.operations
+                .borrow()
+                .contains(&Op::publish(CF_TOGGLE_HELPER_PATH, 0o755))
+        );
+        assert_eq!(env.fs.borrow()[CF_TOGGLE_HELPER_PATH], "compiled helper");
+        let policy = env.fs.borrow();
         let contents = policy.get(CF_TOGGLE_POLICY_PATH).unwrap();
         assert!(contents.contains("org.freedesktop.policykit.exec.path"));
         assert!(contents.contains("org.freedesktop.policykit.exec.argv1\">toggle"));
@@ -1272,26 +1261,26 @@ mod tests {
         let helper_source = repo.join(GENOA_LOCK_PAM_HELPER_SOURCE);
         let sway_config = home.join(".config/sway/UserConfigs/UserKeybinds.conf");
         let gtklock_config = home.join(".config/gtklock");
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             source.to_string_lossy().to_string(),
             "compiled Genoa Lock".to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             idle_suspend_source.to_string_lossy().to_string(),
             "compiled Genoa idle suspend helper".to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             helper_source.to_string_lossy().to_string(),
             "compiled Genoa Lock PAM helper".to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             sway_config.to_string_lossy().to_string(),
             "bindsym Control+Mod1+l exec sh -c 'flock -n /tmp/gtklock.lock gtklock -d'\n"
                 .to_string(),
         );
-        env.mock_dirs
+        env.fs
             .borrow_mut()
-            .insert(gtklock_config.to_string_lossy().to_string());
+            .dir(gtklock_config.to_string_lossy().to_string());
         env.installed_packages.insert("gtklock".to_string());
         env.installed_packages
             .insert("gtklock-runshell-module".to_string());
@@ -1299,72 +1288,28 @@ mod tests {
         install_genoa_lock(&env, repo).unwrap();
         retire_gtklock(&env, home).unwrap();
 
-        let log = env.cmd_log.borrow();
-        assert!(log.iter().any(|(command, args)| {
-            command == "sudo"
-                && args
-                    == &vec![
-                        "install".to_string(),
-                        "-m".to_string(),
-                        "755".to_string(),
-                        "-o".to_string(),
-                        "root".to_string(),
-                        "-g".to_string(),
-                        "root".to_string(),
-                        source.to_string_lossy().to_string(),
-                        GENOA_LOCK_PATH.to_string(),
-                    ]
-        }));
-        assert!(log.iter().any(|(command, args)| {
-            command == "sudo"
-                && args
-                    == &vec![
-                        "install".to_string(),
-                        "-m".to_string(),
-                        "755".to_string(),
-                        "-o".to_string(),
-                        "root".to_string(),
-                        "-g".to_string(),
-                        "root".to_string(),
-                        idle_suspend_source.to_string_lossy().to_string(),
-                        GENOA_IDLE_SUSPEND_PATH.to_string(),
-                    ]
-        }));
-        assert!(log.iter().any(|(command, args)| {
-            command == "sudo"
-                && args
-                    == &vec![
-                        "install".to_string(),
-                        "-m".to_string(),
-                        "755".to_string(),
-                        "-o".to_string(),
-                        "root".to_string(),
-                        "-g".to_string(),
-                        "root".to_string(),
-                        helper_source.to_string_lossy().to_string(),
-                        GENOA_LOCK_PAM_HELPER_PATH.to_string(),
-                    ]
-        }));
-        assert!(log.iter().any(|(command, args)| {
-            command == "sudo"
-                && args
-                    == &vec![
-                        "pacman".to_string(),
-                        "-R".to_string(),
-                        "--noconfirm".to_string(),
-                        "gtklock".to_string(),
-                        "gtklock-runshell-module".to_string(),
-                    ]
-        }));
+        let log = env.operations.borrow();
+        let retire = log
+            .iter()
+            .position(|op| *op == Op::packages(PackageAction::Remove, RETIRED_GTKLOCK_PACKAGES))
+            .unwrap();
+        for file in [
+            GENOA_LOCK_PATH,
+            GENOA_IDLE_SUSPEND_PATH,
+            GENOA_LOCK_PAM_HELPER_PATH,
+        ] {
+            assert!(log[..retire].contains(&Op::publish(file, 0o755)));
+        }
+        assert!(log[..retire].contains(&Op::publish(GENOA_LOCK_PAM_PATH, 0o644)));
         assert!(
-            env.mock_files
+            env.fs
                 .borrow()
-                .get(&sway_config.to_string_lossy().to_string())
+                .get(sway_config.to_string_lossy().as_ref())
                 .is_some_and(|contents| contents.contains("/usr/local/bin/genoa-lock"))
         );
         assert!(!env.path_exists(&gtklock_config));
         assert_eq!(
-            env.mock_files.borrow().get(GENOA_LOCK_PAM_PATH),
+            env.fs.borrow().get(GENOA_LOCK_PAM_PATH),
             Some(&GENOA_LOCK_PAM_POLICY.to_string())
         );
     }
@@ -1376,11 +1321,11 @@ mod tests {
 
         setup_idle_services(home, &env).unwrap();
 
-        let files = env.mock_files.borrow();
+        let files = env.fs.borrow();
         for (name, contents) in IDLE_SERVICE_UNITS {
             let destination = home.join(".config/systemd/user").join(name);
             assert_eq!(
-                files.get(&destination.to_string_lossy().to_string()),
+                files.get(destination.to_string_lossy().as_ref()),
                 Some(&contents.to_string())
             );
             assert!(
@@ -1389,7 +1334,7 @@ mod tests {
             );
             assert!(contents.contains("ExecStart=%h/.cargo/bin/genoa-idle run"));
         }
-        assert!(env.cmd_log.borrow().contains(&(
+        assert!(env.user_commands().contains(&(
             "systemctl".to_string(),
             vec!["--user".to_string(), "daemon-reload".to_string()]
         )));
@@ -1400,7 +1345,7 @@ mod tests {
         let env = MockEnv::default();
         let home = Path::new("/home/testuser");
         let service = home.join(".config/systemd/user/genoa-sway-idle.service");
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             service.to_string_lossy().to_string(),
             format!("{LEGACY_GENOA_SWAY_IDLE_SERVICE_V1}\n"),
         );
@@ -1419,7 +1364,7 @@ mod tests {
         let home = Path::new("/home/testuser");
         let service = home.join(".config/systemd/user/genoa-sway-idle.service");
         let custom = "[Service]\nExecStart=/home/testuser/bin/my-idle\n";
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(service.to_string_lossy().to_string(), custom.to_string());
 
@@ -1434,36 +1379,39 @@ mod tests {
         let home = Path::new("/home/testuser");
         let sway_config = home.join(".config/sway/swayidle.sh");
         let gtklock_config = home.join(".config/gtklock");
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             sway_config.to_string_lossy().to_string(),
             "timeout 30 'gtklock --custom-flag'\n".to_string(),
         );
-        env.mock_dirs
+        env.fs
             .borrow_mut()
-            .insert(gtklock_config.to_string_lossy().to_string());
+            .dir(gtklock_config.to_string_lossy().to_string());
         env.installed_packages.insert("gtklock".to_string());
 
         retire_gtklock(&env, home).unwrap();
 
-        assert!(!env.cmd_log.borrow().iter().any(|(command, args)| {
-            command == "sudo" && args.first().is_some_and(|argument| argument == "pacman")
-        }));
+        assert!(
+            !env.operations
+                .borrow()
+                .iter()
+                .any(|op| matches!(op, Op::Packages(PackageAction::Remove, _)))
+        );
         assert!(env.path_exists(&gtklock_config));
     }
 
     #[test]
     fn test_setup_battery_daemon() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/home/.config/systemd/user/battery-daemon.service".to_string(),
             "\nolder content\n".to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/UPower/UPower.conf".to_string(),
             "\nPercentageAction=5.0\nCriticalPowerAction=PowerOff\n".to_string(),
         );
         let result = setup_battery_daemon(std::path::Path::new("/home"), &env);
-        let log = env.cmd_log.borrow();
+        let log = env.user_commands();
         assert!(result.is_ok());
         assert!(
             log.contains(&(
@@ -1476,16 +1424,16 @@ mod tests {
     #[test]
     fn test_setup_battery_daemon_without_update() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/home/.config/systemd/user/battery-daemon.service".to_string(),
             include_str!("../../battery-daemon/battery-daemon.service").to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/UPower/UPower.conf".to_string(),
             "\nPercentageAction=5.0\nCriticalPowerAction=PowerOff\n".to_string(),
         );
         let result = setup_battery_daemon(std::path::Path::new("/home"), &env);
-        let log = env.cmd_log.borrow();
+        let log = env.user_commands();
         assert!(result.is_ok());
         assert!(
             !log.contains(&(
@@ -1516,62 +1464,84 @@ mod tests {
     #[test]
     fn test_configure_upower() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/UPower/UPower.conf".to_string(),
             "\n#PercentageAction=2.0\nCriticalPowerAction=Hibernate\n".to_string(),
         );
-        let result = configure_upower(&env);
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
-        let binding = env.mock_files.borrow();
-        let updated_file = binding.get("/etc/UPower/UPower.conf").unwrap();
+        configure_upower(&env).unwrap();
         assert_eq!(
-            updated_file,
+            env.fs.borrow()["/etc/UPower/UPower.conf"],
             "\nPercentageAction=5.0\nCriticalPowerAction=PowerOff"
         );
         assert_eq!(
-            log.len(),
-            2,
-            "Expected UPower to install the changed config and restart the service"
-        );
-        assert_eq!(
-            log[0],
-            (
-                "sudo".to_string(),
-                vec![
-                    "install".to_string(),
-                    "-m".to_string(),
-                    "644".to_string(),
-                    "-o".to_string(),
-                    "root".to_string(),
-                    "-g".to_string(),
-                    "root".to_string(),
-                    "/tmp/mock_file".to_string(),
-                    "/etc/UPower/UPower.conf".to_string(),
-                ]
-            )
-        );
-        assert_eq!(
-            log[1],
-            (
-                "sudo".to_string(),
-                vec![
-                    "systemctl".to_string(),
-                    "restart".to_string(),
-                    "upower.service".to_string()
-                ]
-            )
+            *env.operations.borrow(),
+            [
+                Op::publish("/etc/UPower/UPower.conf", 0o644),
+                Op::service(ServiceAction::Restart, &["upower.service"]),
+            ]
         );
     }
+
+    #[test]
+    fn upower_matches_complete_keys_and_values() {
+        let env = MockEnv::default();
+        let path = "/etc/UPower/UPower.conf";
+        env.fs.borrow_mut().insert(
+            path.into(),
+            "PercentageAction=5.05\nCriticalPowerAction=PowerOffLater\nPercentageActionOther=7\n# PercentageAction = 10".into(),
+        );
+        configure_upower(&env).unwrap();
+        assert_eq!(
+            env.fs.borrow()[path],
+            "PercentageAction=5.0\nCriticalPowerAction=PowerOff\nPercentageActionOther=7\n# PercentageAction = 10"
+        );
+        env.operations.borrow_mut().clear();
+        configure_upower(&env).unwrap();
+        assert!(env.operations.borrow().is_empty());
+    }
+
+    #[test]
+    fn upower_preserves_defaults_and_removes_duplicate_active_settings() {
+        let env = MockEnv::default();
+        let path = "/etc/UPower/UPower.conf";
+        env.fs.borrow_mut().insert(
+            path.into(),
+            "# PercentageAction=2\nPercentageAction=5.0\nPercentageAction = 3\n#CriticalPowerAction=Hibernate\nCriticalPowerAction=PowerOff\nCriticalPowerAction=PowerOff".into(),
+        );
+        configure_upower(&env).unwrap();
+        assert_eq!(
+            env.fs.borrow()[path],
+            "# PercentageAction=2\nPercentageAction=5.0\n#CriticalPowerAction=Hibernate\nCriticalPowerAction=PowerOff"
+        );
+        env.operations.borrow_mut().clear();
+        configure_upower(&env).unwrap();
+        assert!(env.operations.borrow().is_empty());
+    }
+
+    #[test]
+    fn upower_activates_only_one_default_and_appends_missing_keys() {
+        let env = MockEnv::default();
+        let path = "/etc/UPower/UPower.conf";
+        env.fs.borrow_mut().insert(
+            path.into(),
+            "# CriticalPowerAction = Hibernate\n#CriticalPowerAction=HybridSleep".into(),
+        );
+        configure_upower(&env).unwrap();
+        assert_eq!(
+            env.fs.borrow()[path],
+            "CriticalPowerAction=PowerOff\n#CriticalPowerAction=HybridSleep\nPercentageAction=5.0"
+        );
+    }
+
     #[test]
     fn test_configure_upower_without_update() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/UPower/UPower.conf".to_string(),
             "\nPercentageAction=5.0\nCriticalPowerAction=PowerOff\n".to_string(),
         );
         let result = configure_upower(&env);
-        let log = env.cmd_log.borrow();
+        let log = env.operations.borrow();
         assert!(result.is_ok());
         assert_eq!(
             log.len(),

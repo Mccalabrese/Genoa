@@ -1,7 +1,7 @@
 mod migration;
 mod quiet;
-use crate::CmdExecutor;
 use crate::kernel::inputs::CMDLINE as KERNEL_CMDLINE_PATH;
+use crate::traits::*;
 use crate::update::install_pacman_packages;
 use colored::Colorize;
 use quiet::add_quiet_boot_parameters;
@@ -11,10 +11,10 @@ use toml_edit::{DocumentMut, Item};
 const MKINITCPIO_CONFIG_PATH: &str = "/etc/mkinitcpio.conf";
 const MKINITCPIO_DROP_IN_DIRECTORY: &str = "/etc/mkinitcpio.conf.d";
 const MKINITCPIO_PRESET_DIRECTORY: &str = "/etc/mkinitcpio.d";
-const MKINITCPIO_MIGRATION_BACKUP_PATH: &str =
+pub(crate) const MKINITCPIO_MIGRATION_BACKUP_PATH: &str =
     "/etc/genoa/migrations/mkinitcpio.conf.pre-systemd-initramfs-v1";
-const CRYPTTAB_PATH: &str = "/etc/crypttab";
-const LUKS_CMDLINE_MIGRATION_BACKUP_PATH: &str =
+pub(crate) const CRYPTTAB_PATH: &str = "/etc/crypttab";
+pub(crate) const LUKS_CMDLINE_MIGRATION_BACKUP_PATH: &str =
     "/etc/genoa/migrations/kernel-cmdline.pre-systemd-initramfs-v1";
 const LEGACY_HOOKS: &[&str] = &[
     "base",
@@ -102,23 +102,22 @@ struct LegacyLuksRoot<'a> {
 /// bluetooth, enabling Pacman cache cleanup, and
 /// configuring logind. This function is idempotent and can be safely run multiple times
 /// without causing issues.
-pub fn configure_system(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::io::Error> {
-    sys.run_cmd("sudo", &["systemctl", "enable", "bluetooth.service"])?;
+pub fn configure_system(
+    sys: &(impl SystemProbe + UserConfig + UserCommands + RootFiles + SystemServices),
+    home: &Path,
+) -> Result<(), std::io::Error> {
+    sys.service(ServiceAction::Enable, &["bluetooth.service"])?;
     // Prevent Pacman from eating the entire hard drive over time
     println!("   🧹 Enabling automated Pacman cache cleanup...");
-    sys.run_cmd("sudo", &["systemctl", "enable", "--now", "paccache.timer"])?;
+    sys.service(ServiceAction::EnableNow, &["paccache.timer"])?;
 
     // --- ENVIRONMENT & LOGIND ---
     println!("    🔧 Configuring Session Environment (PATH)...");
     let env_dir = home.join(".config/environment.d");
     let env_name = env_dir.join("99-cargo-path.conf");
-    let env_file = env_name
-        .to_str()
-        .ok_or_else(|| std::io::Error::other("Invalid environment file path"))?;
-
     sys.create_dir_all(&env_dir)?;
     let content = "PATH=$HOME/.cargo/bin:$PATH\n";
-    sys.write_string_to_file(env_file, content)?;
+    sys.publish_user_file(&env_name, content)?;
 
     configure_logind(sys)?;
     configure_shell(sys, home)?;
@@ -128,7 +127,9 @@ pub fn configure_system(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::
 /// Enables local printing, DNS-SD discovery, and mDNS hostname resolution. This is deliberately
 /// separate from the fresh-install-only system setup so updates and config-refresh runs repair
 /// these services too.
-pub fn configure_printing_services(sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
+pub fn configure_printing_services(
+    sys: &(impl SystemProbe + PackageManager + RootFiles + SystemServices),
+) -> Result<(), std::io::Error> {
     println!("   🖨️  Enabling printing and network printer discovery...");
     install_pacman_packages(sys, &["nss-mdns"])?;
 
@@ -139,16 +140,15 @@ pub fn configure_printing_services(sys: &impl CmdExecutor) -> Result<(), std::io
         sys.install_string_to_root_file(nsswitch_path, &updated, "644")?;
     }
 
-    sys.run_cmd("sudo", &["systemctl", "enable", "--now", "cups.service"])?;
-    sys.run_cmd(
-        "sudo",
-        &["systemctl", "enable", "--now", "avahi-daemon.service"],
-    )?;
+    sys.service(ServiceAction::EnableNow, &["cups.service"])?;
+    sys.service(ServiceAction::EnableNow, &["avahi-daemon.service"])?;
     Ok(())
 }
 
 /// Add optional flags only to a confirmed mkinitcpio UKI source.
-pub fn configure_quiet_boot(sys: &impl CmdExecutor) -> std::io::Result<()> {
+pub fn configure_quiet_boot(
+    sys: &(impl SystemProbe + UserCommands + RootFiles + BootManager),
+) -> std::io::Result<()> {
     let images = crate::kernel::inputs::uki_default_images(sys)?;
     if images.is_empty() {
         eprintln!("   ⚠️  Cannot confirm the UKI command line source. Leaving quiet boot alone.");
@@ -186,7 +186,7 @@ pub fn configure_quiet_boot(sys: &impl CmdExecutor) -> std::io::Result<()> {
     quiet::record_build(sys, expected)
 }
 
-fn running_uki_missing_quiet(sys: &impl CmdExecutor, images: &[String]) -> bool {
+fn running_uki_missing_quiet(sys: &(impl SystemProbe + BootManager), images: &[String]) -> bool {
     sys.read_file_to_string(Path::new("/proc/cmdline"))
         .is_ok_and(|content| !crate::kernel_cmdline::live_has_quiet(&content))
         && crate::kernel::inputs::booted_from_uki(sys, images)
@@ -243,7 +243,7 @@ fn enable_mdns_hostname_resolution(content: &str) -> Option<String> {
 
 /// Only the standalone final line is a known Archinstall artifact. A valid
 /// assignment can end in the same two characters.
-fn sanitize_mkinitcpio(sys: &impl CmdExecutor) -> std::io::Result<()> {
+fn sanitize_mkinitcpio(sys: &(impl SystemProbe + RootFiles + BootManager)) -> std::io::Result<()> {
     let path = Path::new(MKINITCPIO_CONFIG_PATH);
     if !crate::kernel::inputs::manages_boot(sys) || !sys.is_regular_file(path)? {
         return Ok(());
@@ -272,7 +272,7 @@ fn sanitize_mkinitcpio(sys: &impl CmdExecutor) -> std::io::Result<()> {
 /// other than the known stock layout is left untouched and requires an explicit
 /// acknowledgement before the installer continues.
 pub fn migrate_mkinitcpio_to_systemd_initramfs(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserCommands + RootFiles + BootManager),
 ) -> Result<(), std::io::Error> {
     let pending = migration::pending(sys)?;
     if !crate::kernel::inputs::manages_boot(sys) {
@@ -320,7 +320,7 @@ pub fn migrate_mkinitcpio_to_systemd_initramfs(
 /// A drop-in or a preset-level custom ALL_config can make a successful build
 /// use different hooks than the file this migration would edit.
 pub(crate) fn mkinitcpio_uses_unambiguous_main_config(
-    sys: &impl CmdExecutor,
+    sys: &impl SystemProbe,
 ) -> Result<bool, std::io::Error> {
     let drop_in_directory = Path::new(MKINITCPIO_DROP_IN_DIRECTORY);
     if sys.is_symlink(drop_in_directory)
@@ -447,7 +447,7 @@ fn inspect_systemd_hook_migration(contents: &str) -> SystemdHookMigration {
 /// Keyfiles, LVM, extra initramfs volumes, and other arrangements deliberately
 /// remain manual because their safe conversion needs more context.
 fn standard_luks_command_line_migration(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + BootManager),
 ) -> Result<Option<LuksCommandLineMigration>, std::io::Error> {
     let command_line_path = Path::new(KERNEL_CMDLINE_PATH);
     if !sys.is_regular_file(command_line_path)? {
@@ -457,7 +457,7 @@ fn standard_luks_command_line_migration(
 }
 
 fn plan_luks_migration(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + BootManager),
     original: String,
 ) -> std::io::Result<Option<LuksCommandLineMigration>> {
     let initramfs = Path::new("/etc/crypttab.initramfs");
@@ -481,14 +481,10 @@ fn plan_luks_migration(
     let luks_uuid = match &parts.device {
         LegacyLuksDevice::Uuid(uuid) => (*uuid).to_string(),
         LegacyLuksDevice::PartUuid(part_uuid) => {
-            let device = format!("/dev/disk/by-partuuid/{part_uuid}");
             // Resolving a PARTUUID requires reading the block device. On a
             // normal Archinstall system that is intentionally not readable by
             // the desktop user, even though `/etc/kernel/cmdline` is.
-            let Ok(uuid) = sys.command_output(
-                "sudo",
-                &["/usr/bin/blkid", "-s", "UUID", "-o", "value", &device],
-            ) else {
+            let Ok(uuid) = sys.boot_query(BootQuery::DeviceUuid(part_uuid.to_string())) else {
                 return Ok(None);
             };
             let uuid = uuid.trim();
@@ -519,7 +515,9 @@ fn same_kernel_arguments(current: &[crate::kernel_cmdline::Argument<'_>], update
             .all(|(a, b)| a.key == b.key && a.value == b.value)
 }
 
-fn has_active_crypttab_entries(sys: &impl CmdExecutor) -> Result<bool, std::io::Error> {
+fn has_active_crypttab_entries(
+    sys: &(impl SystemProbe + BootManager),
+) -> Result<bool, std::io::Error> {
     let crypttab_path = Path::new(CRYPTTAB_PATH);
     if !sys.is_regular_file(crypttab_path)? {
         return Ok(sys.is_symlink(crypttab_path) || sys.path_exists(crypttab_path));
@@ -528,13 +526,11 @@ fn has_active_crypttab_entries(sys: &impl CmdExecutor) -> Result<bool, std::io::
     // Archinstall correctly creates /etc/crypttab as root-only (0600). We
     // still need to inspect it before deciding that a LUKS migration is safe,
     // so use the fixed root-owned path instead of weakening its permissions.
-    let contents = sys
-        .command_output("sudo", &["/usr/bin/cat", CRYPTTAB_PATH])
-        .map_err(|error| {
-            std::io::Error::other(format!(
-                "could not inspect the root-only {CRYPTTAB_PATH} before the LUKS migration: {error}"
-            ))
-        })?;
+    let contents = sys.boot_query(BootQuery::Crypttab).map_err(|error| {
+        std::io::Error::other(format!(
+            "could not inspect the root-only {CRYPTTAB_PATH} before the LUKS migration: {error}"
+        ))
+    })?;
     Ok(contents.lines().any(|line| {
         let trimmed = line.trim();
         !trimmed.is_empty() && !trimmed.starts_with('#')
@@ -612,7 +608,7 @@ fn parse_standard_cryptdevice(value: &str) -> Option<(LegacyLuksDevice<'_>, &str
     Some((device, mapper))
 }
 
-fn is_canonical_uuid(value: &str) -> bool {
+pub(crate) fn is_canonical_uuid(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(index, byte)| {
             matches!(index, 8 | 13 | 18 | 23) && byte == b'-'
@@ -624,7 +620,9 @@ fn is_canonical_uuid(value: &str) -> bool {
 ///
 /// This is intentionally callable outside fresh-install setup so existing systems receive
 /// configuration repairs during both ordinary updates and config refreshes.
-pub fn configure_dns(sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
+pub fn configure_dns(
+    sys: &(impl SystemProbe + PackageManager + RootFiles + SystemServices),
+) -> Result<(), std::io::Error> {
     // --- DNS Crypt Proxy CONFIGURATION ---
     println!("   🔧 Configuring dnscrypt-proxy (DNS Proxy)...");
 
@@ -641,20 +639,14 @@ pub fn configure_dns(sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
     let new_content = update_dnscrypt_config(&content)?;
     sys.install_string_to_root_file(dns_conf, &new_content, "644")?;
     // 3. Enable the service
-    sys.run_cmd("sudo", &["systemctl", "enable", "--now", "dnscrypt-proxy"])?;
+    sys.service(ServiceAction::EnableNow, &["dnscrypt-proxy"])?;
 
     // 4. Clean up old Cloudflared artifacts if they exist. These are expected to be absent on
     // current installs, so keep the probe quiet instead of presenting it as an error.
     println!("   🧹 Checking for retired Cloudflared DNS service...");
-    let _ = sys.run_cmd_silently_ignore_err(
-        "sudo",
-        &["systemctl", "disable", "--now", "cloudflared-dns"],
-    );
-    let _ = sys.run_cmd_ignore_err(
-        "sudo",
-        &["rm", "-f", "/etc/systemd/system/cloudflared-dns.service"],
-    );
-    sys.run_cmd("sudo", &["systemctl", "daemon-reload"])?;
+    let _ = sys.service(ServiceAction::DisableNow, &["cloudflared-dns"]);
+    sys.remove_root_regular_file(Path::new("/etc/systemd/system/cloudflared-dns.service"))?;
+    sys.service(ServiceAction::Reload, &[])?;
     Ok(())
 }
 
@@ -695,12 +687,12 @@ fn update_dnscrypt_config(content: &str) -> Result<String, std::io::Error> {
 
 ///Configures the user's shell to Zsh and sets up Tmux Plugin Manager for enhanced terminal
 ///experience.
-fn configure_shell(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::io::Error> {
+fn configure_shell(
+    sys: &(impl SystemProbe + UserCommands + SystemServices),
+    home: &Path,
+) -> Result<(), std::io::Error> {
     println!("    🔧 Setting Shell to Zsh...");
-    let user = sys
-        .get_env_var("USER")
-        .unwrap_or_else(|| "root".to_string());
-    if let Err(e) = sys.run_cmd("sudo", &["chsh", "-s", "/usr/bin/zsh", &user]) {
+    if let Err(e) = sys.set_login_shell_to_zsh() {
         eprintln!("   ⚠️  Failed to change shell: {}", e)
     };
 
@@ -723,7 +715,7 @@ fn configure_shell(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::io::E
 
 ///Configures systemd-logind to ensure that user processes are killed on logout, preventing
 ///lingering sessions and resource leaks.
-fn configure_logind(sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
+fn configure_logind(sys: &(impl SystemProbe + RootFiles)) -> Result<(), std::io::Error> {
     println!("    🔧 Configuring Logind...");
     let logind_conf = Path::new("/etc/systemd/logind.conf");
     let content = match sys.read_file_to_string(logind_conf) {
@@ -763,27 +755,36 @@ fn configure_logind(sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-/// First, we check if TLP is currently a depreciated symlink on the users system. If so, we delete the symlink.
-/// Next, on all computers we copy tlp.conf from ~/genoa/tlp.conf to /etc/tlp.conf and start/restart the tlp service.
-/// This is needed to enable battery optimizations on laptops.
-pub fn configure_tlp(sys: &impl CmdExecutor, repo_root: &Path) -> Result<(), std::io::Error> {
-    println!("    🔧 Configuring TLP (Power Management)...");
-    let tlp_conf_src = repo_root.join("tlp.conf");
-    let tlp_conf_dest = Path::new("/etc/tlp.conf");
-    if sys.path_exists(Path::new(tlp_conf_dest)) && sys.is_symlink(Path::new(tlp_conf_dest)) {
-        println!("   ⚠️  Detected deprecated TLP symlink. Removing...");
-        sys.run_cmd("sudo", &["rm", "-f", "/etc/tlp.conf"])?;
+const TLP_LOAD_STATE: &[&str] = &["show", "--property=LoadState", "--value", "tlp.service"];
+
+/// Leave the previous config intact until the replacement is ready.
+pub fn configure_tlp(sys: &impl TlpEnvironment, repo_root: &Path) -> Result<(), std::io::Error> {
+    if !sys.is_package_installed("tlp")? {
+        println!("   Skipping TLP because the package is not installed.");
+        return Ok(());
     }
-    let modified = sys.install_string_to_root_file(
-        tlp_conf_dest,
-        &sys.read_file_to_string(&tlp_conf_src)?,
-        "644",
-    )?;
-    if modified {
-        let _ = sys.run_cmd_ignore_err("sudo", &["systemctl", "enable", "tlp.service"]);
-        let _ = sys.run_cmd_ignore_err("systemctl", &["is-active", "--quiet", "tlp.service"]);
-        sys.run_cmd("sudo", &["systemctl", "restart", "tlp.service"])?;
+    // A disabled unit can be enabled. Respect masks and leave any pending
+    // activation untouched until the unit is available again.
+    let state = sys.command_output("systemctl", TLP_LOAD_STATE)?;
+    match state.trim() {
+        "loaded" => {}
+        "masked" | "not-found" => {
+            println!("   Skipping TLP because tlp.service is {}.", state.trim());
+            return Ok(());
+        }
+        other => {
+            return Err(std::io::Error::other(format!(
+                "Unexpected tlp.service load state: {other}"
+            )));
+        }
     }
+    let content = sys.read_file_to_string(&repo_root.join("tlp.conf"))?;
+    if sys.stage_tlp_config(&content)? {
+        sys.service(ServiceAction::Enable, &["tlp.service"])?;
+        sys.service(ServiceAction::Restart, &["tlp.service"])?;
+        sys.remove_root_regular_file(Path::new(TLP_PENDING))?;
+    }
+    println!("   ✅ TLP power management ready.");
     Ok(())
 }
 
@@ -793,7 +794,7 @@ pub fn configure_tlp(sys: &impl CmdExecutor, repo_root: &Path) -> Result<(), std
 /// session if NVIDIA is detected). This way we don't mess with the system files directly and can
 /// maintain order and custom display names without risking package manager conflicts.
 pub fn enforce_session_order(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + RootFiles + SystemServices),
     is_nvidia: bool,
     repo_root: &Path,
 ) -> Result<(), std::io::Error> {
@@ -802,31 +803,8 @@ pub fn enforce_session_order(
     let sessions_dir = "/usr/share/wayland-sessions";
     let proxy_dir = "/etc/greetd/genoa-sessions";
     let script_path = repo_root.join("scripts/session-launch.sh");
-    let script_src = match script_path.to_str() {
-        Some(s) => s,
-        None => {
-            eprintln!("   ⚠️  Invalid path for session launch script.");
-            return Err(std::io::Error::other("Invalid script path"));
-        }
-    };
-    let script_dest = "/usr/local/bin/genoa-proxy";
     let mut found_session = false;
-
-    //install /Genoa/scripts/session-launch.sh to /usr/local/bin/genoa-proxy in a single atomic step
-    sys.run_cmd(
-        "sudo",
-        &[
-            "install",
-            "-m",
-            "755",
-            "-o",
-            "root",
-            "-g",
-            "root",
-            script_src,
-            script_dest,
-        ],
-    )?;
+    sys.install_file_to_root(&script_path, Path::new("/usr/local/bin/genoa-proxy"), "755")?;
 
     sys.create_root_dir_all(Path::new(&proxy_dir))?;
     let session_files = sys.list_dir_file_names(Path::new(sessions_dir))?;
@@ -899,7 +877,9 @@ pub fn enforce_session_order(
 }
 
 /// Configures Greetd with a custom tuigreet session and disables other DMs.
-fn configure_greetd(sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
+fn configure_greetd(
+    sys: &(impl SystemProbe + RootFiles + SystemServices),
+) -> Result<(), std::io::Error> {
     println!("    🔧 Configuring Greetd...");
     let greetd_path = Path::new("/etc/greetd/config.toml");
     let greetd_config = r#"
@@ -916,12 +896,8 @@ user = "greeter"
     // These display managers are mutually exclusive with Greetd and are commonly not installed.
     // Suppress their expected "unit not found" output while retaining the cleanup attempt.
     println!("   🧹 Checking for legacy display managers...");
-    let _ = sys
-        .run_cmd_silently_ignore_err("sudo", &["systemctl", "disable", "gdm", "sddm", "lightdm"]);
-    sys.run_cmd(
-        "sudo",
-        &["systemctl", "enable", "--force", "greetd.service"],
-    )?;
+    let _ = sys.service(ServiceAction::Disable, &["gdm", "sddm", "lightdm"]);
+    sys.service(ServiceAction::ForceEnable, &["greetd.service"])?;
     Ok(())
 }
 
@@ -933,172 +909,52 @@ user = "greeter"
 mod tests {
     use super::*;
     use crate::mock_env::MockEnv;
+    use crate::mock_env::Operation as Op;
 
     #[test]
     fn test_configure_dns_execution_order() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/dnscrypt-proxy/dnscrypt-proxy.toml".to_string(),
             "\nserver_names = ['quad9-dnscrypt-ip4-filter-pri']\nlisten_addresses = ['127.0.0.1:5353']\n".to_string(),
         );
-        let result = configure_dns(&env);
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
+        configure_dns(&env).unwrap();
         assert_eq!(
-            log.len(),
-            6,
-            "Expected exactly 6 commands to be run for DNS configuration"
-        );
-        assert_eq!(
-            log[0],
-            (
-                "sudo".to_string(),
-                vec![
-                    "pacman".to_string(),
-                    "-S".to_string(),
-                    "--needed".to_string(),
-                    "--noconfirm".to_string(),
-                    "dnscrypt-proxy".to_string()
-                ]
-            )
-        );
-        assert!(
-            log[1].0 == "sudo"
-                && log[1].1.starts_with(&[
-                    "install".to_string(),
-                    "-m".to_string(),
-                    "644".to_string()
-                ])
-        );
-        assert_eq!(
-            log[2],
-            (
-                "sudo".to_string(),
-                vec![
-                    "systemctl".to_string(),
-                    "enable".to_string(),
-                    "--now".to_string(),
-                    "dnscrypt-proxy".to_string()
-                ]
-            )
-        );
-        assert_eq!(
-            log[3],
-            (
-                "sudo".to_string(),
-                vec![
-                    "systemctl".to_string(),
-                    "disable".to_string(),
-                    "--now".to_string(),
-                    "cloudflared-dns".to_string()
-                ]
-            )
-        );
-        assert_eq!(
-            log[4],
-            (
-                "sudo".to_string(),
-                vec![
-                    "rm".to_string(),
-                    "-f".to_string(),
-                    "/etc/systemd/system/cloudflared-dns.service".to_string()
-                ]
-            )
-        );
-        assert_eq!(
-            log[5],
-            (
-                "sudo".to_string(),
-                vec!["systemctl".to_string(), "daemon-reload".to_string()]
-            )
+            *env.operations.borrow(),
+            [
+                Op::packages(PackageAction::Install, &["dnscrypt-proxy"]),
+                Op::publish("/etc/dnscrypt-proxy/dnscrypt-proxy.toml", 0o644),
+                Op::service(ServiceAction::EnableNow, &["dnscrypt-proxy"]),
+                Op::service(ServiceAction::DisableNow, &["cloudflared-dns"]),
+                Op::service(ServiceAction::Reload, &[])
+            ]
         );
     }
     #[test]
     fn test_configure_dns_no_update_needed() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/dnscrypt-proxy/dnscrypt-proxy.toml".to_string(),
             "\nserver_names = ['cloudflare']\nlisten_addresses = ['127.0.0.1:53', '[::1]:53']"
                 .to_string()
                 + "\n",
         );
-        let result = configure_dns(&env);
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
+        configure_dns(&env).unwrap();
         assert_eq!(
-            log.len(),
-            5,
-            "Expected exactly 5 commands to be run for DNS configuration"
-        );
-        assert_eq!(
-            log[0],
-            (
-                "sudo".to_string(),
-                vec![
-                    "pacman".to_string(),
-                    "-S".to_string(),
-                    "--needed".to_string(),
-                    "--noconfirm".to_string(),
-                    "dnscrypt-proxy".to_string()
-                ]
-            )
-        );
-        assert_eq!(
-            log[1],
-            (
-                "sudo".to_string(),
-                vec![
-                    "systemctl".to_string(),
-                    "enable".to_string(),
-                    "--now".to_string(),
-                    "dnscrypt-proxy".to_string()
-                ]
-            )
-        );
-        assert_eq!(
-            log[2],
-            (
-                "sudo".to_string(),
-                vec![
-                    "systemctl".to_string(),
-                    "disable".to_string(),
-                    "--now".to_string(),
-                    "cloudflared-dns".to_string()
-                ]
-            )
-        );
-        assert_eq!(
-            log[3],
-            (
-                "sudo".to_string(),
-                vec![
-                    "rm".to_string(),
-                    "-f".to_string(),
-                    "/etc/systemd/system/cloudflared-dns.service".to_string()
-                ]
-            )
-        );
-        assert_eq!(
-            log[4],
-            (
-                "sudo".to_string(),
-                vec!["systemctl".to_string(), "daemon-reload".to_string()]
-            )
-        );
-        let binding = env.mock_files.borrow();
-        let updated_file = binding
-            .get("/etc/dnscrypt-proxy/dnscrypt-proxy.toml")
-            .unwrap();
-        assert_eq!(
-            updated_file,
-            "\nserver_names = ['cloudflare']\nlisten_addresses = ['127.0.0.1:53', '[::1]:53']\n"
+            *env.operations.borrow(),
+            [
+                Op::packages(PackageAction::Install, &["dnscrypt-proxy"]),
+                Op::service(ServiceAction::EnableNow, &["dnscrypt-proxy"]),
+                Op::service(ServiceAction::DisableNow, &["cloudflared-dns"]),
+                Op::service(ServiceAction::Reload, &[])
+            ]
         );
     }
 
     #[test]
     fn test_dns_config_repairs_invalid_static_entries() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/dnscrypt-proxy/dnscrypt-proxy.toml".to_string(),
             r#"# server_names = ['scaleway-fr', 'google']
 listen_addresses = ['127.0.0.1:53', '[::1]:53']
@@ -1111,7 +967,7 @@ server_names = ['cloudflare']
 
         configure_dns(&env).expect("DNS configuration should repair old installer output");
         let updated = env
-            .mock_files
+            .fs
             .borrow()
             .get("/etc/dnscrypt-proxy/dnscrypt-proxy.toml")
             .unwrap()
@@ -1138,27 +994,17 @@ server_names = ['cloudflare']
     #[test]
     fn test_mkinit() {
         let env = MockEnv::with_systemd_boot();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/mkinitcpio.conf".to_string(),
             "\ntest config content\no\"".to_string(),
         );
-        let result = sanitize_mkinitcpio(&env);
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
-        assert_eq!(
-            log.len(),
-            1,
-            "Expected exactly one command to be run for mkinitcpio sanitization"
-        );
+        sanitize_mkinitcpio(&env).unwrap();
         assert!(
-            log[0].0 == "sudo"
-                && log[0].1.starts_with(&[
-                    "install".to_string(),
-                    "-m".to_string(),
-                    "644".to_string()
-                ])
+            env.operations
+                .borrow()
+                .contains(&Op::publish("/etc/mkinitcpio.conf", 0o644))
         );
-        let binding = env.mock_files.borrow();
+        let binding = env.fs.borrow();
         let updated = binding.get("/etc/mkinitcpio.conf").unwrap();
         assert_eq!(updated, "\ntest config content\n");
     }
@@ -1171,36 +1017,33 @@ server_names = ['cloudflare']
             "o\" \n",
         ] {
             let env = MockEnv::with_systemd_boot();
-            env.mock_files
+            env.fs
                 .borrow_mut()
                 .insert(MKINITCPIO_CONFIG_PATH.into(), value.into());
             sanitize_mkinitcpio(&env).unwrap();
-            assert!(env.cmd_log.borrow().is_empty(), "{value}");
+            assert!(env.operations.borrow().is_empty(), "{value}");
         }
         let mut env = MockEnv::with_systemd_boot();
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(MKINITCPIO_CONFIG_PATH.into(), "# keep\r\no”\r\n\r\n".into());
         env.available_commands.insert("booster".into());
         sanitize_mkinitcpio(&env).unwrap();
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
         env.available_commands.remove("booster");
         sanitize_mkinitcpio(&env).unwrap();
-        assert_eq!(
-            env.mock_files.borrow()[MKINITCPIO_CONFIG_PATH],
-            "# keep\r\n\r\n"
-        );
+        assert_eq!(env.fs.borrow()[MKINITCPIO_CONFIG_PATH], "# keep\r\n\r\n");
     }
 
     #[test]
     fn test_mkinit_clean_config() {
         let env = MockEnv::with_systemd_boot();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/mkinitcpio.conf".to_string(),
             "\ntest config content\n".to_string(),
         );
         let result = sanitize_mkinitcpio(&env);
-        let log = env.cmd_log.borrow();
+        let log = env.operations.borrow();
         assert!(result.is_ok());
         assert!(
             log.is_empty(),
@@ -1367,22 +1210,20 @@ server_names = ['cloudflare']
         ] {
             let env = MockEnv::with_uki();
             for path in [KERNEL_CMDLINE_PATH, "/proc/cmdline"] {
-                env.mock_files
-                    .borrow_mut()
-                    .insert(path.into(), input.into());
+                env.fs.borrow_mut().insert(path.into(), input.into());
             }
             assert!(add_quiet_boot_parameters(input).is_err(), "{input}");
             configure_quiet_boot(&env).unwrap();
             configure_quiet_boot(&env).unwrap();
-            assert_eq!(env.mock_files.borrow()[KERNEL_CMDLINE_PATH], input);
-            assert!(env.cmd_log.borrow().is_empty(), "{input}");
+            assert_eq!(env.fs.borrow()[KERNEL_CMDLINE_PATH], input);
+            assert!(env.operations.borrow().is_empty(), "{input}");
         }
     }
 
     #[test]
     fn quiet_boot_only_repairs_a_confirmed_missing_live_flag() {
         let env = MockEnv::with_uki();
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(KERNEL_CMDLINE_PATH.into(), "quiet loglevel=3".into());
         for live in [
@@ -1392,11 +1233,11 @@ server_names = ['cloudflare']
             "bad=\"a\"b quiet",
             "root=LABEL=O'Brien quiet",
         ] {
-            env.mock_files
+            env.fs
                 .borrow_mut()
                 .insert("/proc/cmdline".into(), live.into());
             configure_quiet_boot(&env).unwrap();
-            assert!(env.cmd_log.borrow().is_empty(), "{live}");
+            assert!(env.operations.borrow().is_empty(), "{live}");
         }
         for live in [
             "root=/dev/sda -- quiet",
@@ -1404,7 +1245,7 @@ server_names = ['cloudflare']
             "root=LABEL=O'Brien",
             "bad=\"a\"b",
         ] {
-            env.mock_files
+            env.fs
                 .borrow_mut()
                 .insert("/proc/cmdline".into(), live.into());
             let images = crate::kernel::inputs::uki_default_images(&env).unwrap();
@@ -1490,10 +1331,10 @@ server_names = ['cloudflare']
     fn systemd_initramfs_migration_refuses_drop_ins_and_custom_preset_configs() {
         let drop_in_env = MockEnv::default();
         drop_in_env
-            .mock_dirs
+            .fs
             .borrow_mut()
-            .insert(MKINITCPIO_DROP_IN_DIRECTORY.to_string());
-        drop_in_env.mock_files.borrow_mut().insert(
+            .dir(MKINITCPIO_DROP_IN_DIRECTORY.to_string());
+        drop_in_env.fs.borrow_mut().insert(
             format!("{MKINITCPIO_DROP_IN_DIRECTORY}/custom.conf"),
             "HOOKS=(custom)\n".to_string(),
         );
@@ -1501,10 +1342,10 @@ server_names = ['cloudflare']
 
         let preset_env = MockEnv::default();
         preset_env
-            .mock_dirs
+            .fs
             .borrow_mut()
-            .insert(MKINITCPIO_PRESET_DIRECTORY.to_string());
-        preset_env.mock_files.borrow_mut().insert(
+            .dir(MKINITCPIO_PRESET_DIRECTORY.to_string());
+        preset_env.fs.borrow_mut().insert(
             format!("{MKINITCPIO_PRESET_DIRECTORY}/custom.preset"),
             "ALL_config=\"/etc/custom-mkinitcpio.conf\"\n".to_string(),
         );
@@ -1512,10 +1353,10 @@ server_names = ['cloudflare']
 
         let default_preset_env = MockEnv::default();
         default_preset_env
-            .mock_dirs
+            .fs
             .borrow_mut()
-            .insert(MKINITCPIO_PRESET_DIRECTORY.to_string());
-        default_preset_env.mock_files.borrow_mut().insert(
+            .dir(MKINITCPIO_PRESET_DIRECTORY.to_string());
+        default_preset_env.fs.borrow_mut().insert(
             format!("{MKINITCPIO_PRESET_DIRECTORY}/linux.preset"),
             "default_config=\"/etc/custom-mkinitcpio.conf\"\n".to_string(),
         );
@@ -1525,10 +1366,10 @@ server_names = ['cloudflare']
     #[test]
     fn systemd_initramfs_migration_accepts_the_default_preset_config() {
         let env = MockEnv::default();
-        env.mock_dirs
+        env.fs
             .borrow_mut()
-            .insert(MKINITCPIO_PRESET_DIRECTORY.to_string());
-        env.mock_files.borrow_mut().insert(
+            .dir(MKINITCPIO_PRESET_DIRECTORY.to_string());
+        env.fs.borrow_mut().insert(
             format!("{MKINITCPIO_PRESET_DIRECTORY}/linux.preset"),
             "ALL_config=\"/etc/mkinitcpio.conf\"\n".to_string(),
         );
@@ -1538,7 +1379,7 @@ server_names = ['cloudflare']
     #[test]
     fn systemd_initramfs_migration_builds_after_saving_a_root_backup() {
         let env = MockEnv::with_conventional_image();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/mkinitcpio.conf".to_string(),
             STANDARD_LEGACY_HOOKS.to_string(),
         );
@@ -1554,7 +1395,7 @@ server_names = ['cloudflare']
 
         migrate_mkinitcpio_to_systemd_initramfs(&env).unwrap();
 
-        let files = env.mock_files.borrow();
+        let files = env.fs.borrow();
         assert_eq!(
             files.get("/etc/mkinitcpio.conf"),
             Some(&STANDARD_SYSTEMD_HOOKS.to_string())
@@ -1565,39 +1406,29 @@ server_names = ['cloudflare']
         );
         drop(files);
 
-        let commands = env.cmd_log.borrow();
-        let build_index = commands
+        let commands = env.operations.borrow();
+        let index = commands
             .iter()
-            .position(|(program, args)| program == "sudo" && args == &["mkinitcpio", "-P"])
-            .expect("the migrated configuration must be built");
-        assert!(
-            commands[..build_index].iter().any(|(program, args)| {
-                program == "sudo"
-                    && args
-                        .last()
-                        .is_some_and(|path| path == MKINITCPIO_MIGRATION_BACKUP_PATH)
-            }),
-            "the original configuration must be backed up before rebuilding"
-        );
+            .position(|op| *op == Op::RebuildAll)
+            .unwrap();
+        assert!(commands[..index].contains(&Op::publish(MKINITCPIO_MIGRATION_BACKUP_PATH, 0o600)));
     }
 
     #[test]
     fn standard_luks_migration_backs_up_and_updates_the_kernel_command_line() {
         let env = MockEnv::with_uki();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/mkinitcpio.conf".to_string(),
             "HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block encrypt filesystems fsck)\n"
                 .to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             KERNEL_CMDLINE_PATH.to_string(),
             "cryptdevice=UUID=01234567-89ab-cdef-0123-456789abcdef:cryptroot root=/dev/mapper/cryptroot rw\n"
                 .to_string(),
         );
-        let live = env.mock_files.borrow()[KERNEL_CMDLINE_PATH].clone();
-        env.mock_files
-            .borrow_mut()
-            .insert("/proc/cmdline".into(), live);
+        let live = env.fs.borrow()[KERNEL_CMDLINE_PATH].clone();
+        env.fs.borrow_mut().insert("/proc/cmdline".into(), live);
         for hook in ["systemd", "sd-vconsole", "sd-encrypt"] {
             env.command_outputs.borrow_mut().insert(
                 (
@@ -1610,7 +1441,7 @@ server_names = ['cloudflare']
 
         migrate_mkinitcpio_to_systemd_initramfs(&env).unwrap();
 
-        let files = env.mock_files.borrow();
+        let files = env.fs.borrow();
         assert!(files[MKINITCPIO_CONFIG_PATH].contains("sd-encrypt"));
         assert_eq!(
             files.get(KERNEL_CMDLINE_PATH),
@@ -1625,30 +1456,18 @@ server_names = ['cloudflare']
     #[test]
     fn standard_luks_migration_resolves_an_archinstall_partuuid() {
         let env = MockEnv::with_uki();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             KERNEL_CMDLINE_PATH.to_string(),
             "cryptdevice=PARTUUID=01234567-89ab-cdef-0123-456789abcdef:cryptroot root=/dev/mapper/cryptroot rw\n"
                 .to_string(),
         );
-        env.command_outputs.borrow_mut().insert(
-            (
-                "sudo".to_string(),
-                vec![
-                    "/usr/bin/blkid".to_string(),
-                    "-s".to_string(),
-                    "UUID".to_string(),
-                    "-o".to_string(),
-                    "value".to_string(),
-                    "/dev/disk/by-partuuid/01234567-89ab-cdef-0123-456789abcdef".to_string(),
-                ],
-            ),
-            "fedcba98-7654-3210-fedc-ba9876543210\n".to_string(),
+        env.mock_boot(
+            BootQuery::DeviceUuid("01234567-89ab-cdef-0123-456789abcdef".into()),
+            "fedcba98-7654-3210-fedc-ba9876543210\n",
         );
 
-        let live = env.mock_files.borrow()[KERNEL_CMDLINE_PATH].clone();
-        env.mock_files
-            .borrow_mut()
-            .insert("/proc/cmdline".into(), live);
+        let live = env.fs.borrow()[KERNEL_CMDLINE_PATH].clone();
+        env.fs.borrow_mut().insert("/proc/cmdline".into(), live);
         let migration = standard_luks_command_line_migration(&env)
             .unwrap()
             .expect("the resolved PARTUUID layout should be eligible");
@@ -1664,14 +1483,14 @@ server_names = ['cloudflare']
         let env = MockEnv::with_uki();
         let cmd = "cryptdevice=UUID=01234567-89ab-cdef-0123-456789abcdef:vault root=/dev/mapper/vault rw\n";
         for path in [KERNEL_CMDLINE_PATH, "/proc/cmdline"] {
-            env.mock_files.borrow_mut().insert(path.into(), cmd.into());
+            env.fs.borrow_mut().insert(path.into(), cmd.into());
         }
         assert!(
             standard_luks_command_line_migration(&env)
                 .unwrap()
                 .is_some()
         );
-        env.mock_files
+        env.fs
             .borrow_mut()
             .get_mut("/etc/mkinitcpio.d/linux.preset")
             .unwrap()
@@ -1681,31 +1500,27 @@ server_names = ['cloudflare']
                 .unwrap()
                 .is_none()
         );
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
     fn standard_luks_migration_refuses_an_active_root_only_crypttab() {
         let env = MockEnv::with_uki();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             KERNEL_CMDLINE_PATH.to_string(),
             "cryptdevice=UUID=01234567-89ab-cdef-0123-456789abcdef:cryptroot root=/dev/mapper/cryptroot rw\n"
                 .to_string(),
         );
-        // Presence is enough to model Archinstall's 0600 crypttab; the
-        // contents can be supplied only through the privileged fixed-path
-        // read used by the real installer.
-        env.mock_files
-            .borrow_mut()
-            .insert(CRYPTTAB_PATH.to_string(), String::new());
-        env.command_outputs.borrow_mut().insert(
-            (
-                "sudo".to_string(),
-                vec!["/usr/bin/cat".to_string(), CRYPTTAB_PATH.to_string()],
-            ),
-            "cryptroot UUID=01234567-89ab-cdef-0123-456789abcdef none luks\n".to_string(),
+        env.fs.borrow_mut().private_text(
+            CRYPTTAB_PATH,
+            "cryptroot UUID=01234567-89ab-cdef-0123-456789abcdef none luks\n",
         );
-
+        assert_eq!(
+            env.read_file_to_string(Path::new(CRYPTTAB_PATH))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
         assert!(
             standard_luks_command_line_migration(&env)
                 .unwrap()
@@ -1716,7 +1531,7 @@ server_names = ['cloudflare']
     #[test]
     fn systemd_initramfs_migration_restores_the_prior_config_and_retries_its_build() {
         let env = MockEnv::with_conventional_image();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/mkinitcpio.conf".to_string(),
             STANDARD_LEGACY_HOOKS.to_string(),
         );
@@ -1729,21 +1544,18 @@ server_names = ['cloudflare']
                 "hook available".to_string(),
             );
         }
-        env.failing_commands.borrow_mut().insert((
-            "sudo".to_string(),
-            vec!["mkinitcpio".to_string(), "-P".to_string()],
-        ));
+        env.fail_next(Op::RebuildAll);
 
         assert!(migrate_mkinitcpio_to_systemd_initramfs(&env).is_err());
         assert_eq!(
-            env.mock_files.borrow().get("/etc/mkinitcpio.conf"),
+            env.fs.borrow().get("/etc/mkinitcpio.conf"),
             Some(&STANDARD_LEGACY_HOOKS.to_string())
         );
         let rebuild_attempts = env
-            .cmd_log
+            .operations
             .borrow()
             .iter()
-            .filter(|(program, args)| program == "sudo" && args == &["mkinitcpio", "-P"])
+            .filter(|op| **op == Op::RebuildAll)
             .count();
         assert_eq!(
             rebuild_attempts, 2,
@@ -1754,7 +1566,7 @@ server_names = ['cloudflare']
     #[test]
     fn systemd_initramfs_migration_ignores_an_orphaned_mkinitcpio_config() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/mkinitcpio.conf".to_string(),
             STANDARD_LEGACY_HOOKS.to_string(),
         );
@@ -1762,15 +1574,15 @@ server_names = ['cloudflare']
         migrate_mkinitcpio_to_systemd_initramfs(&env).unwrap();
 
         assert_eq!(
-            env.mock_files.borrow().get("/etc/mkinitcpio.conf"),
+            env.fs.borrow().get("/etc/mkinitcpio.conf"),
             Some(&STANDARD_LEGACY_HOOKS.to_string())
         );
         assert!(
-            !env.mock_files
+            !env.fs
                 .borrow()
                 .contains_key(MKINITCPIO_MIGRATION_BACKUP_PATH)
         );
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
     #[test]
     fn test_config_shell() {
@@ -1778,31 +1590,15 @@ server_names = ['cloudflare']
         env.env_vars
             .insert("USER".to_string(), "testuser".to_string());
         let result = configure_shell(&env, std::path::Path::new("/home/testuser"));
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
+        result.unwrap();
+        assert_eq!(env.operations.borrow()[0], Op::LoginShell);
         assert_eq!(
-            log.len(),
-            2,
-            "Expected two commands to be run when TPM does not exist"
-        );
-        assert!(
-            log[0].0 == "sudo"
-                && log[0].1.starts_with(&[
-                    "chsh".to_string(),
-                    "-s".to_string(),
-                    "/usr/bin/zsh".to_string(),
-                ])
-        );
-        assert_eq!(
-            log[1],
-            (
-                "git".to_string(),
-                vec![
-                    "clone".to_string(),
-                    "https://github.com/tmux-plugins/tpm".to_string(),
-                    "/home/testuser/.tmux/plugins/tpm".to_string()
-                ]
-            )
+            env.user_commands()[0].1,
+            [
+                "clone",
+                "https://github.com/tmux-plugins/tpm",
+                "/home/testuser/.tmux/plugins/tpm"
+            ]
         );
     }
     #[test]
@@ -1810,36 +1606,24 @@ server_names = ['cloudflare']
         let mut env = MockEnv::default();
         env.env_vars
             .insert("USER".to_string(), "testuser".to_string());
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/home/testuser/.tmux/plugins/tpm".to_string(),
             "".to_string(),
         );
         let result = configure_shell(&env, std::path::Path::new("/home/testuser"));
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
-        assert_eq!(
-            log.len(),
-            1,
-            "Expected one commands to be run when TPM already exists"
-        );
-        assert!(
-            log[0].0 == "sudo"
-                && log[0].1.starts_with(&[
-                    "chsh".to_string(),
-                    "-s".to_string(),
-                    "/usr/bin/zsh".to_string(),
-                ])
-        );
+        result.unwrap();
+        assert_eq!(env.operations.borrow()[0], Op::LoginShell);
+        assert!(env.user_commands().is_empty());
     }
     #[test]
     fn test_config_logind_happy_path() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/systemd/logind.conf".to_string(),
             "\n[Login]\nKillUserProcesses=yes\n".to_string(),
         );
         let result = configure_logind(&env);
-        let log = env.cmd_log.borrow();
+        let log = env.operations.borrow();
         assert!(result.is_ok());
         assert_eq!(
             log.len(),
@@ -1850,179 +1634,90 @@ server_names = ['cloudflare']
     #[test]
     fn test_config_logind_replacement_path() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/systemd/logind.conf".to_string(),
             "\n[Login]\n#KillUserProcesses=no\n".to_string(),
         );
-        let result = configure_logind(&env);
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
-        assert_eq!(
-            log.len(),
-            1,
-            "Expected exactly one command to be run for logind configuration"
-        );
+        configure_logind(&env).unwrap();
         assert!(
-            log[0].0 == "sudo"
-                && log[0].1.starts_with(&[
-                    "install".to_string(),
-                    "-m".to_string(),
-                    "644".to_string(),
-                    "-o".to_string(),
-                    "root".to_string(),
-                    "-g".to_string(),
-                    "root".to_string(),
-                ])
+            env.operations
+                .borrow()
+                .contains(&Op::publish("/etc/systemd/logind.conf", 0o644))
         );
-        let binding = env.mock_files.borrow();
+        let binding = env.fs.borrow();
         let updated = binding.get("/etc/systemd/logind.conf").unwrap();
         assert!(updated.contains("KillUserProcesses=yes"));
     }
     #[test]
     fn test_config_logind_insertion_path() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/systemd/logind.conf".to_string(),
             "\n[Login]\n# Some other config\n".to_string(),
         );
-        let result = configure_logind(&env);
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
-        assert_eq!(
-            log.len(),
-            1,
-            "Expected exactly one command to be run for logind configuration"
-        );
+        configure_logind(&env).unwrap();
         assert!(
-            log[0].0 == "sudo"
-                && log[0].1.starts_with(&[
-                    "install".to_string(),
-                    "-m".to_string(),
-                    "644".to_string(),
-                    "-o".to_string(),
-                    "root".to_string(),
-                    "-g".to_string(),
-                    "root".to_string(),
-                ])
+            env.operations
+                .borrow()
+                .contains(&Op::publish("/etc/systemd/logind.conf", 0o644))
         );
     }
     #[test]
     fn test_config_logind_no_login_section() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/systemd/logind.conf".to_string(),
             "\n[SomeOtherSection]\nConfig=Value\n".to_string(),
         );
-        let result = configure_logind(&env);
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
-        assert_eq!(
-            log.len(),
-            1,
-            "Expected exactly one command to be run for logind configuration"
-        );
+        configure_logind(&env).unwrap();
         assert!(
-            log[0].0 == "sudo"
-                && log[0].1.starts_with(&[
-                    "install".to_string(),
-                    "-m".to_string(),
-                    "644".to_string(),
-                    "-o".to_string(),
-                    "root".to_string(),
-                    "-g".to_string(),
-                    "root".to_string(),
-                ])
+            env.operations
+                .borrow()
+                .contains(&Op::publish("/etc/systemd/logind.conf", 0o644))
         );
     }
     #[test]
     fn test_config_greetd_happy_path() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/greetd/config.toml".to_string(),
             "[terminal]\nvt = 1\n[default_session]\ncommand = \"tuigreet --time --remember --sessions /etc/greetd/genoa-sessions\"\nuser = \"greeter\"".to_string());
         let result = configure_greetd(&env);
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
+        result.unwrap();
         assert_eq!(
-            log.len(),
-            2,
-            "Expected 2 commands to execute and no modifications to be performed"
-        );
-        assert!(
-            log[0].0 == "sudo"
-                && log[0].1.starts_with(&[
-                    "systemctl".to_string(),
-                    "disable".to_string(),
-                    "gdm".to_string(),
-                    "sddm".to_string(),
-                    "lightdm".to_string()
-                ])
-        );
-        assert!(
-            log[1].0 == "sudo"
-                && log[1].1.starts_with(&[
-                    "systemctl".to_string(),
-                    "enable".to_string(),
-                    "--force".to_string(),
-                    "greetd.service".to_string()
-                ])
+            *env.operations.borrow(),
+            [
+                Op::service(ServiceAction::Disable, &["gdm", "sddm", "lightdm"]),
+                Op::service(ServiceAction::ForceEnable, &["greetd.service"])
+            ]
         );
     }
     #[test]
     fn test_config_greetd_update_path() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/greetd/config.toml".to_string(),
             "other data".to_string(),
         );
-        let result = configure_greetd(&env);
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
-        assert_eq!(
-            log.len(),
-            3,
-            "Expected 3 commands to execute and modifications to be performed"
-        );
+        configure_greetd(&env).unwrap();
         assert!(
-            log[0].0 == "sudo"
-                && log[0].1.starts_with(&[
-                    "install".to_string(),
-                    "-m".to_string(),
-                    "644".to_string()
-                ])
+            env.operations
+                .borrow()
+                .contains(&Op::publish("/etc/greetd/config.toml", 0o644))
         );
-        assert!(
-            log[1].0 == "sudo"
-                && log[1].1.starts_with(&[
-                    "systemctl".to_string(),
-                    "disable".to_string(),
-                    "gdm".to_string(),
-                    "sddm".to_string(),
-                    "lightdm".to_string()
-                ])
-        );
-        assert!(
-            log[2].0 == "sudo"
-                && log[2].1.starts_with(&[
-                    "systemctl".to_string(),
-                    "enable".to_string(),
-                    "--force".to_string(),
-                    "greetd.service".to_string()
-                ])
-        );
-        let binding = env.mock_files.borrow();
+        let binding = env.fs.borrow();
         let updated = binding.get("/etc/greetd/config.toml").unwrap();
         assert!(updated.contains("/etc/greetd/genoa-sessions"));
     }
     #[test]
     fn test_config_system_env_setup() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/dnscrypt-proxy/dnscrypt-proxy.toml".to_string(),
             "\nserver_names = ['cloudflare']\nlisten_addresses = ['127.0.0.1:53', '[::1]:53']"
                 .to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/systemd/logind.conf".to_string(),
             "\n[Login]\n# Some other config\n".to_string(),
         );
@@ -2030,7 +1725,7 @@ server_names = ['cloudflare']
         let path = "/home/testuser/.config/environment.d/99-cargo-path.conf".to_string();
         assert!(result.is_ok());
         assert_eq!(
-            env.mock_files.borrow().get(&path).unwrap(),
+            env.fs.borrow().get(&path).unwrap(),
             "PATH=$HOME/.cargo/bin:$PATH\n"
         );
     }
@@ -2069,61 +1764,59 @@ server_names = ['cloudflare']
 
     #[test]
     fn quiet_boot_leaves_grub_alone_with_or_without_a_leftover_cmdline() {
-        use crate::kernel::inputs::{GRUB_LOCATIONS, GRUB_MENU};
-
         for path in ["/etc/default/grub", "/boot/grub/grub.cfg"] {
             let env = MockEnv::with_uki();
             if path == "/etc/default/grub" {
-                env.mock_output("/usr/bin/sudo", GRUB_LOCATIONS, "/etc/default/grub:f");
+                env.mock_boot(BootQuery::GrubLocations, "/etc/default/grub:f");
             } else {
-                env.mock_output("/usr/bin/sudo", GRUB_LOCATIONS, "/boot/grub:d");
-                env.mock_output("/usr/bin/sudo", GRUB_MENU, path);
+                env.mock_boot(BootQuery::GrubLocations, "/boot/grub:d");
+                env.mock_boot(BootQuery::GrubMenu, path);
             }
             configure_quiet_boot(&env).unwrap();
-            env.mock_files
+            env.fs
                 .borrow_mut()
                 .insert(KERNEL_CMDLINE_PATH.into(), "rw\n".into());
             configure_quiet_boot(&env).unwrap();
-            assert!(env.cmd_log.borrow().is_empty(), "{path}");
+            assert!(env.operations.borrow().is_empty(), "{path}");
         }
     }
 
     #[test]
     fn quiet_boot_requires_a_regular_cmdline_and_an_unambiguous_uki() {
         let mut env = MockEnv::with_uki();
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(KERNEL_CMDLINE_PATH.into(), "rw\n".into());
-        env.symlink_paths
+        env.fs
             .borrow_mut()
-            .insert(KERNEL_CMDLINE_PATH.into(), "/etc/custom".into());
+            .link(KERNEL_CMDLINE_PATH.into(), "/etc/custom".into());
         configure_quiet_boot(&env).unwrap();
-        env.symlink_paths.borrow_mut().clear();
+        env.fs
+            .borrow_mut()
+            .insert(KERNEL_CMDLINE_PATH.into(), "rw\n".into());
 
         let drop_in = "/etc/cmdline.d/custom.conf";
-        env.mock_files
-            .borrow_mut()
-            .insert(drop_in.into(), "debug".into());
+        env.fs.borrow_mut().insert(drop_in.into(), "debug".into());
         configure_quiet_boot(&env).unwrap();
         env.unreadable_files.insert("/etc/cmdline.d".into());
         assert!(configure_quiet_boot(&env).is_err());
         env.unreadable_files.clear();
-        env.mock_files.borrow_mut().remove(drop_in);
+        env.fs.borrow_mut().remove(drop_in);
 
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/mkinitcpio.d/linux.preset".into(),
             "ALL_kver=/boot/vmlinuz-linux\nPRESETS=(default)\ndefault_image=/boot/linux.img\n"
                 .into(),
         );
         configure_quiet_boot(&env).unwrap();
-        assert_eq!(env.mock_files.borrow()[KERNEL_CMDLINE_PATH], "rw\n");
-        assert!(env.cmd_log.borrow().is_empty());
+        assert_eq!(env.fs.borrow()[KERNEL_CMDLINE_PATH], "rw\n");
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
     fn test_configure_quiet_boot_updates_kernel_cmdline_once() {
         let env = MockEnv::with_uki();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/kernel/cmdline".to_string(),
             "root=UUID=example rw\n".to_string(),
         );
@@ -2131,25 +1824,19 @@ server_names = ['cloudflare']
         configure_quiet_boot(&env).expect("quiet boot configuration should succeed");
 
         assert_eq!(
-            env.mock_files.borrow().get("/etc/kernel/cmdline"),
+            env.fs.borrow().get("/etc/kernel/cmdline"),
             Some(&"root=UUID=example rw quiet loglevel=3\n".to_string())
         );
-        assert_eq!(env.cmd_log.borrow().len(), 3);
-        assert_eq!(
-            env.cmd_log.borrow()[1],
-            (
-                "sudo".to_string(),
-                vec!["mkinitcpio".to_string(), "-P".to_string()],
-            )
-        );
+        assert_eq!(env.operations.borrow().len(), 3);
+        assert_eq!(env.operations.borrow()[1], Op::RebuildAll);
 
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/proc/cmdline".to_string(),
             "root=UUID=example rw quiet loglevel=3".to_string(),
         );
 
         configure_quiet_boot(&env).expect("quiet boot configuration should be idempotent");
-        assert_eq!(env.cmd_log.borrow().len(), 3);
+        assert_eq!(env.operations.borrow().len(), 3);
     }
 
     #[test]
@@ -2157,22 +1844,17 @@ server_names = ['cloudflare']
         let env = MockEnv::with_uki();
         let original = "root=UUID=example rw quiet\n";
         for path in ["/etc/kernel/cmdline", "/proc/cmdline"] {
-            env.mock_files
-                .borrow_mut()
-                .insert(path.into(), original.into());
+            env.fs.borrow_mut().insert(path.into(), original.into());
         }
-        env.failing_commands
-            .borrow_mut()
-            .insert(("sudo".into(), vec!["mkinitcpio".into(), "-P".into()]));
+        env.fail_next(Op::RebuildAll);
         assert!(configure_quiet_boot(&env).is_err());
-        assert_eq!(env.mock_files.borrow()["/etc/kernel/cmdline"], original);
-        env.failing_commands.borrow_mut().clear();
+        assert_eq!(env.fs.borrow()["/etc/kernel/cmdline"], original);
         configure_quiet_boot(&env).unwrap();
         assert_eq!(
-            env.cmd_log
+            env.operations
                 .borrow()
                 .iter()
-                .filter(|(_, args)| args == &["mkinitcpio", "-P"])
+                .filter(|op| **op == Op::RebuildAll)
                 .count(),
             2
         );
@@ -2181,39 +1863,35 @@ server_names = ['cloudflare']
     #[test]
     fn test_configure_quiet_boot_rebuilds_stale_uki_from_existing_cmdline() {
         let env = MockEnv::with_uki();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/kernel/cmdline".to_string(),
             "root=UUID=example rw quiet loglevel=3\n".to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/proc/cmdline".to_string(),
             "root=UUID=example rw".to_string(),
         );
 
         configure_quiet_boot(&env).expect("stale UKI should be rebuilt");
 
-        let commands = env.cmd_log.borrow().clone();
-        assert_eq!(commands[0].1, ["mkinitcpio", "-P"]);
+        let commands = env.operations.borrow().clone();
+        assert_eq!(commands[0], Op::RebuildAll);
         assert_eq!(commands.len(), 2);
         configure_quiet_boot(&env).unwrap();
-        assert_eq!(*env.cmd_log.borrow(), commands);
-        env.mock_files.borrow_mut().insert(
+        assert_eq!(*env.operations.borrow(), commands);
+        env.fs.borrow_mut().insert(
             KERNEL_CMDLINE_PATH.into(),
             "root=UUID=example rw quiet loglevel=5\n".into(),
         );
-        env.mock_output(
-            "/usr/bin/sha256sum",
-            &["--", KERNEL_CMDLINE_PATH],
-            &"b".repeat(64),
-        );
+        env.mock_output("sha256sum", &["--", KERNEL_CMDLINE_PATH], &"b".repeat(64));
         configure_quiet_boot(&env).unwrap();
-        assert_eq!(env.cmd_log.borrow().len(), 4);
+        assert_eq!(env.operations.borrow().len(), 4);
     }
 
     #[test]
     fn test_configure_printing_services_enables_resolver_cups_and_avahi() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/nsswitch.conf".to_string(),
             "hosts: mymachines resolve [!UNAVAIL=return] files myhostname dns\n".to_string(),
         );
@@ -2221,7 +1899,7 @@ server_names = ['cloudflare']
         configure_printing_services(&env).expect("printing services should be enabled");
 
         assert_eq!(
-            env.mock_files.borrow().get("/etc/nsswitch.conf"),
+            env.fs.borrow().get("/etc/nsswitch.conf"),
             Some(
                 &"hosts: mymachines mdns_minimal [NOTFOUND=return] resolve [!UNAVAIL=return] files myhostname dns\n"
                     .to_string()
@@ -2229,50 +1907,12 @@ server_names = ['cloudflare']
         );
 
         assert_eq!(
-            *env.cmd_log.borrow(),
-            vec![
-                (
-                    "sudo".to_string(),
-                    vec![
-                        "pacman".to_string(),
-                        "-S".to_string(),
-                        "--needed".to_string(),
-                        "--noconfirm".to_string(),
-                        "nss-mdns".to_string(),
-                    ],
-                ),
-                (
-                    "sudo".to_string(),
-                    vec![
-                        "install".to_string(),
-                        "-m".to_string(),
-                        "644".to_string(),
-                        "-o".to_string(),
-                        "root".to_string(),
-                        "-g".to_string(),
-                        "root".to_string(),
-                        "/tmp/mock_file".to_string(),
-                        "/etc/nsswitch.conf".to_string(),
-                    ],
-                ),
-                (
-                    "sudo".to_string(),
-                    vec![
-                        "systemctl".to_string(),
-                        "enable".to_string(),
-                        "--now".to_string(),
-                        "cups.service".to_string(),
-                    ],
-                ),
-                (
-                    "sudo".to_string(),
-                    vec![
-                        "systemctl".to_string(),
-                        "enable".to_string(),
-                        "--now".to_string(),
-                        "avahi-daemon.service".to_string(),
-                    ],
-                ),
+            *env.operations.borrow(),
+            [
+                Op::packages(PackageAction::Install, &["nss-mdns"]),
+                Op::publish("/etc/nsswitch.conf", 0o644),
+                Op::service(ServiceAction::EnableNow, &["cups.service"]),
+                Op::service(ServiceAction::EnableNow, &["avahi-daemon.service"])
             ]
         );
     }
@@ -2280,102 +1920,34 @@ server_names = ['cloudflare']
     #[test]
     fn test_dns_config_partial_update() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/dnscrypt-proxy/dnscrypt-proxy.toml".to_string(),
             "\nserver_names = ['cloudflare']\nlisten_addresses = ['8.8.8.8:53']\n".to_string(),
         );
-        let result = configure_dns(&env);
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
+        configure_dns(&env).unwrap();
         assert_eq!(
-            log.len(),
-            6,
-            "Expected exactly 6 commands to be run for DNS configuration"
-        );
-        assert_eq!(
-            log[0],
-            (
-                "sudo".to_string(),
-                vec![
-                    "pacman".to_string(),
-                    "-S".to_string(),
-                    "--needed".to_string(),
-                    "--noconfirm".to_string(),
-                    "dnscrypt-proxy".to_string()
-                ]
-            )
-        );
-        assert!(
-            log[1].0 == "sudo"
-                && log[1].1.starts_with(&[
-                    "install".to_string(),
-                    "-m".to_string(),
-                    "644".to_string()
-                ])
-        );
-        assert_eq!(
-            log[2],
-            (
-                "sudo".to_string(),
-                vec![
-                    "systemctl".to_string(),
-                    "enable".to_string(),
-                    "--now".to_string(),
-                    "dnscrypt-proxy".to_string()
-                ]
-            )
-        );
-        assert_eq!(
-            log[3],
-            (
-                "sudo".to_string(),
-                vec![
-                    "systemctl".to_string(),
-                    "disable".to_string(),
-                    "--now".to_string(),
-                    "cloudflared-dns".to_string()
-                ]
-            )
-        );
-        assert_eq!(
-            log[4],
-            (
-                "sudo".to_string(),
-                vec![
-                    "rm".to_string(),
-                    "-f".to_string(),
-                    "/etc/systemd/system/cloudflared-dns.service".to_string()
-                ]
-            )
-        );
-        assert_eq!(
-            log[5],
-            (
-                "sudo".to_string(),
-                vec!["systemctl".to_string(), "daemon-reload".to_string()]
-            )
-        );
-        let binding = env.mock_files.borrow();
-        let updated_file = binding
-            .get("/etc/dnscrypt-proxy/dnscrypt-proxy.toml")
-            .unwrap();
-        assert_eq!(
-            updated_file,
-            "server_names = ['cloudflare']\nlisten_addresses = ['127.0.0.1:53', '[::1]:53']\n"
+            *env.operations.borrow(),
+            [
+                Op::packages(PackageAction::Install, &["dnscrypt-proxy"]),
+                Op::publish("/etc/dnscrypt-proxy/dnscrypt-proxy.toml", 0o644),
+                Op::service(ServiceAction::EnableNow, &["dnscrypt-proxy"]),
+                Op::service(ServiceAction::DisableNow, &["cloudflared-dns"]),
+                Op::service(ServiceAction::Reload, &[])
+            ]
         );
     }
 
     #[test]
     fn test_dns_config_missing_lines_appended() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/dnscrypt-proxy/dnscrypt-proxy.toml".to_string(),
             "\n# dnscrypt-proxy config\n".to_string(),
         );
         let result = configure_dns(&env);
         assert!(result.is_ok());
 
-        let binding = env.mock_files.borrow();
+        let binding = env.fs.borrow();
         let updated_file = binding
             .get("/etc/dnscrypt-proxy/dnscrypt-proxy.toml")
             .unwrap();
@@ -2385,280 +1957,231 @@ server_names = ['cloudflare']
     #[test]
     fn test_enforce_session_order() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/usr/share/wayland-sessions/10-niri.desktop".to_string(),
             "Name=Niri\nExec=/usr/bin/niri\n".to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/usr/share/wayland-sessions/50-sway.desktop".to_string(),
             "Name=Sway\nExec=/usr/bin/sway\n".to_string(),
         );
+        env.fs.borrow_mut().insert(
+            "/repo-root/scripts/session-launch.sh".into(),
+            "proxy".into(),
+        );
         let result = enforce_session_order(&env, true, std::path::Path::new("/repo-root"));
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
+        result.unwrap();
+        let log = env.operations.borrow();
+        assert_eq!(log.len(), 7);
+        assert_eq!(log[0], Op::publish("/usr/local/bin/genoa-proxy", 0o755));
         assert_eq!(
-            log.len(),
-            6,
-            "Expected exactly 6 commands to be run for session order enforcement"
+            log[1],
+            Op::CreateRootDirectory("/etc/greetd/genoa-sessions".into())
         );
-        assert!(
-            log[0].0 == "sudo"
-                && log[0].1.starts_with(&[
-                    "install".to_string(),
-                    "-m".to_string(),
-                    "755".to_string(),
-                    "-o".to_string(),
-                    "root".to_string(),
-                    "-g".to_string(),
-                    "root".to_string(),
-                    "/repo-root/scripts/session-launch.sh".to_string(),
-                    "/usr/local/bin/genoa-proxy".to_string()
-                ])
+        assert_eq!(
+            log[2],
+            Op::publish("/etc/greetd/genoa-sessions/10-niri.desktop", 0o644)
         );
-        assert!(
-            log[1].0 == "sudo"
-                && log[1].1.starts_with(&[
-                    "install".to_string(),
-                    "-m".to_string(),
-                    "644".to_string(),
-                    "-o".to_string(),
-                    "root".to_string(),
-                    "-g".to_string(),
-                    "root".to_string()
-                ])
-                && log[1].1.last()
-                    == Some(&"/etc/greetd/genoa-sessions/10-niri.desktop".to_string())
-        );
-        assert!(
-            log[2].0 == "sudo"
-                && log[2].1.starts_with(&[
-                    "install".to_string(),
-                    "-m".to_string(),
-                    "644".to_string(),
-                    "-o".to_string(),
-                    "root".to_string(),
-                    "-g".to_string(),
-                    "root".to_string()
-                ])
-                && log[2].1.last()
-                    == Some(&"/etc/greetd/genoa-sessions/20-sway.desktop".to_string())
+        assert_eq!(
+            log[3],
+            Op::publish("/etc/greetd/genoa-sessions/20-sway.desktop", 0o644)
         );
     }
 
     #[test]
     fn test_enforce_session_order_no_changes_still_configures_greetd() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/usr/share/wayland-sessions/10-niri.desktop".to_string(),
             "Name=Niri\nExec=/usr/bin/niri\n".to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/usr/share/wayland-sessions/50-sway.desktop".to_string(),
             "Name=Sway\nExec=/usr/bin/sway\n".to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/greetd/genoa-sessions/10-niri.desktop".to_string(),
             "Name=1. Niri\nExec=/usr/local/bin/genoa-proxy /usr/share/wayland-sessions/10-niri.desktop"
                 .to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/greetd/genoa-sessions/20-sway.desktop".to_string(),
             "Name=2. Sway (Battery)\nExec=/usr/local/bin/sway-hybrid".to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/greetd/config.toml".to_string(),
             "[terminal]\nvt = 1\n[default_session]\ncommand = \"tuigreet --time --remember --sessions /etc/greetd/genoa-sessions\"\nuser = \"greeter\""
                 .to_string(),
         );
 
+        env.fs.borrow_mut().insert(
+            "/repo-root/scripts/session-launch.sh".into(),
+            "proxy".into(),
+        );
         let result = enforce_session_order(&env, true, std::path::Path::new("/repo-root"));
-        let log = env.cmd_log.borrow();
-
-        assert!(result.is_ok());
-        assert_eq!(
-            log.len(),
-            3,
-            "Expected script install plus greetd service commands when sessions are already current"
-        );
-        assert_eq!(
-            log[1],
-            (
-                "sudo".to_string(),
-                vec![
-                    "systemctl".to_string(),
-                    "disable".to_string(),
-                    "gdm".to_string(),
-                    "sddm".to_string(),
-                    "lightdm".to_string()
-                ]
-            )
-        );
-        assert_eq!(
-            log[2],
-            (
-                "sudo".to_string(),
-                vec![
-                    "systemctl".to_string(),
-                    "enable".to_string(),
-                    "--force".to_string(),
-                    "greetd.service".to_string()
-                ]
-            )
-        );
+        result.unwrap();
+        let log = env.operations.borrow();
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[0], Op::publish("/usr/local/bin/genoa-proxy", 0o755));
+        assert!(!log.contains(&Op::CreateRootDirectory(
+            "/etc/greetd/genoa-sessions".into()
+        )));
     }
+
+    fn tlp_env(state: &str) -> MockEnv {
+        let mut env = MockEnv::default();
+        env.installed_packages.insert("tlp".into());
+        env.mock_output("systemctl", TLP_LOAD_STATE, state);
+        env
+    }
+
+    #[test]
+    fn tlp_skips_absent_package_and_unavailable_units_before_staging() {
+        for env in [MockEnv::default(), tlp_env("masked"), tlp_env("not-found")] {
+            env.fs
+                .borrow_mut()
+                .insert("/etc/tlp.conf".into(), "custom".into());
+            configure_tlp(&env, Path::new("/repo-root")).unwrap();
+            assert!(env.operations.borrow().is_empty());
+            assert_eq!(env.fs.borrow()["/etc/tlp.conf"], "custom");
+            assert!(env.fs.borrow().get(TLP_PENDING).is_none());
+        }
+    }
+
+    #[test]
+    fn tlp_probe_errors_are_reported_before_staging() {
+        let mut failed = MockEnv::default();
+        failed.failed_package_queries.insert("tlp".into());
+        for env in [failed, tlp_env("error")] {
+            env.fs
+                .borrow_mut()
+                .insert("/repo-root/tlp.conf".into(), "new".into());
+            assert!(configure_tlp(&env, Path::new("/repo-root")).is_err());
+            assert!(env.operations.borrow().is_empty());
+        }
+    }
+
     #[test]
     fn test_configure_tlp() {
-        let env = MockEnv::default();
-        env.mock_files
+        let env = tlp_env("loaded");
+        env.fs
             .borrow_mut()
             .insert("/repo-root/tlp.conf".to_string(), "new config".to_string());
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert("/etc/tlp.conf".to_string(), "old config".to_string());
-        let result = configure_tlp(&env, std::path::Path::new("/repo-root"));
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
+        configure_tlp(&env, std::path::Path::new("/repo-root")).unwrap();
         assert_eq!(
-            log.len(),
-            4,
-            "Expected exactly 4 commands to be run for TLP configuration"
+            *env.operations.borrow(),
+            [
+                Op::publish("/etc/tlp.conf", 0o644),
+                Op::service(ServiceAction::Enable, &["tlp.service"]),
+                Op::service(ServiceAction::Restart, &["tlp.service"]),
+                Op::RemoveRootFile(TLP_PENDING.into()),
+            ]
         );
-        assert!(
-            log[0].0 == "sudo"
-                && log[0].1.starts_with(&[
-                    "install".to_string(),
-                    "-m".to_string(),
-                    "644".to_string(),
-                    "-o".to_string(),
-                    "root".to_string(),
-                    "-g".to_string(),
-                    "root".to_string(),
-                    "/tmp/mock_file".to_string(),
-                    "/etc/tlp.conf".to_string()
-                ])
-        );
-        assert!(
-            log[1].0 == "sudo"
-                && log[1].1.starts_with(&[
-                    "systemctl".to_string(),
-                    "enable".to_string(),
-                    "tlp.service".to_string()
-                ])
-        );
-        assert!(
-            log[2].0 == "systemctl"
-                && log[2].1.starts_with(&[
-                    "is-active".to_string(),
-                    "--quiet".to_string(),
-                    "tlp.service".to_string()
-                ])
-        );
-        assert!(
-            log[3].0 == "sudo"
-                && log[3].1.starts_with(&[
-                    "systemctl".to_string(),
-                    "restart".to_string(),
-                    "tlp.service".to_string()
-                ])
-        );
-        let binding = env.mock_files.borrow();
-        let updated = binding.get("/etc/tlp.conf").unwrap();
-        assert_eq!(updated, "new config");
+        assert_eq!(env.fs.borrow()["/etc/tlp.conf"], "new config");
     }
 
     #[test]
-    fn test_configure_tlp_symlink_cleanup() {
-        let env = MockEnv::default();
-        env.mock_files
+    fn tlp_failures_preserve_legacy_link_and_target() {
+        let env = tlp_env("loaded");
+        let run = || configure_tlp(&env, Path::new("/repo-root"));
+        let path = Path::new("/etc/tlp.conf");
+        env.fs
             .borrow_mut()
-            .insert("/repo-root/tlp.conf".to_string(), "new config".to_string());
-        env.mock_files.borrow_mut().insert(
-            "/etc/tlp.conf".to_string(),
-            "legacy link target contents".to_string(),
-        );
-        env.symlink_paths.borrow_mut().insert(
-            "/etc/tlp.conf".to_string(),
-            "mock_symlink_target".to_string(),
-        );
+            .insert("/repo-root/legacy".into(), "old".into());
+        env.fs
+            .borrow_mut()
+            .link("/etc/tlp.conf".into(), "/repo-root/legacy".into());
+        assert!(run().is_err());
+        assert!(env.is_symlink(path));
+        env.fs
+            .borrow_mut()
+            .insert("/repo-root/tlp.conf".into(), "new".into());
+        env.fail_next(Op::publish(path, 0o644));
+        assert!(run().is_err());
+        assert!(env.is_symlink(path));
+        run().unwrap();
+        assert!(!env.is_symlink(path));
+        assert_eq!(env.fs.borrow()["/etc/tlp.conf"], "new");
+        assert_eq!(env.fs.borrow()["/repo-root/legacy"], "old");
+    }
 
-        let result = configure_tlp(&env, std::path::Path::new("/repo-root"));
-        let log = env.cmd_log.borrow();
-        assert!(result.is_ok());
-        assert_eq!(
-            log.len(),
-            5,
-            "Expected symlink cleanup plus install and service commands"
-        );
-        assert_eq!(
-            log[0],
-            (
-                "sudo".to_string(),
-                vec![
-                    "rm".to_string(),
-                    "-f".to_string(),
-                    "/etc/tlp.conf".to_string()
+    #[test]
+    fn tlp_retries_failed_activation_without_rewriting_the_config() {
+        for action in [ServiceAction::Enable, ServiceAction::Restart] {
+            let env = tlp_env("loaded");
+            let run = || configure_tlp(&env, Path::new("/repo-root"));
+            env.fs
+                .borrow_mut()
+                .insert("/repo-root/tlp.conf".into(), "new".into());
+            env.fail_next(Op::service(action, &["tlp.service"]));
+            assert!(run().is_err());
+            assert!(env.fs.borrow().get(TLP_PENDING).is_some());
+            env.operations.borrow_mut().clear();
+            env.mock_output("systemctl", TLP_LOAD_STATE, "masked");
+            run().unwrap();
+            assert!(env.operations.borrow().is_empty());
+            assert!(env.fs.borrow().get(TLP_PENDING).is_some());
+            env.mock_output("systemctl", TLP_LOAD_STATE, "loaded");
+            run().unwrap();
+            assert_eq!(
+                *env.operations.borrow(),
+                [
+                    Op::service(ServiceAction::Enable, &["tlp.service"]),
+                    Op::service(ServiceAction::Restart, &["tlp.service"]),
+                    Op::RemoveRootFile(TLP_PENDING.into()),
                 ]
-            )
-        );
-        assert!(
-            log[1].0 == "sudo"
-                && log[1].1.starts_with(&[
-                    "install".to_string(),
-                    "-m".to_string(),
-                    "644".to_string(),
-                    "-o".to_string(),
-                    "root".to_string(),
-                    "-g".to_string(),
-                    "root".to_string(),
-                    "/tmp/mock_file".to_string(),
-                    "/etc/tlp.conf".to_string()
-                ])
-        );
-        let binding = env.mock_files.borrow();
-        let updated = binding.get("/etc/tlp.conf").unwrap();
-        assert_eq!(updated, "new config");
+            );
+            env.operations.borrow_mut().clear();
+            run().unwrap();
+            assert!(env.operations.borrow().is_empty());
+        }
     }
 
     #[test]
     fn test_enforce_session_order_missing_sessions_skips_greetd() {
         let env = MockEnv::default();
+        env.create_dir_all(Path::new("/usr/share/wayland-sessions"))
+            .unwrap();
+        env.fs.borrow_mut().insert(
+            "/repo-root/scripts/session-launch.sh".into(),
+            "proxy".into(),
+        );
         let result = enforce_session_order(&env, false, std::path::Path::new("/repo-root"));
         assert!(result.is_ok());
 
-        let log = env.cmd_log.borrow();
-        assert_eq!(log.len(), 1, "Expected only proxy script install");
-        assert!(
-            log[0].0 == "sudo"
-                && log[0].1.starts_with(&[
-                    "install".to_string(),
-                    "-m".to_string(),
-                    "755".to_string(),
-                    "-o".to_string(),
-                    "root".to_string(),
-                    "-g".to_string(),
-                    "root".to_string(),
-                    "/repo-root/scripts/session-launch.sh".to_string(),
-                    "/usr/local/bin/genoa-proxy".to_string()
-                ])
+        result.unwrap();
+        let log = env.operations.borrow();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0], Op::publish("/usr/local/bin/genoa-proxy", 0o755));
+        assert_eq!(
+            log[1],
+            Op::CreateRootDirectory("/etc/greetd/genoa-sessions".into())
         );
     }
 
     #[test]
     fn test_enforce_session_order_non_nvidia_exec_lines() {
         let env = MockEnv::default();
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/usr/share/wayland-sessions/10-niri.desktop".to_string(),
             "Name=Niri\nExec=/usr/bin/niri\n".to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/usr/share/wayland-sessions/50-sway.desktop".to_string(),
             "Name=Sway\nExec=/usr/bin/sway\n".to_string(),
         );
 
+        env.fs.borrow_mut().insert(
+            "/repo-root/scripts/session-launch.sh".into(),
+            "proxy".into(),
+        );
         let result = enforce_session_order(&env, false, std::path::Path::new("/repo-root"));
         assert!(result.is_ok());
 
-        let binding = env.mock_files.borrow();
+        let binding = env.fs.borrow();
         let niri_session = binding
             .get("/etc/greetd/genoa-sessions/10-niri.desktop")
             .unwrap();

@@ -5,11 +5,11 @@ use super::{
     MKINITCPIO_CONFIG_PATH, MKINITCPIO_MIGRATION_BACKUP_PATH, SystemdHookMigration,
     inspect_systemd_hook_migration, plan_luks_migration,
 };
-use crate::{CmdExecutor, kernel};
+use crate::{kernel, traits::*};
 use std::io::{Error, ErrorKind, Result};
 use std::path::Path;
 
-const PENDING: &str = "/etc/genoa/migrations/luks-initramfs.pending";
+const PENDING: &str = MigrationFile::LuksPending.path();
 const VERSION: &str = "systemd-initramfs-v1\n";
 
 pub(super) fn manual_recovery() -> Error {
@@ -18,35 +18,23 @@ pub(super) fn manual_recovery() -> Error {
     ))
 }
 
-pub(super) fn pending(sys: &impl CmdExecutor) -> Result<bool> {
-    let path = Path::new(PENDING);
-    if sys.is_regular_file(path)? {
-        return match sys.read_small_file(path, VERSION.len()) {
-            Ok(text) if text == VERSION => Ok(true),
-            Err(error) if error.kind() != ErrorKind::InvalidData => Err(error),
-            _ => Err(manual_recovery()),
-        };
-    }
-    if sys.path_exists(path) || sys.is_symlink(path) {
-        return Err(manual_recovery());
-    }
-    Ok(false)
-}
-
-fn backup(sys: &impl CmdExecutor, path: &'static str) -> Result<String> {
-    if !sys.is_regular_file(Path::new(path))? {
-        return Err(manual_recovery());
-    }
-    match sys.read_file_to_string(Path::new(path)) {
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-            sys.command_output("/usr/bin/sudo", &["/usr/bin/cat", "--", path])
-        }
-        result => result,
+pub(super) fn pending(sys: &impl BootManager) -> Result<bool> {
+    match sys.read_migration(MigrationFile::LuksPending) {
+        Ok(None) => Ok(false),
+        Ok(Some(text)) if text == VERSION => Ok(true),
+        Err(e) if !matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::InvalidInput) => Err(e),
+        _ => Err(manual_recovery()),
     }
 }
 
-pub(super) fn resume(sys: &impl CmdExecutor) -> Result<()> {
-    let old = backup(sys, MKINITCPIO_MIGRATION_BACKUP_PATH)?;
+fn backup(sys: &impl BootManager, file: MigrationFile) -> Result<String> {
+    sys.read_migration(file)?.ok_or_else(manual_recovery)
+}
+
+pub(super) fn resume(
+    sys: &(impl SystemProbe + UserCommands + RootFiles + BootManager),
+) -> Result<()> {
+    let old = backup(sys, MigrationFile::InitramfsBackup)?;
     let SystemdHookMigration::Upgrade {
         config,
         migrates_luks_command_line: true,
@@ -54,14 +42,14 @@ pub(super) fn resume(sys: &impl CmdExecutor) -> Result<()> {
     else {
         return Err(manual_recovery());
     };
-    let original = backup(sys, LUKS_CMDLINE_MIGRATION_BACKUP_PATH)?;
+    let original = backup(sys, MigrationFile::CmdlineBackup)?;
     let migration = plan_luks_migration(sys, original)?.ok_or_else(manual_recovery)?;
     println!("   🔐 Finishing the interrupted LUKS migration...");
     apply(sys, &old, &config, Some(&migration), true)
 }
 
 fn check_source(
-    sys: &impl CmdExecutor,
+    sys: &impl SystemProbe,
     path: &str,
     expected: &str,
     alternate: Option<&str>,
@@ -79,20 +67,8 @@ fn check_source(
     )))
 }
 
-fn save_backup(sys: &impl CmdExecutor, path: &str, contents: &str) -> Result<()> {
-    let path = Path::new(path);
-    if sys.is_symlink(path) || (sys.path_exists(path) && !sys.is_regular_file(path)?) {
-        return Err(Error::other(format!(
-            "Unexpected backup at {}",
-            path.display()
-        )));
-    }
-    sys.install_string_to_root_file(path, contents, "600")?;
-    Ok(())
-}
-
 pub(super) fn apply(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserCommands + RootFiles + BootManager),
     old: &str,
     new: &str,
     luks: Option<&LuksCommandLineMigration>,
@@ -108,9 +84,13 @@ pub(super) fn apply(
 
     if !retry {
         sys.create_root_dir_all(Path::new("/etc/genoa/migrations"))?;
-        save_backup(sys, MKINITCPIO_MIGRATION_BACKUP_PATH, old)?;
+        sys.install_string_to_root_file(Path::new(MKINITCPIO_MIGRATION_BACKUP_PATH), old, "600")?;
         if let Some(plan) = luks {
-            save_backup(sys, LUKS_CMDLINE_MIGRATION_BACKUP_PATH, &plan.original)?;
+            sys.install_string_to_root_file(
+                Path::new(LUKS_CMDLINE_MIGRATION_BACKUP_PATH),
+                &plan.original,
+                "600",
+            )?;
         }
     }
     check_source(sys, MKINITCPIO_CONFIG_PATH, old, retry.then_some(new))?;
@@ -135,7 +115,14 @@ pub(super) fn apply(
         && let Err(error) =
             sys.install_string_to_root_file(Path::new(KERNEL_CMDLINE_PATH), &plan.updated, "644")
     {
-        if retry {
+        // A missing reply or a failed directory sync may leave the new
+        // command line visible. Never undo just the matching hooks then.
+        if retry
+            || error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<crate::root_protocol::Failure>())
+                .is_some_and(|e| !matches!(e, crate::root_protocol::Failure::Rejected(_)))
+        {
             return Err(Error::other(format!(
                 "LUKS command line write failed: {error}. {} Do not reboot until repaired.",
                 manual_recovery()
@@ -170,7 +157,7 @@ pub(super) fn apply(
 }
 
 fn recover_hook_migration(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserCommands + RootFiles + BootManager),
     old: &str,
     new: &str,
     luks: Option<&LuksCommandLineMigration>,
@@ -221,7 +208,11 @@ fn recover_hook_migration(
 
 // A successful build does not tell us whether the inputs changed while
 // mkinitcpio was running. Keep the backups and marker for manual recovery.
-fn finish_luks_migration(sys: &impl CmdExecutor, hooks: &str, cmdline: &str) -> Result<()> {
+fn finish_luks_migration(
+    sys: &(impl SystemProbe + RootFiles + BootManager),
+    hooks: &str,
+    cmdline: &str,
+) -> Result<()> {
     check_source(sys, MKINITCPIO_CONFIG_PATH, hooks, None)?;
     check_source(sys, KERNEL_CMDLINE_PATH, cmdline, None)?;
     if !pending(sys)? || !sys.remove_root_regular_file(Path::new(PENDING))? {
@@ -233,6 +224,7 @@ fn finish_luks_migration(sys: &impl CmdExecutor, hooks: &str, cmdline: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mock_env::Operation as Op;
     use crate::{mock_env::MockEnv, session::migrate_mkinitcpio_to_systemd_initramfs as migrate};
 
     const OLD: &str = "HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block encrypt filesystems fsck)\n";
@@ -249,7 +241,7 @@ mod tests {
             (KERNEL_CMDLINE_PATH, CMD),
             ("/proc/cmdline", CMD),
         ] {
-            env.mock_files.borrow_mut().insert(file.into(), text.into());
+            env.fs.borrow_mut().insert(file.into(), text.into());
         }
         for hook in ["systemd", "sd-vconsole", "sd-encrypt"] {
             env.command_outputs.borrow_mut().insert(
@@ -269,46 +261,39 @@ mod tests {
             (MKINITCPIO_CONFIG_PATH, hooks),
             (KERNEL_CMDLINE_PATH, cmd),
         ] {
-            env.mock_files.borrow_mut().insert(file.into(), text.into());
+            env.fs.borrow_mut().insert(file.into(), text.into());
         }
         env
     }
 
     #[test]
     fn retry_requires_the_same_managed_boot_path() {
-        use kernel::inputs::{GRUB_LOCATIONS, GRUB_MENU, LOADER_INFO};
+        use kernel::inputs::LOADER_INFO;
 
         let assert_stopped = |env: &MockEnv| {
-            let before = env.mock_files.borrow().clone();
+            let before = env.fs.borrow().clone();
             assert!(migrate(env).unwrap_err().to_string().contains(PENDING));
-            assert_eq!(*env.mock_files.borrow(), before);
-            assert!(env.cmd_log.borrow().is_empty());
+            assert_eq!(*env.fs.borrow(), before);
+            assert!(env.operations.borrow().is_empty());
         };
 
         let env = interrupted(NEW, CMD);
-        env.mock_files.borrow_mut().remove(LOADER_INFO);
+        env.fs.borrow_mut().remove(LOADER_INFO);
         assert_stopped(&env);
 
         let env = interrupted(NEW, CMD);
-        env.mock_output("/usr/bin/sudo", GRUB_LOCATIONS, "/boot/grub:d");
-        env.mock_output("/usr/bin/sudo", GRUB_MENU, "/boot/grub/grub.cfg");
+        env.mock_boot(BootQuery::GrubLocations, "/boot/grub:d");
+        env.mock_boot(BootQuery::GrubMenu, "/boot/grub/grub.cfg");
         assert_stopped(&env);
-        env.failing_commands.borrow_mut().insert((
-            "/usr/bin/sudo".into(),
-            GRUB_MENU.iter().map(|arg| (*arg).to_owned()).collect(),
-        ));
+        env.boot_outputs.borrow_mut().remove(&BootQuery::GrubMenu);
         assert_stopped(&env);
 
         let env = interrupted(NEW, CMD);
-        env.mock_output(
-            "sudo",
-            &["/usr/bin/bootctl", "--print-stub-path"],
-            "/boot/EFI/Linux/other.efi",
-        );
+        env.mock_boot(BootQuery::StubPath, "/boot/EFI/Linux/other.efi");
         assert_stopped(&env);
 
         let env = interrupted(NEW, CMD);
-        env.mock_files
+        env.fs
             .borrow_mut()
             .get_mut("/etc/mkinitcpio.d/linux.preset")
             .unwrap()
@@ -325,13 +310,13 @@ mod tests {
             ErrorKind::PermissionDenied
         );
         env.unreadable_files.clear();
-        env.symlink_paths.borrow_mut().insert(
+        env.fs.borrow_mut().link(
             "/etc/mkinitcpio.d/linux.preset".into(),
             "/etc/custom.preset".into(),
         );
         assert!(migrate(&env).is_err());
         assert!(pending(&env).unwrap());
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
@@ -342,17 +327,15 @@ mod tests {
             (LUKS_CMDLINE_MIGRATION_BACKUP_PATH, CMD),
         ] {
             env.unreadable_files.insert(path.into());
-            env.mock_output("/usr/bin/sudo", &["/usr/bin/cat", "--", path], contents);
-            env.symlink_paths
-                .borrow_mut()
-                .insert(path.into(), "/other".into());
+
+            env.fs.borrow_mut().link(path.into(), "/other".into());
             assert!(migrate(&env).is_err());
             assert!(pending(&env).unwrap());
-            assert!(env.cmd_log.borrow().is_empty());
-            env.symlink_paths.borrow_mut().clear();
+            assert!(env.operations.borrow().is_empty());
+            env.fs.borrow_mut().insert(path.into(), contents.into());
         }
         migrate(&env).unwrap();
-        assert_eq!(env.mock_files.borrow()[KERNEL_CMDLINE_PATH], UPDATED);
+        assert_eq!(env.fs.borrow()[KERNEL_CMDLINE_PATH], UPDATED);
         assert!(!pending(&env).unwrap());
     }
 
@@ -378,11 +361,11 @@ mod tests {
             let result = recover_hook_migration(&env, OLD, NEW, Some(&plan), retry, &state);
             assert_eq!(result.is_ok(), complete, "{state:?}, retry={retry}");
             assert_eq!(pending(&env).unwrap(), !complete);
-            let files = env.mock_files.borrow();
+            let files = env.fs.borrow();
             if !complete {
                 assert_eq!(files[MKINITCPIO_CONFIG_PATH], NEW);
                 assert_eq!(files[KERNEL_CMDLINE_PATH], UPDATED);
-                assert!(env.cmd_log.borrow().is_empty());
+                assert!(env.operations.borrow().is_empty());
             } else {
                 assert_eq!(files[MKINITCPIO_CONFIG_PATH], OLD);
                 assert_eq!(files[KERNEL_CMDLINE_PATH], CMD);
@@ -393,7 +376,7 @@ mod tests {
     #[test]
     fn preflight_failure_after_booting_the_new_uki_keeps_both_inputs() {
         let env = interrupted(NEW, UPDATED);
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert("/proc/cmdline".into(), UPDATED.into());
         kernel::mock_firmware(&env, 2);
@@ -401,10 +384,10 @@ mod tests {
         let error = migrate(&env).unwrap_err().to_string();
         assert!(error.contains("Unexpected Secure Boot firmware value"));
         assert!(error.contains(PENDING));
-        assert_eq!(env.mock_files.borrow()[MKINITCPIO_CONFIG_PATH], NEW);
-        assert_eq!(env.mock_files.borrow()[KERNEL_CMDLINE_PATH], UPDATED);
+        assert_eq!(env.fs.borrow()[MKINITCPIO_CONFIG_PATH], NEW);
+        assert_eq!(env.fs.borrow()[KERNEL_CMDLINE_PATH], UPDATED);
         assert!(pending(&env).unwrap());
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
 
         kernel::mock_firmware(&env, 0);
         migrate(&env).unwrap();
@@ -418,8 +401,8 @@ mod tests {
         let error = migrate(&env).unwrap_err().to_string();
         assert!(error.contains("Unexpected Secure Boot firmware value"));
         assert!(error.contains("Original configuration restored"));
-        assert_eq!(env.mock_files.borrow()[MKINITCPIO_CONFIG_PATH], OLD);
-        assert_eq!(env.mock_files.borrow()[KERNEL_CMDLINE_PATH], CMD);
+        assert_eq!(env.fs.borrow()[MKINITCPIO_CONFIG_PATH], OLD);
+        assert_eq!(env.fs.borrow()[KERNEL_CMDLINE_PATH], CMD);
         assert!(!pending(&env).unwrap());
     }
 
@@ -430,7 +413,7 @@ mod tests {
                 *env.edit_during_rebuild.borrow_mut() = Some((path.into(), "admin edit".into()));
                 let error = migrate(&env).unwrap_err().to_string();
                 assert!(error.contains(path), "{error}");
-                let files = env.mock_files.borrow();
+                let files = env.fs.borrow();
                 assert_eq!(files[path], "admin edit");
                 assert_eq!(files[MKINITCPIO_MIGRATION_BACKUP_PATH], OLD);
                 assert_eq!(files[LUKS_CMDLINE_MIGRATION_BACKUP_PATH], CMD);
@@ -450,9 +433,9 @@ mod tests {
     #[test]
     fn failed_rebuild_or_an_edit_during_rollback_keeps_the_marker() {
         let env = fixture();
-        env.failing_commands
-            .borrow_mut()
-            .insert(("sudo".into(), vec!["mkinitcpio".into(), "-P".into()]));
+        // Fail both the new build and the recovery build.
+        env.fail_next(Op::RebuildAll);
+        env.fail_next(Op::RebuildAll);
         let error = migrate(&env).unwrap_err().to_string();
         assert!(error.contains("rebuilding the original initramfs failed"));
         assert!(pending(&env).unwrap());
@@ -474,16 +457,14 @@ mod tests {
             .is_err()
         );
         assert!(pending(&env).unwrap());
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
     fn live_arguments_allow_apostrophes_but_keep_the_unlock_guards() {
         let env = fixture();
         let eligible = |live: String| {
-            env.mock_files
-                .borrow_mut()
-                .insert("/proc/cmdline".into(), live);
+            env.fs.borrow_mut().insert("/proc/cmdline".into(), live);
             plan_luks_migration(&env, CMD.into()).unwrap().is_some()
         };
         assert!(eligible(format!("# label=O'Brien {CMD}")));
@@ -510,14 +491,14 @@ mod tests {
             assert!(!eligible(format!("{CMD} label=O'Brien {extra}")), "{extra}");
         }
         let env = interrupted(NEW, UPDATED);
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/proc/cmdline".into(),
             UPDATED.replace("rd.luks.name=", r#""rd.luks.name=""#),
         );
         assert!(migrate(&env).is_err());
         assert!(pending(&env).unwrap());
-        assert!(env.cmd_log.borrow().is_empty());
-        env.mock_files.borrow_mut().insert(
+        assert!(env.operations.borrow().is_empty());
+        env.fs.borrow_mut().insert(
             "/proc/cmdline".into(),
             UPDATED.replace("root=/dev/mapper/vault", r#"root="/dev/mapper/vault""#),
         );
@@ -530,19 +511,16 @@ mod tests {
         for (hooks, cmd) in [(OLD, CMD), (NEW, CMD), (NEW, UPDATED), (OLD, UPDATED)] {
             let env = interrupted(hooks, cmd);
             migrate(&env).unwrap();
-            assert_eq!(env.mock_files.borrow()[MKINITCPIO_CONFIG_PATH], NEW);
-            assert_eq!(env.mock_files.borrow()[KERNEL_CMDLINE_PATH], UPDATED);
-            assert_eq!(
-                env.mock_files.borrow()[MKINITCPIO_MIGRATION_BACKUP_PATH],
-                OLD
-            );
+            assert_eq!(env.fs.borrow()[MKINITCPIO_CONFIG_PATH], NEW);
+            assert_eq!(env.fs.borrow()[KERNEL_CMDLINE_PATH], UPDATED);
+            assert_eq!(env.fs.borrow()[MKINITCPIO_MIGRATION_BACKUP_PATH], OLD);
             assert!(!pending(&env).unwrap());
             migrate(&env).unwrap();
             assert_eq!(
-                env.cmd_log
+                env.operations
                     .borrow()
                     .iter()
-                    .filter(|(_, args)| args == &["mkinitcpio", "-P"])
+                    .filter(|op| **op == Op::RebuildAll)
                     .count(),
                 1
             );
@@ -552,14 +530,14 @@ mod tests {
     #[test]
     fn a_reboot_into_the_exact_new_arguments_can_finish_recovery() {
         let env = interrupted(NEW, UPDATED);
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert("/proc/cmdline".into(), UPDATED.into());
         migrate(&env).unwrap();
         assert!(!pending(&env).unwrap());
         let fresh = fixture();
         fresh
-            .mock_files
+            .fs
             .borrow_mut()
             .insert("/proc/cmdline".into(), UPDATED.into());
         assert!(plan_luks_migration(&fresh, CMD.into()).unwrap().is_none());
@@ -568,15 +546,13 @@ mod tests {
     #[test]
     fn failed_command_line_write_on_retry_leaves_the_new_hooks_alone() {
         let env = interrupted(NEW, CMD);
-        env.failing_commands
-            .borrow_mut()
-            .insert(install(KERNEL_CMDLINE_PATH));
+        env.fail_next(install(KERNEL_CMDLINE_PATH));
         let error = migrate(&env).unwrap_err().to_string();
         assert!(error.contains("LUKS command line write failed"));
         assert!(error.contains("Do not reboot"));
-        assert_eq!(env.mock_files.borrow()[MKINITCPIO_CONFIG_PATH], NEW);
-        assert_eq!(env.mock_files.borrow()[KERNEL_CMDLINE_PATH], CMD);
-        assert_eq!(*env.cmd_log.borrow(), [install(KERNEL_CMDLINE_PATH)]);
+        assert_eq!(env.fs.borrow()[MKINITCPIO_CONFIG_PATH], NEW);
+        assert_eq!(env.fs.borrow()[KERNEL_CMDLINE_PATH], CMD);
+        assert_eq!(*env.operations.borrow(), [install(KERNEL_CMDLINE_PATH)]);
         assert!(pending(&env).unwrap());
     }
 
@@ -588,48 +564,51 @@ mod tests {
             (PENDING, "unknown"),
         ] {
             let env = interrupted(NEW, CMD);
-            env.mock_files
-                .borrow_mut()
-                .insert(path.into(), value.into());
+            env.fs.borrow_mut().insert(path.into(), value.into());
             assert!(migrate(&env).is_err());
-            assert!(env.cmd_log.borrow().is_empty());
-            assert_eq!(env.mock_files.borrow()[path], value);
+            assert!(env.operations.borrow().is_empty());
+            assert_eq!(env.fs.borrow()[path], value);
         }
     }
 
-    fn install(path: &str) -> (String, Vec<String>) {
-        (
-            "sudo".to_owned(),
-            [
-                "install",
-                "-m",
-                "644",
-                "-o",
-                "root",
-                "-g",
-                "root",
-                "/tmp/mock_file",
-                path,
-            ]
-            .map(str::to_owned)
-            .to_vec(),
-        )
+    fn install(path: &str) -> Op {
+        Op::publish(path, 0o644)
+    }
+
+    #[test]
+    fn command_line_commit_or_lost_reply_keeps_both_new_inputs_pending() {
+        use crate::root_protocol::Failure;
+        for failure in [
+            Failure::Committed(Error::other("sync")),
+            Failure::Unconfirmed(Error::other("lost reply")),
+        ] {
+            let env = fixture();
+            *env.after_publish.borrow_mut() = Some((KERNEL_CMDLINE_PATH.into(), failure));
+            assert!(
+                migrate(&env)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Do not reboot")
+            );
+            assert_eq!(env.fs.borrow()[MKINITCPIO_CONFIG_PATH], NEW);
+            assert_eq!(env.fs.borrow()[KERNEL_CMDLINE_PATH], UPDATED);
+            assert!(pending(&env).unwrap());
+            migrate(&env).unwrap();
+            assert!(!pending(&env).unwrap());
+        }
     }
 
     #[test]
     fn failed_second_write_restores_hooks_and_retains_the_retry() {
         let env = fixture();
-        env.failing_commands
-            .borrow_mut()
-            .insert(install(KERNEL_CMDLINE_PATH));
+        env.fail_next(install(KERNEL_CMDLINE_PATH));
         assert!(migrate(&env).is_err());
-        assert_eq!(env.mock_files.borrow()[MKINITCPIO_CONFIG_PATH], OLD);
+        assert_eq!(env.fs.borrow()[MKINITCPIO_CONFIG_PATH], OLD);
         assert!(pending(&env).unwrap());
-        let log = env.cmd_log.borrow();
+        let log = env.operations.borrow();
         let position = |path| log.iter().position(|cmd| *cmd == install(path)).unwrap();
         assert!(position(PENDING) < position(MKINITCPIO_CONFIG_PATH));
         drop(log);
-        env.failing_commands.borrow_mut().clear();
         migrate(&env).unwrap();
         assert!(!pending(&env).unwrap());
     }
@@ -642,24 +621,47 @@ mod tests {
             ("/proc/cmdline", "root=/dev/other"),
         ] {
             let env = fixture();
-            env.mock_dirs
+            env.fs
                 .borrow_mut()
-                .insert(Path::new(file).parent().unwrap().to_str().unwrap().into());
-            env.mock_files.borrow_mut().insert(file.into(), text.into());
+                .dir(Path::new(file).parent().unwrap().to_str().unwrap().into());
+            env.fs.borrow_mut().insert(file.into(), text.into());
             assert!(
                 plan_luks_migration(&env, CMD.into()).unwrap().is_none(),
                 "{file}"
             );
-            assert!(env.cmd_log.borrow().is_empty());
+            assert!(env.operations.borrow().is_empty());
         }
         let env = fixture();
-        env.mock_output(
-            "/usr/bin/sudo",
-            kernel::inputs::GRUB_LOCATIONS,
-            "/etc/default/grub:f",
-        );
+        env.mock_boot(BootQuery::GrubLocations, "/etc/default/grub:f");
         assert!(plan_luks_migration(&env, CMD.into()).unwrap().is_none());
-        env.command_outputs.borrow_mut().clear();
+        env.boot_outputs.borrow_mut().clear();
         assert!(plan_luks_migration(&env, CMD.into()).unwrap().is_none());
+    }
+
+    #[test]
+    fn interrupted_migration_resumes_with_a_private_parent_and_backups() {
+        let env = interrupted(NEW, CMD);
+        let dir = Path::new("/etc/genoa/migrations");
+        env.fs.borrow_mut().nodes.get_mut(dir).unwrap().mode = 0o700;
+        for path in [
+            MKINITCPIO_MIGRATION_BACKUP_PATH,
+            LUKS_CMDLINE_MIGRATION_BACKUP_PATH,
+        ] {
+            env.fs
+                .borrow_mut()
+                .nodes
+                .get_mut(Path::new(path))
+                .unwrap()
+                .mode = 0o600;
+            assert_eq!(
+                env.read_file_bytes(Path::new(path)).unwrap_err().kind(),
+                ErrorKind::PermissionDenied
+            );
+        }
+        assert!(pending(&env).unwrap());
+        migrate(&env).unwrap();
+        assert!(!pending(&env).unwrap());
+        assert_eq!(env.fs.borrow().nodes[dir].mode, 0o700);
+        assert_eq!(env.fs.borrow()[KERNEL_CMDLINE_PATH], UPDATED);
     }
 }

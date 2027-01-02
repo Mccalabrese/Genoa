@@ -4,7 +4,7 @@
 
 use super::inputs::CmdlinePolicy;
 use super::{LTS_PRESET_PATH, Rebuild, RebuildError, boot_paths, rollback};
-use crate::traits::CmdExecutor;
+use crate::traits::*;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Error, ErrorKind, Result};
@@ -16,15 +16,15 @@ pub(super) const SECURE_BOOT_VAR: &str =
     "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c";
 const PRESETS: &str = "/etc/mkinitcpio.d";
 
-pub(super) fn is_uefi(sys: &impl CmdExecutor) -> Result<bool> {
+pub(super) fn is_uefi(sys: &impl SystemProbe) -> Result<bool> {
     sys.directory_present(Path::new(EFI))
 }
 
-pub(super) fn enabled(sys: &impl CmdExecutor) -> Result<bool> {
+pub(super) fn enabled(sys: &(impl SystemProbe + UserCommands)) -> Result<bool> {
     Ok(is_uefi(sys)? && enabled_on_uefi(sys)?)
 }
 
-pub(super) fn enabled_on_uefi(sys: &impl CmdExecutor) -> Result<bool> {
+pub(super) fn enabled_on_uefi(sys: &(impl SystemProbe + UserCommands)) -> Result<bool> {
     let bytes = match sys.read_file_bytes(Path::new(SECURE_BOOT_VAR)) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -52,9 +52,9 @@ pub(super) fn enabled_on_uefi(sys: &impl CmdExecutor) -> Result<bool> {
 
 // An unmounted efivarfs hides every variable. A firmware read can also fail
 // after lookup, so require the entry to be absent from the mounted directory.
-fn confirm_missing_variable(sys: &impl CmdExecutor) -> Result<()> {
+fn confirm_missing_variable(sys: &(impl SystemProbe + UserCommands)) -> Result<()> {
     let fs = sys
-        .command_output("/usr/bin/findmnt", &["-nro", "FSTYPE", "-M", EFIVARS])
+        .command_output("findmnt", &["-nro", "FSTYPE", "-M", EFIVARS])
         .map_err(|e| Error::other(format!("Cannot verify efivarfs at {EFIVARS}: {e}")))?;
     if fs.trim() != "efivarfs" {
         return Err(Error::other(format!("Expected efivarfs at {EFIVARS}")));
@@ -80,7 +80,10 @@ pub(super) enum Image {
 
 pub(super) type Outputs = BTreeMap<String, Image>;
 
-pub(super) fn targets(sys: &impl CmdExecutor, scope: &Rebuild<'_>) -> Result<Outputs> {
+pub(super) fn targets(
+    sys: &(impl SystemProbe + BootManager),
+    scope: &Rebuild<'_>,
+) -> Result<Outputs> {
     let paths = match scope {
         Rebuild::Lts(_) => vec![Path::new(LTS_PRESET_PATH).to_owned()],
         Rebuild::All => sys
@@ -141,7 +144,10 @@ pub(super) fn add_outputs(images: &mut Outputs, outputs: Vec<(&str, Image)>) -> 
     Ok(())
 }
 
-pub(super) fn validate_outputs(sys: &impl CmdExecutor, images: &Outputs) -> Result<()> {
+pub(super) fn validate_outputs(
+    sys: &(impl SystemProbe + BootManager),
+    images: &Outputs,
+) -> Result<()> {
     // With no UKIs we use the conventional mkinitcpio recovery path.
     if images.values().any(|kind| *kind == Image::Uki) {
         let roots = boot_paths::roots(sys)?;
@@ -321,13 +327,13 @@ fn identifier(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-pub(super) fn check_signer(sys: &impl CmdExecutor) -> Result<()> {
+pub(super) fn check_signer(sys: &(impl SystemProbe + BootManager)) -> Result<()> {
     if !sys.command_exists("sbctl") {
         return Err(Error::other(
             "Secure Boot is enabled but sbctl is unavailable. No UKIs rebuilt.",
         ));
     }
-    let state = sys.command_output("sudo", &["sbctl", "setup", "--print-state", "--json"])?;
+    let state = sys.boot_query(BootQuery::SignerState)?;
     if serde_json::from_str::<Value>(&state)?["installed"] != true {
         return Err(Error::other(
             "Secure Boot is enabled but sbctl is not configured. No UKIs rebuilt.",
@@ -336,8 +342,8 @@ pub(super) fn check_signer(sys: &impl CmdExecutor) -> Result<()> {
     Ok(())
 }
 
-fn sign_and_verify(sys: &impl CmdExecutor, image: &str) -> Result<()> {
-    let kind = sys.command_output("sudo", &["bootctl", "kernel-identify", image])?;
+fn sign_and_verify(sys: &impl BootManager, image: &str) -> Result<()> {
+    let kind = sys.boot_query(BootQuery::Identify(image.into()))?;
     if kind.trim() != "uki" {
         return Err(Error::other(format!(
             "Refusing to sign {image}: expected a unified kernel image."
@@ -345,9 +351,9 @@ fn sign_and_verify(sys: &impl CmdExecutor, image: &str) -> Result<()> {
     }
     // An existing sbctl database entry can redirect signing to a different
     // file. Keep the destination inside the set we backed up and will verify.
-    sys.run_cmd("sudo", &["sbctl", "sign", "--output", image, image])?;
+    sys.sign_image(super::BootImage(image))?;
     // sbctl 0.18 can exit successfully even for unsigned or missing images.
-    let report = sys.command_output("sudo", &["sbctl", "verify", "--json", image])?;
+    let report = sys.boot_query(BootQuery::Verify(image.into()))?;
     let files: Vec<Value> = serde_json::from_str(&report).map_err(|e| {
         Error::other(format!(
             "Invalid sbctl verification report for {image}: {e}"
@@ -362,7 +368,7 @@ fn sign_and_verify(sys: &impl CmdExecutor, image: &str) -> Result<()> {
 }
 
 pub(super) fn rebuild_signed(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + BootManager),
     images: &Outputs,
     build: impl FnOnce() -> Result<()>,
 ) -> std::result::Result<(), RebuildError> {

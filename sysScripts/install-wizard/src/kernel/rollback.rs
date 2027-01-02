@@ -1,33 +1,13 @@
 //! Snapshot only the exact outputs of the selected presets. Never unlink a
 //! file that was present before the build or follow a replacement symlink.
-use super::{RebuildError, RecoveryState, boot_paths};
-use crate::traits::CmdExecutor;
+use super::{BootImage, ImageBackup, RebuildError, RecoveryState, boot_paths};
+use crate::traits::*;
 use std::io::{Error, Result};
-
-// Match exact names on native filesystems. A FAT mount can hold the
-// conventional initramfs too, so the file extension cannot decide this.
-pub(super) fn image_query<'a>(directory: &'a str, name: &'a str) -> Vec<&'a str> {
-    let mut query = vec![
-        "/usr/bin/find",
-        directory,
-        "-mindepth",
-        "1",
-        "-maxdepth",
-        "1",
-    ];
-    query.extend(["(", "-name", name, "-o", "-iname", name]);
-    query.extend(["(", "-fstype", "vfat", "-o", "-fstype", "exfat", ")", ")"]);
-    query.extend(["-printf", "%y"]);
-    query
-}
 
 // The ESP may be inaccessible to the desktop user. A successful find with
 // empty output means a new image, while a failed lookup must stop the build.
-pub(super) fn existing_image(sys: &impl CmdExecutor, path: &str) -> Result<bool> {
-    let (directory, name) = path
-        .rsplit_once('/')
-        .ok_or_else(|| Error::other("Invalid boot image path"))?;
-    let kind = sys.command_output("sudo", &image_query(directory, name))?;
+pub(super) fn existing_image(sys: &impl BootManager, path: &str) -> Result<bool> {
+    let kind = sys.boot_query(BootQuery::ImageKind(path.into()))?;
     match kind.as_str() {
         "f" => Ok(true),
         "" => Ok(false),
@@ -37,41 +17,29 @@ pub(super) fn existing_image(sys: &impl CmdExecutor, path: &str) -> Result<bool>
     }
 }
 
-fn backup_image(sys: &impl CmdExecutor, image: &str) -> Result<String> {
+fn backup_image(sys: &impl BootManager, image: &str) -> Result<ImageBackup> {
     // A root-owned 0600 copy off the ESP leaves room for mkinitcpio to build.
-    let (_, name) = image
-        .rsplit_once('/')
-        .ok_or_else(|| Error::other("Invalid boot image path"))?;
-    let prefix = format!("/var/tmp/genoa-{name}.");
-    let output =
-        sys.command_output("sudo", &["/usr/bin/mktemp", &format!("{prefix}XXXXXXXXXX")])?;
-    let backup = output.trim();
-    let suffix = backup.strip_prefix(&prefix).unwrap_or("");
-    if suffix.len() != 10 || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return Err(Error::other(
-            "Unexpected boot image backup path from mktemp",
-        ));
-    }
-    if let Err(error) = sys.run_cmd("sudo", &["/usr/bin/cp", "-T", "--", image, backup]) {
-        discard_backup(sys, backup);
-        return Err(error);
-    }
-    Ok(backup.to_owned())
+    let path = sys.backup_image(BootImage(image))?;
+    super::boot_paths::backup_name(&path, Some(image))?;
+    Ok(ImageBackup(path))
 }
 
-fn discard_backup(sys: &impl CmdExecutor, backup: &str) {
-    if let Err(error) = sys.run_cmd("sudo", &["/usr/bin/rm", "--", backup]) {
-        eprintln!("   ⚠️  Could not remove boot image backup {backup}: {error}");
+fn discard_backup(sys: &impl BootManager, backup: &ImageBackup) {
+    if let Err(error) = sys.discard_backup(backup) {
+        eprintln!(
+            "   ⚠️  Could not remove boot image backup {}: {error}",
+            backup.path()
+        );
     }
 }
 
 enum PreviousImage {
-    Existing(String),
+    Existing(ImageBackup),
     Absent,
 }
 
 impl PreviousImage {
-    fn capture(sys: &impl CmdExecutor, path: &str) -> Result<Self> {
+    fn capture(sys: &impl BootManager, path: &str) -> Result<Self> {
         if existing_image(sys, path)? {
             Ok(Self::Existing(backup_image(sys, path)?))
         } else {
@@ -79,20 +47,20 @@ impl PreviousImage {
         }
     }
 
-    fn restore(&self, sys: &impl CmdExecutor, path: &str) -> Result<()> {
+    fn restore(&self, sys: &impl BootManager, path: &str) -> Result<()> {
         let (dir, _) = path
             .rsplit_once('/')
             .ok_or_else(|| Error::other("Invalid image path"))?;
         boot_paths::check_directory(sys, dir, false)?;
         let present = existing_image(sys, path)?;
         match self {
-            Self::Existing(copy) => sys.run_cmd("sudo", &["/usr/bin/cp", "-T", "--", copy, path]),
-            Self::Absent if present => sys.run_cmd("sudo", &["/usr/bin/rm", "--", path]),
+            Self::Existing(copy) => sys.restore_image(copy, BootImage(path)),
+            Self::Absent if present => sys.remove_new_image(BootImage(path)),
             Self::Absent => Ok(()),
         }
     }
 
-    fn discard(self, sys: &impl CmdExecutor) {
+    fn discard(self, sys: &impl BootManager) {
         if let Self::Existing(copy) = self {
             discard_backup(sys, &copy);
         }
@@ -100,7 +68,7 @@ impl PreviousImage {
 }
 
 pub(super) fn with_backups<'a>(
-    sys: &impl CmdExecutor,
+    sys: &impl BootManager,
     paths: impl Iterator<Item = &'a String>,
     build_and_verify: impl FnOnce() -> Result<()>,
 ) -> std::result::Result<(), RebuildError> {
@@ -124,7 +92,9 @@ pub(super) fn with_backups<'a>(
             && let Err(error) = previous.restore(sys, path)
         {
             failures.push(match previous {
-                PreviousImage::Existing(copy) => format!("Restore {path} from {copy}: {error}"),
+                PreviousImage::Existing(copy) => {
+                    format!("Restore {path} from {}: {error}", copy.path())
+                }
                 PreviousImage::Absent => format!("Check new output {path}: {error}"),
             });
             continue;
@@ -144,30 +114,4 @@ pub(super) fn with_backups<'a>(
             )),
         }
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn case_only_sibling_is_not_the_image_on_a_native_filesystem() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("initramfs-linux.img");
-        let sibling = dir.path().join("Initramfs-linux.img");
-        std::fs::write(&sibling, "unrelated").unwrap();
-        let query = image_query(dir.path().to_str().unwrap(), "initramfs-linux.img");
-        let probe = || {
-            let output = std::process::Command::new(query[0])
-                .args(&query[1..])
-                .output()
-                .unwrap();
-            assert!(output.status.success());
-            output.stdout
-        };
-        assert!(probe().is_empty());
-        std::fs::write(&path, "image").unwrap();
-        assert_eq!(probe(), b"f");
-        assert_eq!(std::fs::read(sibling).unwrap(), b"unrelated");
-    }
 }

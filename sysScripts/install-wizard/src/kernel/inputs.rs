@@ -1,6 +1,6 @@
 //! Decide which boot inputs Genoa can manage without evaluating shell presets.
 use super::secure_boot::{self, Image, Outputs};
-use crate::traits::CmdExecutor;
+use crate::traits::*;
 use std::io::Result;
 use std::path::Path;
 
@@ -9,7 +9,7 @@ const PRESETS: &str = "/etc/mkinitcpio.d";
 pub(crate) const LOADER_INFO: &str =
     "/sys/firmware/efi/efivars/LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
 
-fn uses_mkinitcpio(sys: &impl CmdExecutor) -> bool {
+fn uses_mkinitcpio(sys: &impl SystemProbe) -> bool {
     let hook = Path::new("/etc/pacman.d/hooks/90-mkinitcpio-install.hook");
     sys.command_exists("mkinitcpio")
         && !sys.command_exists("dracut")
@@ -20,7 +20,7 @@ fn uses_mkinitcpio(sys: &impl CmdExecutor) -> bool {
 
 /// An ESP can contain several loaders. LoaderInfo identifies the one used
 /// for this boot, while bootctl is-installed only checks files on the ESP.
-pub fn manages_boot(sys: &impl CmdExecutor) -> bool {
+pub fn manages_boot(sys: &(impl SystemProbe + BootManager)) -> bool {
     if !uses_mkinitcpio(sys)
         || !sys
             .read_file_bytes(Path::new(LOADER_INFO))
@@ -41,34 +41,11 @@ pub fn manages_boot(sys: &impl CmdExecutor) -> bool {
 
 // The installer user may not be able to traverse /boot. Only a successful
 // search with no matches proves absence. Never follow a grub symlink.
-pub(crate) const GRUB_LOCATIONS: &[&str] = &[
-    "/usr/bin/find",
-    "-H",
-    "/etc/default",
-    "/boot",
-    "-maxdepth",
-    "1",
-    "-iname",
-    "grub",
-    "-printf",
-    "%p:%y",
-];
-pub(crate) const GRUB_MENU: &[&str] = &[
-    "/usr/bin/find",
-    "/boot/grub",
-    "-maxdepth",
-    "1",
-    "-iname",
-    "grub.cfg",
-    "-print",
-    "-quit",
-];
-
-fn grub_config_present(sys: &impl CmdExecutor) -> Result<bool> {
-    let matches = sys.command_output("/usr/bin/sudo", GRUB_LOCATIONS)?;
+fn grub_config_present(sys: &impl BootManager) -> Result<bool> {
+    let matches = sys.boot_query(BootQuery::GrubLocations)?;
     match matches.as_str() {
         "" => Ok(false),
-        "/boot/grub:d" => Ok(!sys.command_output("/usr/bin/sudo", GRUB_MENU)?.is_empty()),
+        "/boot/grub:d" => Ok(!sys.boot_query(BootQuery::GrubMenu)?.is_empty()),
         // /etc/default/grub, a symlink, or an unexpected layout.
         _ => Ok(true),
     }
@@ -161,11 +138,14 @@ pub(super) enum CmdlinePolicy {
     EncryptedRoot,
 }
 
-pub fn uki_default_images(sys: &impl CmdExecutor) -> Result<Vec<String>> {
+pub fn uki_default_images(sys: &(impl SystemProbe + BootManager)) -> Result<Vec<String>> {
     cmdline_images(sys, CmdlinePolicy::UkiDefaults)
 }
 
-fn cmdline_images(sys: &impl CmdExecutor, policy: CmdlinePolicy) -> Result<Vec<String>> {
+fn cmdline_images(
+    sys: &(impl SystemProbe + BootManager),
+    policy: CmdlinePolicy,
+) -> Result<Vec<String>> {
     let drop_ins = Path::new("/etc/cmdline.d");
     let presets = Path::new(PRESETS);
     if !manages_boot(sys)
@@ -206,16 +186,16 @@ fn cmdline_images(sys: &impl CmdExecutor, policy: CmdlinePolicy) -> Result<Vec<S
         .collect())
 }
 
-pub fn can_migrate_encrypted_root(sys: &impl CmdExecutor) -> Result<bool> {
+pub fn can_migrate_encrypted_root(sys: &(impl SystemProbe + BootManager)) -> Result<bool> {
     let images = cmdline_images(sys, CmdlinePolicy::EncryptedRoot)?;
     Ok(booted_from_uki(sys, &images))
 }
 
-pub fn booted_from_uki(sys: &impl CmdExecutor, images: &[String]) -> bool {
+pub fn booted_from_uki(sys: &impl BootManager, images: &[String]) -> bool {
     if images.is_empty() {
         return false;
     }
-    let Ok(path) = sys.command_output("sudo", &["/usr/bin/bootctl", "--print-stub-path"]) else {
+    let Ok(path) = sys.boot_query(BootQuery::StubPath) else {
         return false;
     };
     // bootctl resolves the stub to a Linux path. Never infer a mount from
@@ -241,19 +221,8 @@ pub fn booted_from_uki(sys: &impl CmdExecutor, images: &[String]) -> bool {
     candidates.next().is_none() && same_fat_image(sys, path, image)
 }
 
-fn same_fat_image(sys: &impl CmdExecutor, stub: &str, image: &str) -> bool {
-    let Ok(mount) = sys.command_output(
-        "sudo",
-        &[
-            "/usr/bin/findmnt",
-            "--noheadings",
-            "--raw",
-            "--output",
-            "TARGET,FSTYPE",
-            "--target",
-            stub,
-        ],
-    ) else {
+fn same_fat_image(sys: &impl BootManager, stub: &str, image: &str) -> bool {
+    let Ok(mount) = sys.boot_query(BootQuery::Mount(stub.into())) else {
         return false;
     };
     let mut fields = mount.split_ascii_whitespace();
@@ -265,7 +234,7 @@ fn same_fat_image(sys: &impl CmdExecutor, stub: &str, image: &str) -> bool {
     Path::new(stub).starts_with(root)
         && Path::new(image).starts_with(root)
         && sys
-            .command_output("sudo", &["/usr/bin/test", stub, "-ef", image])
+            .boot_query(BootQuery::SameFile(stub.into(), image.into()))
             .is_ok()
 }
 
@@ -278,15 +247,12 @@ mod tests {
     fn only_manage_the_loader_that_started_this_boot() {
         let mut env = MockEnv::with_systemd_boot();
         assert!(manages_boot(&env));
-        env.available_commands.insert("/usr/bin/bootctl".into());
-        env.command_outputs.borrow_mut().insert(
-            ("sudo".into(), vec!["bootctl".into(), "is-installed".into()]),
-            "yes\n".into(),
-        );
+        env.available_commands.insert("bootctl".into());
+        env.discover(Discovery::Installed, "yes");
         env.unreadable_files.insert(LOADER_INFO.into());
         assert!(!manages_boot(&env));
         env.unreadable_files.clear();
-        env.mock_files.borrow_mut().remove(LOADER_INFO);
+        env.fs.borrow_mut().remove(LOADER_INFO);
         assert!(!manages_boot(&env));
         for name in [
             "GRUB 2.12\0",
@@ -296,20 +262,20 @@ mod tests {
         ] {
             let mut bytes = vec![6, 0, 0, 0];
             bytes.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
-            env.mock_files
+            env.fs
                 .borrow_mut()
                 .insert(LOADER_INFO.into(), String::from_utf8(bytes).unwrap());
             assert!(!manages_boot(&env), "{name:?}");
             assert!(crate::kernel::prepare_lts_uki(&env).unwrap().is_none());
         }
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.operations.borrow().is_empty());
     }
 
     #[test]
     fn private_boot_requires_a_successful_grub_probe() {
         let mut env = MockEnv::with_systemd_boot();
         env.unreadable_files.insert("/boot".into());
-        let sudo = "/usr/bin/sudo";
+
         assert!(manages_boot(&env));
 
         for result in [
@@ -318,36 +284,31 @@ mod tests {
             "/boot/grub:f",
             "unexpected",
         ] {
-            env.mock_output(sudo, GRUB_LOCATIONS, result);
+            env.mock_boot(BootQuery::GrubLocations, result);
             assert!(!manages_boot(&env), "{result}");
         }
-        env.mock_output(sudo, GRUB_LOCATIONS, "/boot/grub:d");
-        env.mock_output(sudo, GRUB_MENU, "");
+        env.mock_boot(BootQuery::GrubLocations, "/boot/grub:d");
+        env.mock_boot(BootQuery::GrubMenu, "");
         assert!(manages_boot(&env));
-        env.mock_output(sudo, GRUB_MENU, "/boot/grub/grub.cfg\n");
+        env.mock_boot(BootQuery::GrubMenu, "/boot/grub/grub.cfg\n");
         assert!(!manages_boot(&env));
-        env.mock_output(sudo, GRUB_MENU, "");
+        env.mock_boot(BootQuery::GrubMenu, "");
 
-        for args in [GRUB_MENU, GRUB_LOCATIONS] {
-            env.failing_commands.borrow_mut().insert((
-                sudo.into(),
-                args.iter().map(|arg| (*arg).to_owned()).collect(),
-            ));
+        for query in [BootQuery::GrubMenu, BootQuery::GrubLocations] {
+            let saved = env.boot_outputs.borrow_mut().remove(&query).unwrap();
             assert!(grub_config_present(&env).is_err());
             assert!(!manages_boot(&env));
             assert!(crate::kernel::prepare_lts_uki(&env).unwrap().is_none());
             assert!(crate::kernel::rebuild_all(&env).is_err());
-            assert!(env.cmd_log.borrow().is_empty());
-            env.failing_commands.borrow_mut().clear();
+            assert!(env.operations.borrow().is_empty());
+            env.mock_boot(query, &saved);
         }
     }
 
     #[test]
     fn reject_bad_or_duplicate_uki_outputs_before_cmdline_edits() {
         let env = MockEnv::with_uki();
-        env.mock_files
-            .borrow_mut()
-            .insert(CMDLINE.into(), "rw\n".into());
+        env.fs.borrow_mut().insert(CMDLINE.into(), "rw\n".into());
         let secondary = "/etc/mkinitcpio.d/linux-zen.preset";
         for output in [
             "bad",
@@ -356,7 +317,7 @@ mod tests {
             "/boot/EFI/Linux/arch-linux.efi",
             "/boot/EFI/Linux/ARCH-linux.efi",
         ] {
-            env.mock_files.borrow_mut().insert(
+            env.fs.borrow_mut().insert(
                 secondary.into(),
                 format!(
                     "ALL_kver=/boot/vmlinuz-linux-zen\nPRESETS=(default)\ndefault_uki={output}\n"
@@ -366,25 +327,25 @@ mod tests {
             assert!(!can_migrate_encrypted_root(&env).unwrap(), "{output}");
             crate::session::configure_quiet_boot(&env).unwrap();
             assert!(crate::kernel::rebuild_all(&env).is_err(), "{output}");
-            assert_eq!(env.mock_files.borrow()[CMDLINE], "rw\n");
-            assert!(env.cmd_log.borrow().is_empty(), "{output}");
+            assert_eq!(env.fs.borrow()[CMDLINE], "rw\n");
+            assert!(env.operations.borrow().is_empty(), "{output}");
         }
     }
 
     #[test]
     fn cmdline_requires_a_discovered_partition_and_a_real_uki_directory() {
         let env = MockEnv::with_uki();
-        env.mock_files
-            .borrow_mut()
-            .insert(CMDLINE.into(), "rw".into());
-        env.mock_output("sudo", &["bootctl", "--print-boot-path"], "/other");
+        env.fs.borrow_mut().insert(CMDLINE.into(), "rw".into());
+        env.discover(Discovery::BootPath, "/other");
         assert!(uki_default_images(&env).unwrap().is_empty());
-        env.mock_output("sudo", &["bootctl", "--print-esp-path"], "/boot");
+        env.discover(Discovery::EspPath, "/boot");
         assert!(can_migrate_encrypted_root(&env).unwrap());
 
-        env.mock_output(
-            "sudo",
-            &["/usr/bin/realpath", "-e", "--", "/boot/EFI/Linux"],
+        env.mock_boot(
+            BootQuery::Canonical {
+                dir: "/boot/EFI/Linux".into(),
+                may_create: false,
+            },
             "/redirected",
         );
         assert!(uki_default_images(&env).unwrap().is_empty());
@@ -394,9 +355,7 @@ mod tests {
     #[test]
     fn a_conventional_fallback_still_needs_an_unambiguous_preset() {
         let env = MockEnv::with_uki();
-        env.mock_files
-            .borrow_mut()
-            .insert(CMDLINE.into(), "rw".into());
+        env.fs.borrow_mut().insert(CMDLINE.into(), "rw".into());
         let path = "/etc/mkinitcpio.d/linux.preset";
         let preset = "ALL_kver=/boot/vmlinuz-linux\nPRESETS=(default fallback)\ndefault_uki=/boot/EFI/Linux/arch-linux.efi\n";
         let fallback = "fallback_image=/boot/initramfs-linux-fallback.img\n";
@@ -407,12 +366,12 @@ mod tests {
             "fallback_options='--cmdline /etc/other'",
         ] {
             let output = if extra.is_empty() { "" } else { fallback };
-            env.mock_files
+            env.fs
                 .borrow_mut()
                 .insert(path.into(), format!("{preset}{output}{extra}"));
             assert!(uki_default_images(&env).unwrap().is_empty(), "{extra}");
         }
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             path.into(),
             format!("{preset}{fallback}fallback_options='-S autodetect'"),
         );
@@ -426,34 +385,13 @@ mod tests {
     #[test]
     fn stub_case_variants_require_the_same_file_on_a_fat_mount() {
         let env = MockEnv::with_uki();
-        env.mock_files
-            .borrow_mut()
-            .insert(CMDLINE.into(), "rw".into());
+        env.fs.borrow_mut().insert(CMDLINE.into(), "rw".into());
         let stub = "/boot/efi/linux/ARCH-linux.EFI";
         let image = "/boot/EFI/Linux/arch-linux.efi";
-        let output = |args: &[&str], value: &str| {
-            env.command_outputs.borrow_mut().insert(
-                (
-                    "sudo".into(),
-                    args.iter().map(|s| (*s).to_owned()).collect(),
-                ),
-                value.into(),
-            );
-        };
-        let bootctl = ["/usr/bin/bootctl", "--print-stub-path"];
-        let findmnt = [
-            "/usr/bin/findmnt",
-            "--noheadings",
-            "--raw",
-            "--output",
-            "TARGET,FSTYPE",
-            "--target",
-            stub,
-        ];
-        output(&bootctl, stub);
-        output(&findmnt, "/boot vfat\n");
+        env.mock_boot(BootQuery::StubPath, stub);
+        env.mock_boot(BootQuery::Mount(stub.into()), "/boot vfat\n");
         assert!(!can_migrate_encrypted_root(&env).unwrap());
-        output(&["/usr/bin/test", stub, "-ef", image], "");
+        env.mock_boot(BootQuery::SameFile(stub.into(), image.into()), "");
         assert!(can_migrate_encrypted_root(&env).unwrap());
         for mount in [
             "/boot ext4",
@@ -461,16 +399,16 @@ mod tests {
             "/boot vfat\n/efi vfat",
             "/boot/efi vfat",
         ] {
-            output(&findmnt, mount);
+            env.mock_boot(BootQuery::Mount(stub.into()), mount);
             assert!(!can_migrate_encrypted_root(&env).unwrap(), "{mount}");
         }
-        output(&findmnt, "/boot vfat");
+        env.mock_boot(BootQuery::Mount(stub.into()), "/boot vfat");
         for path in [
             "/efi/EFI/Linux/arch-linux.efi",
             "/EFI/Linux/arch-linux.efi",
             "EFI/Linux/arch-linux.efi",
         ] {
-            output(&bootctl, path);
+            env.mock_boot(BootQuery::StubPath, path);
             assert!(!can_migrate_encrypted_root(&env).unwrap(), "{path}");
         }
     }
@@ -478,11 +416,9 @@ mod tests {
     #[test]
     fn only_confirm_a_shared_source_for_all_active_entries() {
         let env = MockEnv::with_uki();
-        env.mock_files
-            .borrow_mut()
-            .insert(CMDLINE.into(), "rw".into());
+        env.fs.borrow_mut().insert(CMDLINE.into(), "rw".into());
         let path = "/etc/mkinitcpio.d/linux.preset";
-        let stock = env.mock_files.borrow()[path].clone();
+        let stock = env.fs.borrow()[path].clone();
         assert!(secure_boot::parse_images(
             "ALL_kver=/boot/vmlinuz-linux\nPRESETS=(default fallback)\ndefault_uki=/boot/EFI/Linux/linux.efi\nfallback_uki=/boot/EFI/Linux/fallback.efi\nfallback_options='-S autodetect'", Some(CmdlinePolicy::EncryptedRoot)
         ).is_some());
@@ -495,19 +431,19 @@ mod tests {
             "default_options='-S sd-encrypt'",
             "default_config='/etc/custom.conf'",
         ] {
-            env.mock_files
+            env.fs
                 .borrow_mut()
                 .insert(path.into(), format!("{stock}{extra}\n"));
             assert!(uki_default_images(&env).unwrap().is_empty(), "{extra}");
         }
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             path.into(),
             format!(
                 "{stock}fallback_cmdline=/etc/unused\ndefault_options='--splash /boot/splash.bmp'"
             ),
         );
         assert!(can_migrate_encrypted_root(&env).unwrap());
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/etc/mkinitcpio.d/linux-zen.preset".into(),
             "ALL_kver=/boot/vmlinuz-linux-zen\nPRESETS=(default)\ndefault_image=/boot/zen.img"
                 .into(),
@@ -524,10 +460,10 @@ mod tests {
             assert!(!uses_mkinitcpio(&env));
             assert!(crate::kernel::prepare_lts_uki(&env).unwrap().is_none());
             assert!(crate::kernel::rebuild_all(&env).is_err());
-            assert!(env.cmd_log.borrow().is_empty());
+            assert!(env.operations.borrow().is_empty());
         }
         let env = MockEnv::with_uki();
-        env.symlink_paths.borrow_mut().insert(
+        env.fs.borrow_mut().link(
             "/etc/pacman.d/hooks/90-mkinitcpio-install.hook".into(),
             "/dev/null".into(),
         );

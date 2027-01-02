@@ -1,13 +1,12 @@
 use crate::helpers::{create_symlink, expected_binary_names};
-use crate::traits::CmdExecutor;
+use crate::traits::*;
 use colored::*;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
+
 use std::path::{Path, PathBuf};
 
 const GEOCLUE_CONF_PATH: &str = "/etc/geoclue/geoclue.conf";
 const BEACONDB_GEOLOCATE_URL: &str = "https://api.beacondb.net/v1/geolocate";
-const SYSTEM_RUSTUP: &str = "/usr/bin/rustup";
+
 const CONFIG_TEMPLATE: &str = include_str!("../../../.config/rust-dotfiles/config.toml.template");
 
 /// Repository-owned files installed as user-facing symlinks on a fresh Genoa
@@ -191,11 +190,14 @@ const SWAY_MANAGED_LOCK_PREFIXES: &[&str] = &[
 ///
 /// Cargo can clear compiled output, but a stale untracked `build.rs` is still
 /// discovered automatically and can break the next build.
-pub fn remove_retired_tool_sources(repo_root: &Path) -> Result<(), std::io::Error> {
+pub fn remove_retired_tool_sources(
+    sys: &(impl SystemProbe + UserConfig),
+    repo_root: &Path,
+) -> Result<(), std::io::Error> {
     for source in RETIRED_TOOL_SOURCES {
         let path = repo_root.join(source);
-        if path.is_file() || path.is_symlink() {
-            fs::remove_file(&path)?;
+        if sys.is_regular_file(&path)? || sys.is_symlink(&path) {
+            sys.remove_user_file(&path)?;
             println!("   🧹 Removed retired source: {}", source);
         }
     }
@@ -208,7 +210,7 @@ pub fn remove_retired_tool_sources(repo_root: &Path) -> Result<(), std::io::Erro
 /// which tells the caller to preserve the old package rather than leave the
 /// user with no working locker.
 pub fn migrate_gtklock_lock_commands(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserConfig),
     home: &Path,
 ) -> Result<bool, std::io::Error> {
     let mut safe_to_retire = true;
@@ -225,10 +227,7 @@ pub fn migrate_gtklock_lock_commands(
             updated = updated.replace(from, to);
         }
         if updated != original {
-            let path = path
-                .to_str()
-                .ok_or_else(|| std::io::Error::other("Gtklock config path is not valid UTF-8"))?;
-            sys.write_string_to_file(path, &updated)?;
+            sys.edit_user_file_in_place(&path, &updated)?;
         }
         if has_active_gtklock_reference(&updated) {
             eprintln!(
@@ -245,7 +244,7 @@ pub fn migrate_gtklock_lock_commands(
 /// Moves Genoa's known direct swayidle startup commands to the managed user
 /// services without changing unrelated user idle configuration.
 pub fn migrate_idle_service_commands(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserConfig),
     home: &Path,
 ) -> Result<(), std::io::Error> {
     for (relative_path, replacements) in IDLE_SERVICE_CONFIG_MIGRATIONS {
@@ -263,10 +262,7 @@ pub fn migrate_idle_service_commands(
             updated = normalize_sway_socket_environment(&updated);
         }
         if updated != original {
-            let path = path.to_str().ok_or_else(|| {
-                std::io::Error::other("idle service config path is not valid UTF-8")
-            })?;
-            sys.write_string_to_file(path, &updated)?;
+            sys.edit_user_file_in_place(&path, &updated)?;
         }
     }
     Ok(())
@@ -277,14 +273,17 @@ pub fn migrate_idle_service_commands(
 /// untouched: adding a second copy of a session command is worse than asking
 /// the owner to adopt the managed boundary deliberately.
 pub fn migrate_managed_compositor_config(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserConfig),
     home: &Path,
 ) -> Result<(), std::io::Error> {
     migrate_niri_managed_config(sys, home)?;
     migrate_sway_managed_config(sys, home)
 }
 
-fn migrate_niri_managed_config(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::io::Error> {
+fn migrate_niri_managed_config(
+    sys: &(impl SystemProbe + UserConfig),
+    home: &Path,
+) -> Result<(), std::io::Error> {
     let path = home.join(NIRI_CONFIG_PATH);
     if !sys.path_exists(&path) {
         return Ok(());
@@ -311,10 +310,13 @@ fn migrate_niri_managed_config(sys: &impl CmdExecutor, home: &Path) -> Result<()
         updated = updated.replace(block, "");
     }
     append_managed_include(&mut updated, NIRI_MANAGED_INCLUDE, "//");
-    write_config_if_changed(sys, &path, &updated, "Niri")
+    write_config_if_changed(sys, &path, &updated)
 }
 
-fn migrate_sway_managed_config(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::io::Error> {
+fn migrate_sway_managed_config(
+    sys: &(impl SystemProbe + UserConfig),
+    home: &Path,
+) -> Result<(), std::io::Error> {
     let startup_path = home.join(SWAY_STARTUP_PATH);
     let keybinds_path = home.join(SWAY_KEYBINDS_PATH);
     let config_path = home.join(SWAY_CONFIG_PATH);
@@ -345,12 +347,12 @@ fn migrate_sway_managed_config(sys: &impl CmdExecutor, home: &Path) -> Result<()
     // fails, duplicate commands are safer than a session with no locker.
     let mut updated_config = config;
     append_managed_include(&mut updated_config, SWAY_MANAGED_INCLUDE, "#");
-    write_config_if_changed(sys, &config_path, &updated_config, "Sway")?;
+    write_config_if_changed(sys, &config_path, &updated_config)?;
 
     let updated_startup = remove_known_sway_lines(&startup, SWAY_MANAGED_STARTUP_PREFIXES);
-    write_config_if_changed(sys, &startup_path, &updated_startup, "Sway startup")?;
+    write_config_if_changed(sys, &startup_path, &updated_startup)?;
     let updated_keybinds = remove_known_sway_lines(&keybinds, SWAY_MANAGED_LOCK_PREFIXES);
-    write_config_if_changed(sys, &keybinds_path, &updated_keybinds, "Sway keybind")
+    write_config_if_changed(sys, &keybinds_path, &updated_keybinds)
 }
 
 fn has_active_config_line(contents: &str, expected: &str) -> bool {
@@ -408,19 +410,15 @@ fn append_managed_include(contents: &mut String, include: &str, comment: &str) {
 }
 
 fn write_config_if_changed(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserConfig),
     path: &Path,
     contents: &str,
-    label: &str,
 ) -> Result<(), std::io::Error> {
     let original = sys.read_file_to_string(path)?;
     if original == contents {
         return Ok(());
     }
-    let path = path
-        .to_str()
-        .ok_or_else(|| std::io::Error::other(format!("{label} config path is not valid UTF-8")))?;
-    sys.write_string_to_file(path, contents)
+    sys.edit_user_file_in_place(path, contents)
 }
 
 /// Ensures Genoa's two Sway activation commands carry exactly one `SWAYSOCK`.
@@ -468,7 +466,7 @@ fn normalize_sway_socket_environment_line(line: &str) -> String {
 /// already present in current Niri configs; this migration repairs older Niri
 /// files and brings Sway to feature parity.
 pub fn migrate_location_service_startup(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserConfig),
     home: &Path,
 ) -> Result<(), std::io::Error> {
     for (relative_path, datetime_startup, agent_startup) in LOCATION_STARTUP_MIGRATIONS {
@@ -484,10 +482,7 @@ pub fn migrate_location_service_startup(
             continue;
         };
 
-        let path_string = path
-            .to_str()
-            .ok_or_else(|| std::io::Error::other("Location config path is not valid UTF-8"))?;
-        sys.write_string_to_file(path_string, &updated)?;
+        sys.edit_user_file_in_place(&path, &updated)?;
     }
 
     Ok(())
@@ -535,7 +530,7 @@ fn has_active_command(contents: &str, command: &str) -> bool {
 /// Deletes only the retired gtklock configuration directory, after the caller
 /// has installed Genoa Lock and removed every active gtklock launch path.
 pub fn remove_retired_gtklock_config(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserConfig),
     home: &Path,
 ) -> Result<(), std::io::Error> {
     let config_dir = home.join(".config/gtklock");
@@ -552,7 +547,10 @@ fn has_active_gtklock_reference(contents: &str) -> bool {
     })
 }
 
-pub fn setup_librewolf(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::io::Error> {
+pub fn setup_librewolf(
+    sys: &(impl UserConfig + UserCommands),
+    home: &Path,
+) -> Result<(), std::io::Error> {
     println!("   🐺 Configuring LibreWolf for Human Beings...");
 
     let wolf_dir = home.join(".librewolf");
@@ -572,10 +570,7 @@ pub fn setup_librewolf(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::i
     "#;
 
     // Write it
-    let override_path = override_file
-        .to_str()
-        .ok_or_else(|| std::io::Error::other("Invalid LibreWolf override path"))?;
-    sys.write_string_to_file(override_path, config_content)?;
+    sys.publish_user_file(&override_file, config_content)?;
     // Set as Default Browser (XDG)
     println!("   👉 Setting LibreWolf as default browser...");
     let mimes = [
@@ -595,7 +590,7 @@ pub fn setup_librewolf(sys: &impl CmdExecutor, home: &Path) -> Result<(), std::i
 }
 
 /// Sets GNOME Papers as the default PDF viewer for a fresh Genoa installation.
-pub fn setup_papers(sys: &impl CmdExecutor) {
+pub fn setup_papers(sys: &impl UserCommands) {
     println!("   📄 Setting GNOME Papers as the default PDF viewer...");
     for mime in ["application/pdf", "application/x-pdf"] {
         let _ = sys.run_cmd_ignore_err("xdg-mime", &["default", "org.gnome.Papers.desktop", mime]);
@@ -603,7 +598,7 @@ pub fn setup_papers(sys: &impl CmdExecutor) {
 }
 ///I templated my waybar configs to allow gitignore of my personalization.
 ///This unpacks them if they don't already exist.
-pub fn setup_waybar_configs(sys: &impl CmdExecutor, home: &Path) {
+pub fn setup_waybar_configs(sys: &(impl SystemProbe + UserConfig), home: &Path) {
     let waybar_dir = home.join(".config/waybar");
     let configs = vec!["swayConfig.jsonc", "niriConfig.jsonc"];
 
@@ -615,16 +610,15 @@ pub fn setup_waybar_configs(sys: &impl CmdExecutor, home: &Path) {
         let target_exists = sys.path_exists(&target);
         if template_exists && !target_exists {
             match sys.read_file_to_string(&template) {
-                Ok(content) => {
-                    let Some(target_path) = target.to_str() else {
-                        println!("   ⚠️  Failed to create {}: invalid path", config);
+                Ok(content) => match sys.create_user_file(&target, &content) {
+                    Err(PublishError::BeforeCommit(e))
+                        if e.kind() == std::io::ErrorKind::AlreadyExists =>
+                    {
                         continue;
-                    };
-                    match sys.write_string_to_file(target_path, &content) {
-                        Ok(()) => println!("   ✅ Created {} from template", config),
-                        Err(e) => println!("   ⚠️  Failed to create {}: {}", config, e),
                     }
-                }
+                    Ok(()) => println!("   ✅ Created {} from template", config),
+                    Err(e) => eprintln!("   ⚠️  {}: {}", target.display(), e),
+                },
                 Err(e) => println!("   ⚠️  Failed to read {}: {}", config, e),
             }
         }
@@ -632,7 +626,7 @@ pub fn setup_waybar_configs(sys: &impl CmdExecutor, home: &Path) {
 }
 /// Generates the local `config.toml` and configures location services.
 pub fn setup_secrets_and_geoclue(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserConfig + UserCommands + RootFiles),
     home: &Path,
 ) -> Result<(), std::io::Error> {
     let config_dir = home.join(".config/rust-dotfiles");
@@ -690,7 +684,10 @@ pub fn setup_secrets_and_geoclue(
 
 /// Sets Genoa's automatic-timezone default once, then records the migration
 /// privately so later user choices are never overwritten by an update.
-fn configure_automatic_timezone(sys: &impl CmdExecutor, config_dir: &Path) {
+fn configure_automatic_timezone(
+    sys: &(impl SystemProbe + UserConfig + UserCommands),
+    config_dir: &Path,
+) {
     let marker = config_dir.join(AUTOMATIC_TIMEZONE_MIGRATION_MARKER);
     if sys.path_exists(&marker) {
         return;
@@ -736,7 +733,7 @@ fn configure_automatic_timezone(sys: &impl CmdExecutor, config_dir: &Path) {
 /// Removes the retired Finnhub key from the app-local watchlist while retaining
 /// the user's stocks, then repairs private file permissions when needed.
 fn migrate_local_finance_config(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserConfig),
     config_path: &Path,
 ) -> Result<(), std::io::Error> {
     if !sys.path_exists(config_path) {
@@ -801,7 +798,9 @@ fn migrate_config_document(doc: &mut toml_edit::DocumentMut) -> bool {
     modified
 }
 
-fn configure_geoclue_for_beacondb(sys: &impl CmdExecutor) -> Result<(), std::io::Error> {
+fn configure_geoclue_for_beacondb(
+    sys: &(impl SystemProbe + RootFiles),
+) -> Result<(), std::io::Error> {
     println!("   🌍 Configuring Geoclue for BeaconDB...");
 
     let gc_path = Path::new(GEOCLUE_CONF_PATH);
@@ -976,7 +975,7 @@ fn upsert_enable_true(
 /// Builds custom Rust apps using native caching.
 /// If source files haven't changed, this takes milliseconds.
 pub fn build_custom_apps(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserConfig + UserCommands),
     home: &Path,
     repo_root: &Path,
 ) -> Result<(), std::io::Error> {
@@ -985,12 +984,11 @@ pub fn build_custom_apps(
     // Ensure ~/.cargo/bin exists
     let cargo_bin_dir = home.join(".cargo/bin");
 
-    fs::create_dir_all(&cargo_bin_dir)?;
+    sys.create_dir_all(&cargo_bin_dir)?;
 
-    if let Ok(entries) = fs::read_dir(&sys_scripts_dir) {
-        for entry in entries.flatten() {
-            let app_path = entry.path();
-            if app_path.is_dir() && app_path.join("Cargo.toml").exists() {
+    if let Ok(entries) = sys.list_paths(&sys_scripts_dir) {
+        for app_path in entries {
+            if sys.path_is_dir(&app_path) && sys.path_exists(&app_path.join("Cargo.toml")) {
                 let app_name = match app_path.file_name().and_then(|n| n.to_str()) {
                     Some(name) => name,
                     None => {
@@ -998,70 +996,35 @@ pub fn build_custom_apps(
                         continue;
                     }
                 };
-                //let app_name = app_path.file_name().unwrap().to_str().unwrap();
+
                 if sys
                     .run_cmd_in_dir(
                         &app_path,
-                        SYSTEM_RUSTUP,
+                        "rustup",
                         &["run", "stable", "cargo", "build", "--release", "-q"],
                     )
                     .is_ok()
                 {
                     let release_dir = app_path.join("target/release");
-                    let expected_bins = expected_binary_names(&app_path, app_name);
+                    let expected_bins = expected_binary_names(sys, &app_path, app_name);
 
-                    if let Ok(bin_entries) = fs::read_dir(&release_dir) {
-                        for bin_entry in bin_entries.flatten() {
-                            let bin_path = bin_entry.path();
-                            if !bin_path.is_file() {
-                                continue;
-                            }
-
-                            // On Linux, real executables have at least one execute bit set.
-                            let is_executable = fs::metadata(&bin_path)
-                                .map(|m| m.permissions().mode() & 0o111 != 0)
-                                .unwrap_or(false);
-                            if !is_executable {
-                                continue;
-                            }
-
-                            // Ignore hidden entries and extension-based artifacts.
-                            let filename = match bin_path.file_name() {
-                                Some(name) => name.to_string_lossy().to_string(),
-                                None => continue,
-                            };
-                            if filename.starts_with('.') || bin_path.extension().is_some() {
-                                continue;
-                            }
-                            if !expected_bins.contains(&filename) {
-                                continue;
-                            }
-
-                            let target_bin = cargo_bin_dir.join(&filename);
-                            let compiled_time = fs::metadata(&bin_path).and_then(|m| m.modified());
-                            let target_time = fs::metadata(&target_bin).and_then(|m| m.modified());
-                            let should_update = match (compiled_time, target_time) {
-                                (Ok(c_time), Ok(t_time)) => c_time > t_time,
-                                (_, Err(_)) => true,
-                                _ => false,
-                            };
-                            if should_update {
-                                if target_bin.exists() {
-                                    let _ = fs::remove_file(&target_bin);
-                                }
-                                match fs::copy(&bin_path, &target_bin) {
-                                    Ok(_) => {
-                                        println!("   ✅ Synced binary: {}", filename);
-                                    }
-                                    Err(e) => {
-                                        eprintln!("   ❌ Failed to sync {}: {}", filename, e);
-                                        return Err(std::io::Error::other(format!(
-                                            "Failed to sync {}: {}",
-                                            filename, e
-                                        )));
-                                    }
-                                }
-                            }
+                    for bin_path in sys.list_paths(&release_dir)? {
+                        let Some(filename) = bin_path.file_name().and_then(|name| name.to_str())
+                        else {
+                            continue;
+                        };
+                        if filename.starts_with('.')
+                            || bin_path.extension().is_some()
+                            || !expected_bins.contains(filename)
+                        {
+                            continue;
+                        }
+                        if sys.copy_user_file(
+                            &bin_path,
+                            &cargo_bin_dir.join(filename),
+                            CopyPolicy::NewerExecutable,
+                        )? {
+                            println!("   ✅ Synced binary: {}", filename);
                         }
                     }
                 } else {
@@ -1079,7 +1042,7 @@ pub fn build_custom_apps(
 
 ///Walks through dotfiles in repo and symlinks them to home directory.
 pub fn link_dotfiles_and_copy_resources(
-    sys: &impl CmdExecutor,
+    sys: &(impl SystemProbe + UserConfig + UserCommands),
     home: &Path,
     repo_root: &Path,
 ) -> Result<(), std::io::Error> {
@@ -1090,12 +1053,12 @@ pub fn link_dotfiles_and_copy_resources(
     for (src, dest) in FRESH_INSTALL_LINKS {
         let src_path = repo_root.join(src);
         let dest_path = home.join(dest);
-        create_symlink(&src_path, &dest_path)?;
+        create_symlink(sys, &src_path, &dest_path)?;
     }
     // --- SPECIAL HANDLING FOR NEOVIM ---
     // We only install this if the user has NO config, to avoid angering Vim power users.
     let nvim_dest = home.join(".config/nvim");
-    if nvim_dest.exists() {
+    if sys.path_exists(&nvim_dest) {
         println!(
             "   ℹ️  Neovim config found. Skipping to preserve your setup. If you would like my setup, copy {}/.config/nvim to ~/.config/nvim",
             repo_root.display()
@@ -1104,7 +1067,7 @@ pub fn link_dotfiles_and_copy_resources(
     } else {
         println!("   ✨ Installing LazyVim Config...");
         let nvim_src = repo_root.join(".config/nvim");
-        create_symlink(&nvim_src, &nvim_dest)?;
+        create_symlink(sys, &nvim_src, &nvim_dest)?;
     }
 
     // Copy Wallpapers
@@ -1112,20 +1075,24 @@ pub fn link_dotfiles_and_copy_resources(
     let wallpaper_src = repo_root.join("wallpapers");
     let wallpaper_dest = home.join("Pictures/Wallpapers");
 
-    if wallpaper_src.exists() {
-        if let Ok(entries) = fs::read_dir(&wallpaper_src) {
-            fs::create_dir_all(&wallpaper_dest).unwrap_or_else(|e| {
-                eprintln!("❌ Failed to create wallpaper destination dir: {}", e);
-                std::process::exit(1);
-            });
-            for entry in entries.flatten() {
-                let file_name = entry.file_name();
-                let dest_path = wallpaper_dest.join(&file_name);
-                if !dest_path.exists() {
-                    let _ = fs::copy(entry.path(), dest_path);
+    if sys.path_exists(&wallpaper_src) {
+        if let Ok(entries) = sys.list_paths(&wallpaper_src) {
+            sys.create_dir_all(&wallpaper_dest)?;
+            let mut copied = 0;
+            for entry in entries {
+                if let Some(name) = entry.file_name() {
+                    match sys.copy_user_file(
+                        &entry,
+                        &wallpaper_dest.join(name),
+                        CopyPolicy::MissingOnly,
+                    ) {
+                        Ok(true) => copied += 1,
+                        Ok(false) => {}
+                        Err(error) => eprintln!("   ⚠️  Wallpaper {}: {error}", entry.display()),
+                    }
                 }
             }
-            println!("   ✅ Copied wallpapers to ~/Pictures/Wallpapers");
+            println!("   Copied {copied} new wallpapers to ~/Pictures/Wallpapers");
         }
     } else {
         println!("   ⚠️  'wallpapers' directory not found in repo root.");
@@ -1141,7 +1108,7 @@ pub fn link_dotfiles_and_copy_resources(
 ///
 /// Users are free to keep their own modules and commands. These replacements
 /// are deliberately limited to the exact legacy command values Genoa shipped.
-pub fn patch_waybar_known_genoa_commands(sys: &impl CmdExecutor, home: &Path) {
+pub fn patch_waybar_known_genoa_commands(sys: &(impl SystemProbe + UserConfig), home: &Path) {
     let modules_path = home.join(".config/waybar/ModulesCustom");
     let Ok(content) = sys.read_file_to_string(&modules_path) else {
         return;
@@ -1161,11 +1128,7 @@ pub fn patch_waybar_known_genoa_commands(sys: &impl CmdExecutor, home: &Path) {
         return;
     }
 
-    let Some(modules_path_str) = modules_path.to_str() else {
-        return;
-    };
-
-    match sys.write_string_to_file(modules_path_str, &updated) {
+    match sys.edit_user_file_in_place(&modules_path, &updated) {
         Ok(()) => println!(
             "   ✅ Updated known Genoa Waybar commands in {}",
             modules_path.display()
@@ -1259,7 +1222,7 @@ fn update_sidebar_toggle_path(content: &str) -> Option<String> {
 
 /// Runs post-install hooks to set up themes and plugins.
 /// This ensures the user doesn't see "broken" visuals on first launch.
-pub fn finalize_setup(sys: &impl CmdExecutor, home: &Path) {
+pub fn finalize_setup(sys: &(impl SystemProbe + UserCommands), home: &Path) {
     println!(
         "\n{}",
         "✨ Finalizing Setup (Themes & Plugins)...".blue().bold()
@@ -1267,15 +1230,12 @@ pub fn finalize_setup(sys: &impl CmdExecutor, home: &Path) {
 
     // 1. Install Tmux Plugins (Fixes the Green Bar)
     let tpm_script = home.join(".tmux/plugins/tpm/bin/install_plugins");
-    if tpm_script.exists() {
+    if sys.path_exists(&tpm_script) {
         println!("   📦 Installing Tmux Plugins (Headless)...");
         // We capture output to avoid spamming the user's terminal unless it fails
-        if sys
-            .run_cmd(
-                tpm_script.to_str().unwrap_or("/tmp/tpm-install-plugins"),
-                &[],
-            )
-            .is_ok()
+        if tpm_script
+            .to_str()
+            .is_some_and(|script| sys.run_cmd(script, &[]).is_ok())
         {
             println!("   ✅ Tmux Plugins Installed");
         } else {
@@ -1286,7 +1246,7 @@ pub fn finalize_setup(sys: &impl CmdExecutor, home: &Path) {
     // 2. Install Neovim Plugins (Lazy.nvim)
     // Only run if we actually installed the config (check if dest exists)
     let nvim_config = home.join(".config/nvim/init.lua"); // Check for main config file
-    if nvim_config.exists() {
+    if sys.path_exists(&nvim_config) {
         println!("   📦 Bootstrapping Neovim (Lazy.nvim)...");
         // --headless: Don't open a UI
         // "+Lazy! sync": Run the sync command
@@ -1305,13 +1265,10 @@ pub fn finalize_setup(sys: &impl CmdExecutor, home: &Path) {
 
 /// Installs the Rust tooling and Tree-sitter parsers required by this Neovim configuration.
 /// Lazy.nvim is synchronized first so the `:TSInstall` command is available in headless Neovim.
-fn configure_neovim_health(sys: &impl CmdExecutor) {
+fn configure_neovim_health(sys: &impl UserCommands) {
     println!("   🦀 Installing Rust analyzer and Clippy...");
     if sys
-        .run_cmd(
-            SYSTEM_RUSTUP,
-            &["component", "add", "rust-analyzer", "clippy"],
-        )
+        .run_cmd("rustup", &["component", "add", "rust-analyzer", "clippy"])
         .is_ok()
     {
         println!("   ✅ Rust analyzer and Clippy ready");
@@ -1349,12 +1306,12 @@ mod tests {
         let home = Path::new("/home/testuser");
         let niri_path = home.join(".config/niri/config.kdl");
         let sway_path = home.join(".config/sway/UserConfigs/Startup_Apps.conf");
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             niri_path.to_string_lossy().to_string(),
             "spawn-at-startup \"/usr/lib/gsd-datetime\"\nspawn-at-startup \"nm-applet\"\n"
                 .to_string(),
         );
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             sway_path.to_string_lossy().to_string(),
             "# startup\nexec /usr/lib/gsd-datetime\nexec nm-applet\n".to_string(),
         );
@@ -1377,7 +1334,7 @@ mod tests {
         let home = Path::new("/home/testuser");
         let niri_path = home.join(".config/niri/config.kdl");
         let original = "spawn-at-startup \"/usr/lib/gsd-datetime\"\nspawn-at-startup \"/usr/lib/geoclue-2.0/demos/agent\"\n";
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             niri_path.to_string_lossy().to_string(),
             original.to_string(),
         );
@@ -1394,7 +1351,7 @@ mod tests {
         let niri_path = home.join(".config/niri/config.kdl");
         let legacy = IDLE_SERVICE_CONFIG_MIGRATIONS[0].1[0].0;
         let managed = IDLE_SERVICE_CONFIG_MIGRATIONS[0].1[0].1;
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             niri_path.to_string_lossy().to_string(),
             format!("{legacy}\ncustom line\n"),
         );
@@ -1412,7 +1369,7 @@ mod tests {
         let env = MockEnv::default();
         let home = Path::new("/home/testuser");
         let path = home.join(SWAY_STARTUP_PATH);
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             path.to_string_lossy().to_string(),
             format!(
                 "exec {SWAY_DBUS_ENVIRONMENT_COMMAND} SWAYSOCK SWAYSOCK # activation\nexec {SWAY_SYSTEMD_ENVIRONMENT_COMMAND} SWAYSOCK SWAYSOCK\n"
@@ -1451,7 +1408,7 @@ mod tests {
             legacy.push_str(block);
         }
         legacy.push_str("window-rule { open-floating true }\n");
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(path.to_string_lossy().to_string(), legacy);
 
@@ -1472,7 +1429,7 @@ mod tests {
         let home = Path::new("/home/testuser");
         let path = home.join(NIRI_CONFIG_PATH);
         let custom = format!("{}\ncustom startup\n", NIRI_MANAGED_STARTUP_LINES[0]);
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(path.to_string_lossy().to_string(), custom.clone());
 
@@ -1496,13 +1453,13 @@ mod tests {
             "{}\nbindsym Mod4+Return exec ghostty\n",
             SWAY_MANAGED_LOCK_PREFIXES.join("\n")
         );
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(startup_path.to_string_lossy().to_string(), startup);
-        env.mock_files
+        env.fs
             .borrow_mut()
             .insert(keybinds_path.to_string_lossy().to_string(), keybinds);
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             config_path.to_string_lossy().to_string(),
             "include $UserConfigs/UserKeybinds.conf\n".to_string(),
         );
@@ -1534,12 +1491,13 @@ mod tests {
         let mut env = MockEnv::default();
         env.available_commands.insert("gsettings".to_string());
         let config_dir = Path::new("/home/testuser/.config/rust-dotfiles");
+        env.ensure_private_dir(config_dir).unwrap();
 
         configure_automatic_timezone(&env, config_dir);
         configure_automatic_timezone(&env, config_dir);
 
         assert_eq!(
-            *env.cmd_log.borrow(),
+            env.user_commands(),
             vec![
                 (
                     "gsettings".to_string(),
@@ -1572,10 +1530,11 @@ mod tests {
     fn automatic_timezone_migration_retries_when_gsettings_is_unavailable() {
         let env = MockEnv::default();
         let config_dir = Path::new("/home/testuser/.config/rust-dotfiles");
+        env.ensure_private_dir(config_dir).unwrap();
 
         configure_automatic_timezone(&env, config_dir);
 
-        assert!(env.cmd_log.borrow().is_empty());
+        assert!(env.user_commands().is_empty());
         assert!(!env.path_exists(&config_dir.join(AUTOMATIC_TIMEZONE_MIGRATION_MARKER)));
     }
 
@@ -1584,7 +1543,7 @@ mod tests {
         let env = MockEnv::default();
         let home = Path::new("/home/testuser");
         let niri_path = home.join(".config/niri/config.kdl");
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             niri_path.to_string_lossy().to_string(),
             "spawn-sh \"flock -n /tmp/gtklock.lock gtklock -d; systemctl suspend\"\n".to_string(),
         );
@@ -1592,9 +1551,9 @@ mod tests {
         assert!(migrate_gtklock_lock_commands(&env, home).unwrap());
 
         let migrated = env
-            .mock_files
+            .fs
             .borrow()
-            .get(&niri_path.to_string_lossy().to_string())
+            .get(niri_path.to_string_lossy().as_ref())
             .cloned()
             .unwrap();
         assert_eq!(
@@ -1608,7 +1567,7 @@ mod tests {
         let env = MockEnv::default();
         let home = Path::new("/home/testuser");
         let sway_path = home.join(".config/sway/swayidle.sh");
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             sway_path.to_string_lossy().to_string(),
             "timeout 30 'gtklock --custom-flag'\n".to_string(),
         );
@@ -1621,9 +1580,9 @@ mod tests {
         let env = MockEnv::default();
         let home = Path::new("/home/testuser");
         let config_dir = home.join(".config/gtklock");
-        env.mock_dirs
+        env.fs
             .borrow_mut()
-            .insert(config_dir.to_string_lossy().to_string());
+            .dir(config_dir.to_string_lossy().to_string());
 
         remove_retired_gtklock_config(&env, home).unwrap();
 
@@ -1653,7 +1612,7 @@ setting = "preserved"
     fn local_finance_config_migration_removes_the_retired_api_key() {
         let env = MockEnv::default();
         let config_path = Path::new("/home/student/.config/waybar-finance/config.json");
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             config_path.display().to_string(),
             r#"{
   "api_key": "existing-key",
@@ -1677,10 +1636,10 @@ setting = "preserved"
         configure_neovim_health(&env);
 
         assert_eq!(
-            *env.cmd_log.borrow(),
+            env.user_commands(),
             vec![
                 (
-                    "/usr/bin/rustup".to_string(),
+                    "rustup".to_string(),
                     vec![
                         "component".to_string(),
                         "add".to_string(),
@@ -1707,7 +1666,7 @@ setting = "preserved"
         setup_papers(&env);
 
         assert_eq!(
-            *env.cmd_log.borrow(),
+            env.user_commands(),
             vec![
                 (
                     "xdg-mime".to_string(),
@@ -1897,12 +1856,12 @@ url = https://location.services.mozilla.com/v1/geolocate
     fn test_setup_waybar_configs_copies_template() {
         let env = MockEnv::default();
         let home = Path::new("/home/testuser");
-        env.mock_files.borrow_mut().insert(
+        env.fs.borrow_mut().insert(
             "/home/testuser/.config/waybar/swayConfig.jsonc.template".to_string(),
             "{\"test\": true}".to_string(),
         );
         setup_waybar_configs(&env, home);
-        let binding = env.mock_files.borrow();
+        let binding = env.fs.borrow();
         let created = binding
             .get("/home/testuser/.config/waybar/swayConfig.jsonc")
             .unwrap();
