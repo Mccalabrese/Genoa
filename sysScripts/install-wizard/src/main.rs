@@ -1027,38 +1027,44 @@ fn configure_upower(
     let upower_conf = Path::new("/etc/UPower/UPower.conf");
     let file_content = sys.read_file_to_string(upower_conf)?;
     let mut needs_update = false;
-    let mut found_percentage = false;
-    let mut found_critical = false;
-    let mut lines: Vec<String> = file_content.lines().map(|s| s.to_string()).collect();
+    let mut lines: Vec<String> = file_content.lines().map(str::to_owned).collect();
 
-    for line in &mut lines {
-        let normalized = line.trim_start().trim_start_matches('#').trim_start();
-        let Some((key, _)) = normalized.split_once('=') else {
-            continue;
+    for (key, desired) in [
+        ("CriticalPowerAction", "CriticalPowerAction=PowerOff"),
+        ("PercentageAction", "PercentageAction=5.0"),
+    ] {
+        let matches_key = |line: &str| {
+            line.split_once('=')
+                .is_some_and(|(name, _)| name.trim() == key)
         };
-        let desired = match key.trim() {
-            "PercentageAction" => {
-                found_percentage = true;
-                "PercentageAction=5.0"
+        // Prefer an active assignment even if a commented default comes first.
+        let mut found = false;
+        lines.retain_mut(|line| {
+            if !matches_key(line) {
+                return true;
             }
-            "CriticalPowerAction" => {
-                found_critical = true;
-                "CriticalPowerAction=PowerOff"
+            if found {
+                needs_update = true;
+                return false;
             }
-            _ => continue,
-        };
-        if line.trim() != desired {
+            found = true;
+            if line.trim() != desired {
+                *line = desired.to_owned();
+                needs_update = true;
+            }
+            true
+        });
+        if !found {
             needs_update = true;
-            *line = desired.to_string();
+            if let Some(default) = lines
+                .iter_mut()
+                .find(|line| line.trim_start().strip_prefix('#').is_some_and(matches_key))
+            {
+                *default = desired.to_owned();
+            } else {
+                lines.push(desired.to_owned());
+            }
         }
-    }
-    if !found_critical {
-        needs_update = true;
-        lines.push("CriticalPowerAction=PowerOff".to_string());
-    }
-    if !found_percentage {
-        needs_update = true;
-        lines.push("PercentageAction=5.0".to_string());
     }
     if !needs_update {
         return Ok(());
@@ -1487,11 +1493,44 @@ mod tests {
         configure_upower(&env).unwrap();
         assert_eq!(
             env.fs.borrow()[path],
-            "PercentageAction=5.0\nCriticalPowerAction=PowerOff\nPercentageActionOther=7\nPercentageAction=5.0"
+            "PercentageAction=5.0\nCriticalPowerAction=PowerOff\nPercentageActionOther=7\n# PercentageAction = 10"
         );
         env.operations.borrow_mut().clear();
         configure_upower(&env).unwrap();
         assert!(env.operations.borrow().is_empty());
+    }
+
+    #[test]
+    fn upower_preserves_defaults_and_removes_duplicate_active_settings() {
+        let env = MockEnv::default();
+        let path = "/etc/UPower/UPower.conf";
+        env.fs.borrow_mut().insert(
+            path.into(),
+            "# PercentageAction=2\nPercentageAction=5.0\nPercentageAction = 3\n#CriticalPowerAction=Hibernate\nCriticalPowerAction=PowerOff\nCriticalPowerAction=PowerOff".into(),
+        );
+        configure_upower(&env).unwrap();
+        assert_eq!(
+            env.fs.borrow()[path],
+            "# PercentageAction=2\nPercentageAction=5.0\n#CriticalPowerAction=Hibernate\nCriticalPowerAction=PowerOff"
+        );
+        env.operations.borrow_mut().clear();
+        configure_upower(&env).unwrap();
+        assert!(env.operations.borrow().is_empty());
+    }
+
+    #[test]
+    fn upower_activates_only_one_default_and_appends_missing_keys() {
+        let env = MockEnv::default();
+        let path = "/etc/UPower/UPower.conf";
+        env.fs.borrow_mut().insert(
+            path.into(),
+            "# CriticalPowerAction = Hibernate\n#CriticalPowerAction=HybridSleep".into(),
+        );
+        configure_upower(&env).unwrap();
+        assert_eq!(
+            env.fs.borrow()[path],
+            "CriticalPowerAction=PowerOff\n#CriticalPowerAction=HybridSleep\nPercentageAction=5.0"
+        );
     }
 
     #[test]
