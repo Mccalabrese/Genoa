@@ -758,10 +758,7 @@ fn configure_logind(sys: &(impl SystemProbe + RootFiles)) -> Result<(), std::io:
 const TLP_LOAD_STATE: &[&str] = &["show", "--property=LoadState", "--value", "tlp.service"];
 
 /// Leave the previous config intact until the replacement is ready.
-pub fn configure_tlp(
-    sys: &(impl SystemProbe + PackageManager + UserCommands + RootFiles + SystemServices),
-    repo_root: &Path,
-) -> Result<(), std::io::Error> {
+pub fn configure_tlp(sys: &impl TlpEnvironment, repo_root: &Path) -> Result<(), std::io::Error> {
     if !sys.is_package_installed("tlp")? {
         println!("   Skipping TLP because the package is not installed.");
         return Ok(());

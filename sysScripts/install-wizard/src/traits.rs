@@ -299,6 +299,17 @@ pub trait SystemServices {
     fn reboot(&self) -> IoResult<()>;
 }
 
+/// Capabilities needed to check, configure and activate TLP.
+pub trait TlpEnvironment:
+    SystemProbe + PackageManager + UserCommands + RootFiles + SystemServices
+{
+}
+
+impl<T> TlpEnvironment for T where
+    T: SystemProbe + PackageManager + UserCommands + RootFiles + SystemServices
+{
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Discovery {
     Installed,
